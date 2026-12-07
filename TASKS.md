@@ -120,11 +120,11 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-002 | Foundation audit | TASK-001 | DONE (reported) | Codex | docs/audit/FOUNDATION_AUDIT.md |
 | TASK-003 | Master research and planning | TASK-002 | DONE | Codex | Preserved the approved plan and verified the 29-row graph |
 | TASK-004 | Master plan approval | TASK-003 | DONE | Owner | Approval and SHA-256 recorded above |
-| TASK-005 | Governance and Git | TASK-004 | READY | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-001 | Durable scheduler | TASK-005 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-002 | Codex execution and verification | HARNESS-001 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-003 | Authenticated recovery canary | HARNESS-002 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-004 | Harness launch | HARNESS-003 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-005 | Governance and Git | TASK-004 | DONE | Codex | Exact plan digest checked; 29 authorized task rows; baseline 28de6bd; local devdeck/implementation branch |
+| HARNESS-001 | Durable scheduler | TASK-005 | DONE | Codex | Five scheduler, checkpoint, graph and boundary tests passed |
+| HARNESS-002 | Codex execution and verification | HARNESS-001 | DONE | Codex | Authenticated Codex, structured evidence, failed check repaired, independent review passed |
+| HARNESS-003 | Authenticated recovery canary | HARNESS-002 | DONE | Codex | Synthetic two-task chain recovered after coordinator exit between integration and final verification |
+| HARNESS-004 | Harness launch | HARNESS-003 | READY | Codex | Transient user service will verify the runner fingerprint before dispatch |
 | TASK-006 | Build baseline and CI | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-007 | Owned processes | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
@@ -186,4 +186,4 @@ Produce a final release report in the AGENTS.md reporting format, with requireme
 
 ## 10. Immediate next action
 
-Complete TASK-005 and verify HARNESS-001 through HARNESS-004 before application changes. Continue automatically with the highest-priority ready task.
+Verify HARNESS-001 through HARNESS-004 before application changes. Continue automatically with the highest-priority ready task.

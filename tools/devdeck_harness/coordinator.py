@@ -1,0 +1,598 @@
+"""Run the approved development graph on a local Fedora checkout."""
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import selectors
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+
+TASK_ID = r"(?:TASK|HARNESS)-\d{3}"
+ROW = re.compile(rf"^\| ({TASK_ID}) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$", re.M)
+TERMINAL = {"DONE", "BLOCKED"}
+ATTEMPTS = 3
+LOG_LIMIT = 10 * 1024 * 1024
+TOOLS = Path(__file__).resolve().parent
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    deps: tuple[str, ...]
+    title: str
+    status: str
+    detail: str
+
+
+def validate_graph(graph):
+    visiting = set()
+    visited = set()
+
+    def visit(key):
+        if key in visited:
+            return
+        if key in visiting or key not in graph:
+            raise ValueError(f"Cycle or unknown dependency at {key}")
+        visiting.add(key)
+        for dep in graph[key].deps:
+            visit(dep)
+        visiting.remove(key)
+        visited.add(key)
+
+    for key in graph:
+        visit(key)
+
+
+def load_graph(root):
+    register = (root / "TASKS.md").read_text()
+    expected = re.search(r"Approved plan path and SHA-256: .*?\x60([a-f0-9]{64})\x60", register)
+    plan = (root / "docs/MASTER_PLAN.md").read_bytes()
+    if not expected or hashlib.sha256(plan).hexdigest() != expected[1]:
+        raise ValueError("The approved plan and the recorded SHA-256 differ")
+    rows = ROW.findall(register)
+    details = {
+        key: (tuple(dep if "-" in dep else f"TASK-{dep}" for dep in deps.split(", ")), detail)
+        for key, deps, detail in re.findall(
+            rf"^\| \*\*({TASK_ID})\*\* \| ([^|]+) \| ([^|]+) \|$", plan.decode(), re.M
+        )
+    }
+    graph = {}
+    for key, title, deps, status, _, note in rows:
+        parents = tuple(re.findall(TASK_ID, deps))
+        if key in graph or (key in details and parents != details[key][0]):
+            raise ValueError(f"Duplicate task or changed approved dependencies: {key}")
+        graph[key] = Task(key, parents, title, status, details.get(key, ((), note))[1])
+    if not details or set(graph) != set(details) | {"TASK-001", "TASK-002", "TASK-003", "TASK-004"}:
+        raise ValueError("The register must contain every approved task exactly once")
+    validate_graph(graph)
+    return graph, expected[1]
+
+
+def open_journal(path):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY, status TEXT NOT NULL, evidence TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, base TEXT, candidate TEXT, patch TEXT, unit TEXT
+        );
+        CREATE TABLE IF NOT EXISTS events (
+            number INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            task TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """)
+    return db
+
+
+def seed(db, graph):
+    with db:
+        db.executemany(
+            "INSERT OR IGNORE INTO tasks (id,status,evidence) VALUES (?,?,?)",
+            [(t.id, "DONE" if t.status.startswith("DONE") else "TODO", "") for t in graph.values()],
+        )
+
+
+def state(db, key):
+    return db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone()
+
+
+def transition(db, key, status, evidence, *, base=None, candidate=None, patch=None, unit=None):
+    with db:
+        db.execute("""
+            UPDATE tasks SET status=?, evidence=?, base=?, candidate=?, patch=?, unit=?,
+            attempts=attempts+? WHERE id=?
+        """, (status, evidence, base, candidate, patch, unit, status == "IN_PROGRESS", key))
+        db.execute("INSERT INTO events(task,status,detail) VALUES (?,?,?)", (key, status, evidence))
+
+
+def ready(db, graph):
+    return [key for key in graph if state(db, key)["status"] == "TODO"
+            and all(state(db, dep)["status"] == "DONE" for dep in graph[key].deps)]
+
+
+def integration_position(row, current):
+    if row["candidate"] == current:
+        return "applied"
+    if row["base"] == current:
+        return "pending"
+    raise ValueError(f"Integration branch changed outside the checkpoint for {row['id']}")
+
+
+def writable_path(raw, scopes):
+    path = PurePosixPath(raw)
+    if raw != path.as_posix() or path.is_absolute() or ".." in path.parts:
+        return False
+    if any(part.startswith((".git", ".env")) and part not in {".github", ".gitignore"}
+           or part in {".agents", ".codex", ".aws", "__pycache__"}
+           or part.endswith((".pem", ".p12", ".key")) for part in path.parts):
+        return False
+    if raw in {"AGENTS.md", "TASKS.md", "docs/MASTER_PLAN.md"} or raw.startswith("tools/devdeck_harness/"):
+        return False
+    return any(raw == scope or scope.endswith("/") and raw.startswith(scope) for scope in scopes)
+
+
+def completed_run(events):
+    kinds = {event.get("type") for event in events}
+    return "turn.completed" in kinds and not kinds.intersection({"error", "turn.failed"})
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-C", str(root), *args],
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_CONFIG_NOSYSTEM": "1"},
+        stderr=subprocess.DEVNULL, timeout=90,
+    )
+
+
+def head(root):
+    return git(root, "rev-parse", "HEAD").decode().strip()
+
+
+def clean(root):
+    return not git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+
+
+def changed_files(repo, scopes):
+    records = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames").split(b"\0")
+    changed = []
+    for record in records[:-1]:
+        kind, raw = record[:2], record[3:].decode("utf-8", "strict")
+        path = repo / raw
+        if kind not in {b" M", b"??"} or not writable_path(raw, scopes):
+            raise ValueError(f"Rejected status or path for {raw!r}")
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(repo):
+            raise ValueError(f"Rejected non-regular file {raw!r}")
+        data = path.read_bytes()
+        if len(data) > 2 * 1024 * 1024 or b"\0" in data:
+            raise ValueError(f"Rejected binary or oversized file {raw!r}")
+        if re.search(rb"BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY|sk-proj-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}", data):
+            raise ValueError(f"Potential secret in {raw!r}")
+        changed.append(raw)
+    return changed
+
+
+def private_write(path, content):
+    temp = path.with_name(path.name + ".new")
+    with temp.open("w") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temp.replace(path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def run_lock(directory):
+    with (directory / "coordinator.lock").open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def service_stop(name):
+    if name and re.fullmatch(r"devdeck-attempt-[0-9a-f]{32}(?:-review)?", name):
+        subprocess.run(["systemctl", "--user", "stop", name], timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None):
+    if unit:
+        command = [
+            "systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", f"--unit={unit}",
+            "-p", "CPUQuota=400%", "-p", "MemoryMax=8G", "-p", "TasksMax=256",
+            "-p", f"RuntimeMaxSec={timeout}", "-p", "TimeoutStopSec=5s",
+            "-p", "LimitFSIZE=2147483648", "-p", "KillMode=control-group", *command,
+        ]
+    with subprocess.Popen(command, start_new_session=True, env=env,
+                          stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            if input_text is not None:
+                assert len(input_text.encode()) < 65536
+                proc.stdin.write(input_text.encode())
+                proc.stdin.close()
+            buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+            with selectors.DefaultSelector() as selector:
+                for pipe in buffers:
+                    selector.register(pipe, selectors.EVENT_READ)
+                deadline = time.monotonic() + timeout + 5
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Process did not finish inside its deadline")
+                    if scratch:
+                        size = subprocess.check_output(["du", "-sb", "--", str(scratch)], timeout=10)
+                        if int(size.split()[0]) > 15 * 1024 ** 3:
+                            raise ValueError("Worker scratch exceeded 15 GiB")
+                    for key, _ in selector.select(min(remaining, 5)):
+                        data = os.read(key.fd, 65536)
+                        if not data:
+                            selector.unregister(key.fileobj)
+                            continue
+                        target = buffers[key.fileobj]
+                        target.extend(data)
+                        if sum(map(len, buffers.values())) > LOG_LIMIT:
+                            raise ValueError("Process output exceeded 10 MiB")
+            return proc.wait(timeout=5), bytes(buffers[proc.stdout]), bytes(buffers[proc.stderr])
+        except BaseException:
+            service_stop(unit)
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+
+
+def codex_args(repo, mode, allowed=(), tools=()):
+    binary = Path(shutil.which("codex") or "codex").resolve(strict=True)
+    runtime_paths = {
+        ":root": "deny", ":minimal": "read",
+        str(repo): "read",
+        str(binary.parent): "read",
+        str(repo / ".git"): "read",
+    }
+    for tool in tools:
+        runtime_paths[str(tool)] = "read"
+    if mode == "edit":
+        # New files inside an approved subtree are allowed. Existing single files
+        # use their scoped parent for atomic edits and a stricter diff check below.
+        for item in allowed:
+            path = repo / item
+            path = path if item.endswith("/") else path.parent
+            path.mkdir(parents=True, exist_ok=True)
+            runtime_paths[str(path)] = "write"
+    fs = "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}" for path, access in runtime_paths.items()) + "}"
+    return [
+        str(binary), "exec", "-C", str(repo),
+        "--ignore-user-config", "--json", "--color", "never",
+        "-c", 'approval_policy="never"', "-c", "allow_login_shell=false",
+        "-c", 'shell_environment_policy.inherit="none"', "-c", 'web_search="disabled"',
+        "-c", 'default_permissions="devdeck"',
+        "-c", 'permissions.devdeck.extends=":read-only"',
+        "-c", f"permissions.devdeck.filesystem={fs}",
+        "-c", "permissions.devdeck.network.enabled=false",
+    ]
+
+
+def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
+    command = codex_args(repo, mode, scopes, tools)
+    command += ["--output-schema", str(schema), "-o", str(output), "-"]
+    outer = ["/usr/bin/env", "-i", f"HOME={Path.home()}",
+             f"PATH={Path.home() / '.local/bin'}:/usr/bin", "LANG=C.UTF-8", *command]
+    code, stdout, stderr = invoke(outer, timeout=timeout, unit=unit, input_text=prompt, scratch=repo)
+    events = []
+    for line in stdout.splitlines():
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    thread = next((event.get("thread_id") for event in events if event.get("type") == "thread.started"), None)
+    facts = {"exit": code, "event_count": len(events), "thread": thread,
+             "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+             "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
+    failure_text = (stderr + stdout).lower()
+    if code or not completed_run(events) or not output.is_file():
+        facts["classification"] = next(
+            (category for category, needles in {
+                "auth": (b"unauthorized", b"authentication required", b"login required"),
+                "quota": (b"rate limit", b"quota", b"usage limit"),
+                "sandbox": (b"bwrap:", b"landlock", b"sandbox policy"),
+                "schema": (b"schema",),
+            }.items() if any(needle in failure_text for needle in needles)), "provider"
+        )
+        raise ValueError(f"Codex did not produce a completed report: {json.dumps(facts)}")
+    try:
+        report = json.loads(output.read_text())
+    finally:
+        output.unlink(missing_ok=True)
+    return report, facts
+
+BUILD = ("apps/desktop/", "crates/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/", "docs/development/", "tools/devdeck_verify/")
+DESKTOP = ("apps/desktop/", "docs/development/")
+CORE = ("crates/app-core/", "crates/terminal-engine/", "crates/persistence/", "docs/development/")
+NATIVE = ("apps/desktop/src-tauri/", "apps/desktop/src/terminal-api.ts", "apps/desktop/tests/", "docs/development/", "tools/devdeck_verify/")
+PRODUCT = CORE + DESKTOP + ("Cargo.toml", "Cargo.lock", "tools/devdeck_verify/")
+SCOPES = dict(zip(range(6, 30), (
+    BUILD, CORE + ("Cargo.toml", "Cargo.lock"), CORE + ("apps/desktop/src/TerminalView.tsx",),
+    CORE + ("apps/desktop/src/terminal-api.ts",), NATIVE, DESKTOP,
+    DESKTOP, PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT,
+    ("docs/development/", "tools/devdeck_verify/"), PRODUCT, PRODUCT, PRODUCT, ("docs/development/", "tools/devdeck_verify/", "apps/desktop/tests/"),
+    PRODUCT + (".github/workflows/",), PRODUCT, NATIVE + ("tools/devdeck_verify/",), ("docs/development/", "tools/devdeck_verify/"),
+    ("docs/", "README.md", "tools/devdeck_verify/"), ("docs/release/", "tools/devdeck_verify/"),
+)))
+
+SCHEMA = {
+    "type": "object", "properties": {
+        "decision": {"type": "string", "enum": ["implemented", "accept", "repair", "blocked"]},
+        "summary": {"type": "string"},
+    }, "required": ["decision", "summary"], "additionalProperties": False,
+}
+
+
+def task_scope(key):
+    return SCOPES[int(key.split("-")[1])]
+
+
+def write_register(root, db):
+    path = root / "TASKS.md"
+    committed = git(root, "show", "HEAD:TASKS.md").decode()
+    before = path.read_text()
+
+    def row(match):
+        key, title, deps, _, owner, note = match.groups()
+        item = state(db, key)
+        if not item["evidence"]:
+            return match[0]
+        evidence = item["evidence"].replace("|", "/").replace("\n", " ")[:330]
+        return f"| {key} | {title} | {deps} | {item['status']} | {owner} | {evidence} |"
+
+    after = ROW.sub(row, committed)
+    changes = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if changes not in {b"", b" M TASKS.md\0"} or before not in {committed, after}:
+        raise ValueError("User worktree changes detected. Integration is paused.")
+    if before != after:
+        private_write(path, after)
+    if not clean(root):
+        git(root, "add", "--", "TASKS.md")
+        git(root, "commit", "-m", "docs: checkpoint DevDeck task outcomes")
+
+
+def task_prompt(task, base, scopes, previous):
+    return (
+        f"Implement only {task.id} ({task.title}) at revision {base}. Read AGENTS.md, TASKS.md, "
+        f"the matching requirements in docs/MASTER_PLAN.md, and existing implementation before editing. "
+        f"Observable acceptance: {task.detail} Allowed write scope: {', '.join(scopes)}. "
+        f"Previous coordinator finding: {previous[:1800] or 'none'}. "
+        "Make the smallest complete change. Add meaningful regression tests where behavior changes. "
+        "Never weaken tests or gate checks. Do not stage, commit, push, use credentials, contact servers, "
+        "or change the host. Leave the completed diff in this checkout, including new files. "
+        + ("Existing Rust source changes may address formatting and build diagnostics only. "
+           "Include at least one meaningful Playwright-run test that requires no installed browser. "
+           if task.id == "TASK-006" else "")
+        + ("Create a targeted executable Python verifier at tools/devdeck_verify/"
+           f"{task.id.lower()}.py when the task needs external evidence. It must assert the actual behavior "
+           f"before emitting {task.id} PASS. An unavailable prerequisite must fail the check. "
+           if task.id in {"TASK-010", "TASK-012", "TASK-018", "TASK-019", "TASK-020", "TASK-022",
+                          "TASK-023", "TASK-024", "TASK-025", "TASK-026", "TASK-027", "TASK-028", "TASK-029"}
+           else "")
+        +
+        "If genuinely blocked, return decision blocked and state exactly what is missing."
+    )
+
+
+def reviewer_prompt(task, base, checks, diff_paths):
+    return (
+        f"Independently review the checked-out candidate commit against {base} for {task.id}. "
+        f"Observable acceptance: {task.detail} Candidate changes: {', '.join(diff_paths)}. "
+        f"The coordinator's fixed commands finished as follows: {checks}. "
+        "Inspect the actual git diff and connected code. Look for missing behavior, weak tests, "
+        "security regressions, and changes outside the approved scope. The workspace is read-only. "
+        "Return accept only when the entire task is evidenced. Return repair with the specific finding "
+        "or blocked for a prerequisite the implementer cannot safely obtain."
+    )
+
+
+def clone(root, target, base):
+    git(root, "clone", "--quiet", "--no-local", "--no-checkout", "--", str(root), str(target))
+    git(target, "checkout", "--quiet", "--detach", base)
+    git(target, "remote", "remove", "origin")
+
+
+def artifact_id(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def bounded_summary(value):
+    if not isinstance(value, str):
+        return "invalid report summary"
+    value = re.sub(r"[^\x20-\x7e]", " ", value)
+    return re.sub(r"(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|ya29\.[\w-]+|(?i:bearer) +\S+)",
+                  "[redacted]", value)[:1500]
+
+
+def attempt_task(root, directory, db, task, check, scopes, provider=exec_codex):
+    row = state(db, task.id)
+    base = head(root)
+    unit = f"devdeck-attempt-{uuid.uuid4().hex}"
+    attempt = directory / f"{task.id.lower()}-{row['attempts'] + 1}-{unit[-8:]}"
+    attempt.mkdir()
+    repo = attempt / "work"
+    schema = attempt / "schema.json"
+    schema.write_text(json.dumps(SCHEMA))
+    output = attempt / "report.json"
+    transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
+    clone(root, repo, base)
+    prompt = task_prompt(task, base, scopes, row["evidence"])
+    if task.id == "TASK-006" and provider is exec_codex:
+        from tools.devdeck_harness.gates import rust_toolchain
+        toolchain, _ = rust_toolchain()
+        bin_path = toolchain / "bin"
+        prompt += f" The existing approved Rust toolchain is readable at {bin_path}. Use {bin_path}/cargo fmt --all. The coordinator runs offline Rust tests, Clippy, Vite and Playwright separately."
+        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes, (toolchain,))
+    else:
+        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
+    detail = bounded_summary(report.get("summary"))
+    if report.get("decision") == "blocked":
+        transition(db, task.id, "BLOCKED", detail)
+        return
+    if report.get("decision") != "implemented":
+        raise ValueError(f"Implementation did not report completion: {detail}")
+    if head(repo) != base:
+        raise ValueError("The worker changed Git history")
+    changed = changed_files(repo, scopes)
+    if not changed:
+        raise ValueError("No allowed change was produced")
+    git(repo, "add", "--", *changed)
+    git(repo, "diff", "--cached", "--check")
+    git(repo, "commit", "-m", f"feat: complete {task.id}",
+        "-m", f"{task.title}\n\nDevDeck-Task: {task.id}\nDevDeck-Attempt: {unit}")
+    candidate = head(repo)
+    patch = attempt / "change.patch"
+    patch.write_bytes(git(repo, "diff", "--binary", base, candidate, "--"))
+    check_repo = attempt / "verified"
+    clone(repo, check_repo, candidate)
+    checks = check(root, check_repo, task.id)
+    transition(db, task.id, "IN_PROGRESS_VERIFY", "independent verification recorded",
+               base=base, unit=unit)
+    review, reviewer_facts = provider(
+        check_repo, reviewer_prompt(task, base, checks, changed), "review",
+        schema, output, unit + "-review",
+    )
+    if review.get("decision") == "blocked":
+        transition(db, task.id, "BLOCKED", bounded_summary(review.get("summary")))
+        return
+    if review.get("decision") != "accept":
+        raise ValueError(f"Independent review requires repair: {bounded_summary(review.get('summary'))}")
+    if head(root) != base or not clean(root) or not clean(check_repo):
+        raise ValueError("The integration or verification checkout changed during the attempt")
+    git(root, "fetch", "--no-tags", "--no-write-fetch-head", str(repo), candidate)
+    evidence = {
+        "checks": checks, "candidate": candidate, "base": base, "paths": changed,
+        "patch_sha256": artifact_id(patch), "provider": provider_facts, "review": reviewer_facts,
+    }
+    private_write(attempt / "evidence.json", json.dumps(evidence, indent=2) + "\n")
+    transition(db, task.id, "IN_REVIEW", f"Candidate checks and fresh review passed; evidence {attempt.name}",
+               base=base, candidate=candidate, patch=str(patch))
+
+
+def integrate(root, db, row, check):
+    candidate = row["candidate"]
+    current = head(root)
+    if not clean(root):
+        raise RuntimeError("Integration branch changed outside its checkpoint")
+    if integration_position(row, current) == "pending":
+        git(root, "merge", "--ff-only", candidate)
+    outcome = check(root, root, row["id"])
+    transition(db, row["id"], "DONE", f"{row['evidence']}; integrated {candidate[:12]}; {outcome}")
+
+
+def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_codex, project=write_register):
+    for row in db.execute("SELECT * FROM tasks WHERE status NOT IN ('DONE','TODO','BLOCKED')").fetchall():
+        if row["status"] == "IN_REVIEW":
+            integrate(root, db, row, check)
+        else:
+            service_stop(row["unit"])
+            if row["unit"]:
+                service_stop(row["unit"] + "-review")
+            transition(db, row["id"], "TODO" if row["attempts"] < ATTEMPTS else "BLOCKED",
+                       "Recovered interrupted attempt without accepting its changes")
+    project(root, db)
+    while True:
+        if (directory / "stop").exists():
+            return "STOPPED"
+        available = ready(db, graph)
+        if not available:
+            return "RELEASE READY" if all(state(db, key)["status"] == "DONE" for key in graph) else "BLOCKED"
+        key = available[0]
+        task = graph[key]
+        try:
+            attempt_task(root, directory, db, task, check, scope(key), provider)
+        except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
+            row = state(db, key)
+            note = bounded_summary(str(error))
+            repeated = sum(1 for event in db.execute(
+                "SELECT 1 FROM events WHERE task=? AND detail=?", (key, note)
+            ))
+            attempts_left = row["attempts"] < ATTEMPTS
+            if attempts_left and not repeated:
+                transition(db, key, "TODO", note)
+            elif attempts_left and row["attempts"] < 2:
+                transition(db, key, "TODO", note)
+            else:
+                transition(db, key, "BLOCKED", note)
+        row = state(db, key)
+        if row["status"] == "IN_REVIEW":
+            try:
+                integrate(root, db, row, check)
+            except ValueError as error:
+                transition(db, key, "BLOCKED", f"Post-integration check failed; commit preserved: {bounded_summary(str(error))}")
+        project(root, db)
+
+
+def config_run(db, digest, revision):
+    identity = {"plan": digest, "coordinator": revision}
+    with db:
+        for key, value in identity.items():
+            row = db.execute("SELECT value FROM run WHERE key=?", (key,)).fetchone()
+            if row and row["value"] != value:
+                raise ValueError(f"The {key} changed since the run was created")
+            db.execute("INSERT OR IGNORE INTO run(key,value) VALUES (?,?)", (key, value))
+
+
+def main():
+    from tools.devdeck_harness.gates import verify
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["run", "resume", "status", "stop"])
+    parser.add_argument("--repo", required=True, type=Path)
+    parser.add_argument("--state", required=True, type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    root, directory = args.repo.resolve(strict=True), args.state.resolve()
+    if directory.is_relative_to(root) or directory == Path.home():
+        parser.error("Use a private run directory outside the repository")
+    directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+    if directory.stat().st_mode & 0o077:
+        parser.error("Run directory must be private")
+    if args.action == "stop":
+        (directory / "stop").touch()
+        return 0
+    with open_journal(directory / "journal.db") as db:
+        if args.action == "status":
+            for item in db.execute("SELECT id,status,attempts,evidence FROM tasks ORDER BY rowid"):
+                print(json.dumps(dict(item)))
+            return 0
+        with run_lock(directory):
+            if args.action == "resume":
+                (directory / "stop").unlink(missing_ok=True)
+            graph, digest = load_graph(root)
+            revision = hashlib.sha256(b"".join(path.read_bytes() for path in sorted(TOOLS.glob("*.py")))).hexdigest()
+            config_run(db, digest, revision)
+            seed(db, graph)
+            if any(state(db, key)["status"] != "DONE" for key in ("HARNESS-001", "HARNESS-002", "HARNESS-003")):
+                raise ValueError("The three bootstrap harness gates must be verified before product execution")
+            if state(db, "HARNESS-004")["status"] != "DONE":
+                if not re.fullmatch(r"[0-9a-f]{32}", os.environ.get("INVOCATION_ID", "")):
+                    raise ValueError("Initial launch must be a managed systemd user service")
+                transition(db, "HARNESS-004", "DONE", f"Managed user service started; verified runner SHA-256 {revision}")
+            outcome = drive(root, directory, db, graph, verify)
+            private_write(directory / "status.json", json.dumps({"outcome": outcome, "head": head(root)}) + "\n")
+            print(outcome)
+            return 0 if outcome in {"RELEASE READY", "STOPPED"} else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
