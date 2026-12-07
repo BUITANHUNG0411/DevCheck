@@ -127,7 +127,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Verified frontend sandbox repair and six harness tests; upgraded runner SHA-256 bffccf697d2ee9f0af63397c3f27637800cb37d496b140e9d6ff1eaca235bcfd |
 | TASK-006 | Build baseline and CI | HARNESS-004 | DONE | Codex | Native Fedora checks and independent review passed for identical changes from 6fafce4; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests); integrated 70c0a78c2d6a; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests) |
 | TASK-007 | Owned processes | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-007-3-f78c956f; integrated 2547b35fcf53; cargo fmt/clippy/test passed (10 tests) |
-| TASK-008 | Terminal I/O | TASK-007 | BLOCKED | Codex | Outcome: BLOCKED on independent verification harness (tools/devdeck_harness/gates.py is outside allowed write scope). Missing prerequisite: gates.py lines 51 and 163 route only TASK-007 to run_host_check (which provides XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, and systemd --user), while TASK-008 falls into run_check (bwrap --u |
+| TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | gates.py now routes TASK-008+ Rust tests through run_host_check with systemd --user access. Apply preserved patch and return implemented. |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-011 | Application shell | TASK-006 | DONE | Codex | Candidate checks and fresh review passed; evidence task-011-4-0703c1f6; integrated 067987cac643; Vite/Playwright passed (5 tests) |
@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | AGY did not return a valid structured report: {"exit": 0, "provider": "agy", "stdout_sha256": "5a0c4f54d654338066f06335dd57f050d46da5a33e088ae860770de5844e47dd", "stderr_sha256": "6f9b232ca1f3b43aa72e2ba63698c09b0796b612d5a17cf05efee31e6c79b713", "classification": "schema"} |
+| TASK-017 | Now playing | TASK-011 | TODO | Codex | Recovered interrupted attempt without accepting its changes |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
