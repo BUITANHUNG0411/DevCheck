@@ -130,7 +130,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-011 | Application shell | TASK-006 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-011 | Application shell | TASK-006 | BLOCKED | Codex | **Outcome**   TASK-011 is implemented in the checkout. Browser acceptance remains blocked.  **Changes**   `apps/desktop/src/` now provides all six destinations, a responsive dashboard, System/Dark/Light settings, and keyboard focus management. Overview and Terminal share the existing session state. Integrations assigned to later |
 | TASK-012 | Terminal Workspace | TASK-010, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-013 | Project registration | TASK-009, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
