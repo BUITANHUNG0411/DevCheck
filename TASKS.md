@@ -124,8 +124,8 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | HARNESS-001 | Durable scheduler | TASK-005 | DONE | Codex | Five scheduler, checkpoint, graph and boundary tests passed |
 | HARNESS-002 | Codex execution and verification | HARNESS-001 | DONE | Codex | Authenticated Codex, structured evidence, failed check repaired, independent review passed |
 | HARNESS-003 | Authenticated recovery canary | HARNESS-002 | DONE | Codex | Synthetic two-task chain recovered after coordinator exit between integration and final verification |
-| HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Managed user service started; verified runner SHA-256 2fcca4d89f8de75124c42dfbace301940bd8a4978aa80ecbc1c058aec765d5d6 |
-| TASK-006 | Build baseline and CI | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Verified frontend sandbox repair and six harness tests; upgraded runner SHA-256 bffccf697d2ee9f0af63397c3f27637800cb37d496b140e9d6ff1eaca235bcfd |
+| TASK-006 | Build baseline and CI | HARNESS-004 | TODO | Codex | Independent check exit 1:  |
 | TASK-007 | Owned processes | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
