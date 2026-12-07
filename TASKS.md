@@ -138,7 +138,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-017 | Now playing | TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-019 | Development AGY canary | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-021 | Orchestration service | TASK-020 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-022 | Worker review and integration | TASK-020, TASK-021 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
