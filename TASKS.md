@@ -130,7 +130,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-011 | Application shell | TASK-006 | TODO | Codex | Independent review requires repair: 1. **Outcome**   TASK-011 needs repair. If the first terminal-list request fails, the dashboard reports an error while the workbench renders the empty-session prompt  Open a terminal.  The app has no session data at that point. Render an error-specific workbench state for that path while prese |
+| TASK-011 | Application shell | TASK-006 | TODO | Codex | Codex did not produce a completed report: {"exit": 1, "event_count": 4, "thread": "01a251c3-6554-7780-87d7-ad4cad43faac", "stdout_sha256": "0568f669300fd5d52168574bab07209c4c5b7511d702f24d69b2e06a0397789f", "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "classification": "provider"} |
 | TASK-012 | Terminal Workspace | TASK-010, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-013 | Project registration | TASK-009, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
