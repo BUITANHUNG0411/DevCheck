@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { errorMessage, terminalApi, type Session } from './terminal-api';
 
 export function TerminalView({ session, onError }: { session: Session; onError: (error: string) => void }) {
+  const searchButton = useRef<HTMLButtonElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const search = useRef<SearchAddon | null>(null);
@@ -27,19 +28,23 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
     if (!host.current) return;
     const fit = new FitAddon();
     const find = new SearchAddon();
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const term = new Terminal({
       allowProposedApi: true,
       scrollback: 4000,
       fontFamily: '"Cascadia Mono", "DejaVu Sans Mono", monospace',
       fontSize: 14,
       lineHeight: 1.2,
-      cursorBlink: true,
+      cursorBlink: !motion.matches,
       disableStdin: !live.current,
       theme: { background: '#0e131b', foreground: '#d5e0ef', cursor: '#76e3ba', selectionBackground: '#374d5e' },
     });
     term.loadAddon(fit);
     term.loadAddon(find);
     term.open(host.current);
+    term.textarea?.setAttribute('aria-describedby', 'terminal-keyboard-hint');
+    const updateMotion = () => { term.options.cursorBlink = !motion.matches; };
+    motion.addEventListener('change', updateMotion);
     terminal.current = term;
     search.current = find;
 
@@ -63,6 +68,13 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
       if (attached) sendInput.current(Uint8Array.from(data, char => char.charCodeAt(0)));
     });
     term.attachCustomKeyEventHandler(event => {
+      if (event.key === 'F6' && !event.altKey && event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (event.type === 'keydown') {
+          event.preventDefault();
+          searchButton.current?.focus();
+        }
+        return false;
+      }
       if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey || !navigator.clipboard) return true;
       if (event.code === 'KeyC') {
         void navigator.clipboard.writeText(term.getSelection()).catch(error => onError(errorMessage(error)));
@@ -111,6 +123,7 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
       search.current = null;
       fitTerminal.current = () => {};
       observer.disconnect();
+      motion.removeEventListener('change', updateMotion);
       term.dispose();
     };
   }, [session.id, onError]);
@@ -128,7 +141,7 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
   return <>
     <div className="terminal-tools">
       <span className="terminal-path" title={session.launch.cwd}>{session.launch.cwd}</span>
-      <button className="icon-button" aria-label="Search terminal output" aria-pressed={searching}
+      <button ref={searchButton} className="icon-button" aria-label="Search terminal output" aria-pressed={searching}
         onClick={() => { setSearching(!searching); if (searching) find(''); }}><Search size={16} /></button>
       <button className="icon-button" aria-label="Copy terminal selection" onClick={() => {
         const selection = terminal.current?.getSelection();
@@ -144,6 +157,7 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
       <button type="submit" disabled={!query}>Next match</button>
       <span role="status">{found ? '' : 'No match'}</span>
     </form>}
+    <p className="terminal-hint muted" id="terminal-keyboard-hint">Press Ctrl+F6 to move focus from terminal input to the toolbar.</p>
     <div className="terminal-screen" ref={host} />
   </>;
 }
