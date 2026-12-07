@@ -436,6 +436,14 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_codex):
     output = attempt / "report.json"
     transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
     clone(root, repo, base)
+    previous = list(directory.glob(f"{task.id.lower()}-{row['attempts']}-*/change.patch"))
+    if len(previous) == 1 and previous[0].is_file():
+        try:
+            git(repo, "apply", "--check", str(previous[0]))
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            git(repo, "apply", str(previous[0]))
     prompt = task_prompt(task, base, scopes, row["evidence"])
     if task.id == "TASK-006" and provider is exec_codex:
         from tools.devdeck_harness.gates import rust_toolchain

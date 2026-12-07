@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import uuid
 
 from tools.devdeck_harness.coordinator import git, invoke
 
@@ -27,7 +28,13 @@ def run_check(repo, command, *, frontend=None, rust=None):
     mounts = ["--ro-bind", str(repo), "/repo"]
     if frontend:
         node, modules = frontend
-        mounts += ["--ro-bind", str(node), "/node", "--ro-bind", str(modules), "/repo/apps/desktop/node_modules"]
+        mounts += ["--ro-bind", str(node), "/node", "--ro-bind", str(modules), "/modules"]
+        command = [
+            "/usr/bin/bash", "-ec", 'set -o pipefail; mkdir /tmp/desktop; '
+            'tar -C /repo/apps/desktop --exclude=./node_modules --exclude=./dist -cf - . '
+            '| tar -C /tmp/desktop -xf -; cp -a /modules /tmp/desktop/node_modules; '
+            'cd /tmp/desktop; exec "$@"', "devdeck-frontend-check", *command,
+        ]
     if rust:
         tool, registry = rust
         mounts += ["--ro-bind", str(tool), "/rust", "--ro-bind", str(registry), "/registry"]
@@ -43,14 +50,14 @@ def run_check(repo, command, *, frontend=None, rust=None):
         "--setenv", "SHELL", "/bin/sh", "--setenv", "CI", "true", "--setenv", "CARGO_INCREMENTAL", "0",
         "--setenv", "TMPDIR", "/tmp", "--setenv", "npm_config_offline", "true",
         "--setenv", "NODE_OPTIONS", "--disable-wasm-trap-handler --max-old-space-size=512",
-        "--chdir", "/repo/apps/desktop" if frontend else "/repo", "/usr/bin/prlimit",
-        "--cpu=1150", "--as=8589934592" if frontend else "--as=4294967296",
-        "--nproc=256", "--fsize=268435456", "--nofile=512", "--", *command,
+        "--chdir", "/repo", "/usr/bin/prlimit",
+        "--cpu=1150", "--as=34359738368" if frontend else "--as=4294967296",
+        "--nproc=256", "--fsize=268435456", "--nofile=8192", "--", *command,
     ]
-    code, stdout, stderr = invoke(args, timeout=1200)
+    code, stdout, stderr = invoke(args, timeout=1200, unit=f"devdeck-attempt-{uuid.uuid4().hex}")
     result = (stdout + stderr).decode(errors="replace")
     if code:
-        lines = [line for line in result.splitlines() if re.search(r"error|fail|No tests|could not", line, re.I)]
+        lines = [line for line in result.splitlines() if re.search(r"bwrap:|error|fail|No tests|could not", line, re.I)]
         raise ValueError(f"Independent check exit {code}: {' '.join(lines[-5:])[:850]}")
     return result
 

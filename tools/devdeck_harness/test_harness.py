@@ -1,8 +1,10 @@
 import tempfile
 import unittest
+import shutil
 from pathlib import Path
 
 from tools.devdeck_harness import coordinator as h
+from tools.devdeck_harness import gates
 
 
 class SchedulerTest(unittest.TestCase):
@@ -53,6 +55,22 @@ class SchedulerTest(unittest.TestCase):
         self.assertFalse(h.completed_run([{"type": "turn.started"}]))
         self.assertFalse(h.completed_run([{"type": "turn.completed"}, {"type": "error"}]))
         self.assertTrue(h.completed_run([{"type": "thread.started"}, {"type": "turn.completed"}]))
+
+    def test_frontend_gate_keeps_checkout_read_only_without_dependency_directory(self):
+        checkout = self.root / "checkout"
+        desktop = checkout / "apps/desktop"
+        desktop.mkdir(parents=True)
+        (desktop / "input.txt").write_text("checked-in\n")
+        dependencies = self.root / "dependency-cache"
+        dependencies.mkdir()
+        (dependencies / "module.txt").write_text("cached\n")
+        node = Path(shutil.which("node")).resolve(strict=True).parent.parent
+        output = gates.run_check(checkout, ["/bin/sh", "-ec",
+            "cat input.txt node_modules/module.txt; printf generated > generated.txt"],
+            frontend=(node, dependencies))
+        self.assertEqual(output, "checked-in\ncached\n")
+        self.assertFalse((desktop / "node_modules").exists())
+        self.assertFalse((desktop / "generated.txt").exists())
 
 
 if __name__ == "__main__":
