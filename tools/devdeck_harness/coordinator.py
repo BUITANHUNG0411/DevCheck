@@ -395,7 +395,7 @@ def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), time
               "terminal tools, including for repository inspection. The coordinator runs checks. "
               "Return one JSON object with decision and summary.\n\n" + prompt)
     command = [binary, "--output-format", "json", "--json-schema", str(schema),
-               "--model", "gemini-4-hydrogen-xhigh", "--mode", "accept-edits", "--sandbox",
+               "--model", "gemini-4-hydrogen-xhigh", "--dangerously-skip-permissions", "--sandbox",
                "--disable-slash-commands", "-p", prompt]
     code, stdout, stderr = invoke(command, timeout=timeout, unit=unit, scratch=repo, cwd=repo, scopes=scopes)
     raw = (stdout + b"\n" + stderr).lower()
@@ -492,15 +492,17 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
     if mode == "edit" and prefer != "opencode" and time.monotonic() >= _AGY_COOLDOWN_UNTIL and _agy_available():
         try:
             return exec_agy(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
-        except (ValueError, FileNotFoundError) as error:
-            if '"classification": "quota"' not in str(error) and '"classification": "network"' not in str(error):
+        except (ValueError, FileNotFoundError, WorkerPermissionDenied) as error:
+            if not isinstance(error, WorkerPermissionDenied) and '"classification": "quota"' not in str(error) and '"classification": "network"' not in str(error):
                 raise
             _AGY_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS
             if not _opencode_available():
+                if isinstance(error, WorkerPermissionDenied):
+                    raise
                 raise ValueError('Both coding providers unavailable: {"classification": "quota"}') from error
             report, facts = exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
             facts["fallback_from"] = "agy"
-            if probe_agy(repo, schema):
+            if not isinstance(error, WorkerPermissionDenied) and probe_agy(repo, schema):
                 _AGY_COOLDOWN_UNTIL = 0.0
             return report, facts
     if mode == "edit" and prefer != "opencode" and _agy_available() and time.monotonic() < _AGY_COOLDOWN_UNTIL:

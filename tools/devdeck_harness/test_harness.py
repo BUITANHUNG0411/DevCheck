@@ -156,7 +156,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertIn("--model", cmd)
         self.assertIn("gemini-4-hydrogen-xhigh", cmd)
         self.assertNotIn("--effort", cmd)
-        self.assertEqual(cmd[cmd.index("--mode") + 1], "accept-edits")
+        self.assertIn("--dangerously-skip-permissions", cmd)
         self.assertEqual(cmd[-2], "-p")
         self.assertIn("Do not invoke Bash", cmd[-1])
         self.assertTrue(cmd[-1].endswith("do work"))
@@ -250,6 +250,19 @@ class SchedulerTest(unittest.TestCase):
              patch.object(h, "_opencode_available", return_value=True):
             report, _ = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
             self.assertEqual(report["summary"], "oc")
+            oc.assert_called_once()
+
+
+    def test_agy_permission_denied_falls_back_to_opencode(self):
+        self.addCleanup(setattr, h, "_AGY_COOLDOWN_UNTIL", 0.0)
+        h._AGY_COOLDOWN_UNTIL = 0.0
+        with patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_agy", side_effect=h.WorkerPermissionDenied("denied")), \
+             patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": "oc"}, {"provider": "opencode"})) as oc:
+            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
+            self.assertEqual(report["summary"], "oc")
+            self.assertEqual(facts["fallback_from"], "agy")
             oc.assert_called_once()
 
 
