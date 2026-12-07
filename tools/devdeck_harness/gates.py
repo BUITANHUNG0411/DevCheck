@@ -47,14 +47,14 @@ def preflight(root, key):
         raise ValueError("systemctl --user cannot reach the runner's user manager")
     number = int(key.split("-")[1])
     if number in RUST:
+        if number >= 7:
+            try:
+                run_host_check(root, ["/bin/sh", "-ec", "test -r /sys/fs/cgroup/cgroup.controllers && "
+                                      "systemctl --user show --property=Version --value"])
+            except ValueError as error:
+                raise ValueError("PTY acceptance requires a disposable Fedora user manager and "
+                                 "delegated cgroup v2 inside the verification environment") from error
         run_check(root, ["/bin/sh", "-ec", "cargo --version && rustc --version"], rust=rust_toolchain())
-    if key == "TASK-007":
-        try:
-            run_host_check(root, ["/bin/sh", "-ec", "test -r /sys/fs/cgroup/cgroup.controllers && "
-                                  "systemctl --user show --property=Version --value"])
-        except ValueError as error:
-            raise ValueError("PTY acceptance requires a disposable Fedora user manager and "
-                             "delegated cgroup v2 inside the verification environment") from error
     if number in FRONTEND:
         command = "node --version && npm --version"
         if number >= 11:
@@ -160,7 +160,7 @@ def verify(integration, repo, key):
     number = int(key.split("-")[1])
     outcomes = []
     if number in RUST:
-        if key == "TASK-007":
+        if number >= 7:
             result = run_host_check(repo, ["/usr/bin/bash", "-ec",
                 'cargo fmt --all -- --check; '
                 'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
