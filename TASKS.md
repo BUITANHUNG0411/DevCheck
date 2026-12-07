@@ -130,7 +130,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-011 | Application shell | TASK-006 | TODO | Codex | Independent review requires repair: 1. In apps/desktop/src/main.tsx:185 render an error-specific workbench state when the initial terminal-list request fails (preserving focus when a later poll fails after an empty result) and add a browser assertion in apps/desktop/tests/shell.spec.ts:152. 2. In apps/desktop/tests/shell.spec.ts |
+| TASK-011 | Application shell | TASK-006 | DONE | Codex | Candidate checks and fresh review passed; evidence task-011-4-0703c1f6; integrated 067987cac643; Vite/Playwright passed (5 tests) |
 | TASK-012 | Terminal Workspace | TASK-010, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-013 | Project registration | TASK-009, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
