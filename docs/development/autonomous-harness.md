@@ -34,4 +34,12 @@ Use `stop` with the same options to request a pause at a task boundary. Use `res
 
 The worker only receives its allowed paths and acceptance criteria. Attempts use isolated Git checkouts and Codex scoped permissions. The coordinator runs named checks with no credentials in a Bubblewrap sandbox using a read-only candidate and offline build caches. It stores hashes and structured checks instead of raw provider output. The reviewed commit is fast-forwarded only from its recorded base. A changed integration checkout prevents automatic integration.
 
-A task that lacks its verified prerequisites stays blocked. The scheduler continues with independent tasks. A blocker in native packaging or provider checks cannot result in a release-ready verdict. AGY is optional for development. The first runner uses Codex when AGY capability and isolation have not been verified.
+A task that lacks its verified prerequisites stays blocked. The scheduler continues with independent tasks. A blocker in native packaging or provider checks cannot result in a release-ready verdict.
+
+## TASK-019 development AGY canary
+
+**Result on 2026-12-08 at `dd4fe81c24cc478811c8f0b25d5141a7572c9af0`** — use Codex for all development assignments. The offline preflight found no `agy` on the runner's `PATH` (including `/usr/bin` and `/bin`) or in `/usr/local/bin`, `~/.local/bin`, or `~/.antigravity/bin`. The live canary stopped before invocation. It requires a supported AGY executable and authorization to use cached authentication and contact the provider. This run had neither a discoverable executable nor that authorization.
+
+Keep development assignments on Codex until an authorized synthetic AGY run verifies cached authentication, automatic `AGENTS.md` discovery, file and command isolation, timeout cleanup, and denied actions. Inspect `agy --print` streaming JSON events and the filesystem independently, including the captured diff and writes outside the assigned path. A zero exit after a denial is insufficient evidence. Verify that provider traffic is permitted only for the provider and that worker subprocesses cannot access the network. The shipped provider checks belong to TASK-023.
+
+Run `python3 -B tools/devdeck_verify/task-019.py` from the repository root to verify the fallback. The check runs the development scheduler with a synthetic task and intercepts the dispatch before any worker launch. `TASK-019 PASS` confirms the scheduler selected its existing Codex adapter for the task.
