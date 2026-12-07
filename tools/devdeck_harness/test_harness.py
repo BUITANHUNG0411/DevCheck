@@ -88,20 +88,29 @@ class SchedulerTest(unittest.TestCase):
     def test_extract_opencode_report_reads_text_events(self):
         stream = "\n".join([
             json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
-            json.dumps({"type": "text", "part": {"type": "text", "text": 'Done:\n{"decision":"implemented","summary":"ok"}'}}),
+            json.dumps({"type": "text", "part": {"type": "text", "text": 'Example {"decision":"blocked","summary":"ignore"}\n{"decision":"implemented","summary":"ok"}'}}),
             json.dumps({"type": "step_finish", "part": {"type": "step-finish"}}),
         ]).encode()
         self.assertEqual(h.extract_opencode_report(stream), {"decision": "implemented", "summary": "ok"})
 
-    def test_exec_with_fallback_uses_opencode_only_on_quota(self):
-        quota_error = ValueError('Codex did not produce a completed report: {"classification": "quota"}')
-        with patch.object(h, "exec_codex", side_effect=quota_error), \
-             patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": "oc"}, {"provider": "opencode"})) as oc, \
-             patch.object(h.shutil, "which", return_value="/usr/bin/opencode"):
-            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
-            self.assertEqual(report["summary"], "oc")
-            self.assertEqual(facts["provider"], "opencode")
-            oc.assert_called_once()
+    def test_exec_with_fallback_uses_opencode_on_quota_auth_provider(self):
+        for kind in ("quota", "auth", "provider"):
+            h._CODEX_COOLDOWN_UNTIL = 0.0
+            err = ValueError(f'Codex did not produce a completed report: {{"classification": "{kind}"}}')
+            with patch.object(h, "exec_codex", side_effect=err), \
+                 patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": kind}, {"provider": "opencode"})) as oc, \
+                 patch.object(h, "_opencode_available", return_value=True):
+                report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
+                self.assertEqual(report["summary"], kind)
+                self.assertEqual(facts["provider"], "opencode")
+                oc.assert_called_once()
+        # Cooldown skips dead Codex on immediate next call after auth/quota
+        with patch.object(h, "exec_codex", side_effect=AssertionError("cooldown should skip codex")), \
+             patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": "cooled"}, {"provider": "opencode"})), \
+             patch.object(h, "_opencode_available", return_value=True):
+            report, _ = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
+            self.assertEqual(report["summary"], "cooled")
+        h._CODEX_COOLDOWN_UNTIL = 0.0
         other_error = ValueError('Codex did not produce a completed report: {"classification": "sandbox"}')
         with patch.object(h, "exec_codex", side_effect=other_error), \
              patch.object(h, "exec_opencode") as oc:

@@ -21,6 +21,8 @@ TASK_ID = r"(?:TASK|HARNESS)-\d{3}"
 ROW = re.compile(rf"^\| ({TASK_ID}) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$", re.M)
 TERMINAL = {"DONE", "BLOCKED"}
 ATTEMPTS = 6
+CODEX_COOLDOWN_SECONDS = 900
+_CODEX_COOLDOWN_UNTIL = 0.0
 LOG_LIMIT = 10 * 1024 * 1024
 TOOLS = Path(__file__).resolve().parent
 
@@ -237,9 +239,11 @@ def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=No
                     if remaining <= 0:
                         raise TimeoutError("Process did not finish inside its deadline")
                     if scratch:
-                        size = subprocess.check_output(["du", "-sb", "--", str(scratch)], timeout=10)
-                        if int(size.split()[0]) > 15 * 1024 ** 3:
-                            raise ValueError("Worker scratch exceeded 15 GiB")
+                        du = subprocess.run(["du", "-sb", "--", str(scratch)],
+                                            capture_output=True, text=True, timeout=10, check=False)
+                        if du.returncode == 0 and du.stdout.split():
+                            if int(du.stdout.split()[0]) > 15 * 1024 ** 3:
+                                raise ValueError("Worker scratch exceeded 15 GiB")
                     for key, _ in selector.select(min(remaining, 5)):
                         data = os.read(key.fd, 65536)
                         if not data:
@@ -336,6 +340,7 @@ def extract_opencode_report(stdout):
                 chunks.append(text)
     combined = "\n".join(chunks).strip()
     decoder = json.JSONDecoder()
+    found = None
     for index in range(len(combined)):
         if combined[index] != "{":
             continue
@@ -346,8 +351,14 @@ def extract_opencode_report(stdout):
         if (isinstance(candidate, dict)
                 and candidate.get("decision") in {"implemented", "accept", "repair", "blocked"}
                 and isinstance(candidate.get("summary"), str)):
-            return candidate
+            found = candidate
+    if found is not None:
+        return found
     raise ValueError("OpenCode did not return a valid schema JSON decision")
+
+
+def _opencode_available():
+    return bool(shutil.which("opencode") or (Path.home() / ".opencode/bin/opencode").is_file())
 
 
 def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
@@ -381,24 +392,29 @@ def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(),
              "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
              "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
     if code:
+        tail = (stderr + stdout).decode(errors="replace").splitlines()[-3:]
+        facts["detail"] = " ".join(tail)[:300]
         raise ValueError(f"OpenCode did not produce a completed report: {json.dumps(facts)}")
     report = extract_opencode_report(stdout)
     return report, facts
 
 
 def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
+    global _CODEX_COOLDOWN_UNTIL
     prefer = os.environ.get("DEVDECK_IMPLEMENTER", "auto").strip().lower()
-    if mode == "edit" and prefer == "opencode":
-        try:
-            return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
-        except ValueError:
-            return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+    if mode == "edit" and prefer == "opencode" and _opencode_available():
+        return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+    if _opencode_available() and time.monotonic() < _CODEX_COOLDOWN_UNTIL:
+        return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
     try:
         return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
     except ValueError as error:
-        if '"classification": "quota"' in str(error) and (
-            shutil.which("opencode") or (Path.home() / ".opencode/bin/opencode").is_file()
-        ):
+        message = str(error)
+        fallback_class = any(
+            f'"classification": "{kind}"' in message for kind in ("quota", "auth", "provider")
+        )
+        if fallback_class and _opencode_available():
+            _CODEX_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS
             return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
         raise
 
