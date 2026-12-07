@@ -1,0 +1,15 @@
+[package]
+name = "devdeck-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+devdeck-persistence = { path = "../persistence" }
+devdeck-terminal = { path = "../terminal-engine" }
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

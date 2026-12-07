@@ -1,0 +1,42 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+
+export type SessionState = 'creating' | 'starting' | 'running' | 'exited' | 'failed' | 'terminating' | 'terminated' | 'detached' | 'lost';
+
+export interface Session {
+  id: string;
+  name: string;
+  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent'; projectId: string | null; agentId: string | null };
+  state: SessionState;
+  pid: number | null;
+  processGroup: number | null;
+  createdAt: number;
+  lastActivity: number;
+  exitCode: number | null;
+  exitSignal: string | null;
+  error: string | null;
+}
+
+export const desktop = isTauri();
+
+export const finished = (state: SessionState) => ['exited', 'failed', 'terminated', 'lost'].includes(state);
+
+export const terminalApi = {
+  list: () => desktop ? invoke<Session[]>('terminal_list') : Promise.resolve([]),
+  create: (name: string, cwd: string | null) => invoke<Session>('terminal_create', { name, cwd }),
+  rename: (id: string, name: string) => invoke<void>('terminal_rename', { id, name }),
+  restart: (id: string) => invoke<Session>('terminal_restart', { id }),
+  stop: (id: string) => invoke<void>('terminal_stop', { id }),
+  input: (id: string, bytes: Uint8Array) => invoke<void>('terminal_input', { id, bytes: Array.from(bytes) }),
+  resize: (id: string, cols: number, rows: number) => invoke<void>('terminal_resize', { id, cols, rows }),
+  async read(id: string, offset: number) {
+    const bytes = await invoke<ArrayBuffer>('terminal_read', { id, offset });
+    const header = new DataView(bytes, 0, 9);
+    return {
+      offset: Number(header.getBigUint64(0, true)),
+      finished: header.getUint8(8) === 1,
+      bytes: new Uint8Array(bytes, 9),
+    };
+  },
+};
+
+export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);

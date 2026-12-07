@@ -1,0 +1,19 @@
+[package]
+name = "devdeck-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+anyhow.workspace = true
+devdeck-core = { path = "../../../crates/app-core" }
+devdeck-terminal = { path = "../../../crates/terminal-engine" }
+tauri = "2"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

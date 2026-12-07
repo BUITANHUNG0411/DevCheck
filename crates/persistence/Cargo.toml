@@ -1,0 +1,15 @@
+[package]
+name = "devdeck-persistence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+devdeck-terminal = { path = "../terminal-engine" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true
