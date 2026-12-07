@@ -23,6 +23,7 @@ TERMINAL = {"DONE", "BLOCKED"}
 ATTEMPTS = 6
 CODEX_COOLDOWN_SECONDS = 900
 _CODEX_COOLDOWN_UNTIL = 0.0
+_AGY_COOLDOWN_UNTIL = 0.0
 LOG_LIMIT = 10 * 1024 * 1024
 TOOLS = Path(__file__).resolve().parent
 
@@ -213,15 +214,31 @@ def service_stop(name):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None):
+def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None, cwd=None, scopes=None):
+    mounts = []
+    if scopes is not None:
+        if not unit or cwd is None:
+            raise ValueError("Scoped workers require a managed checkout")
+        # Production checkouts are <run>/<attempt>/work (or verified).
+        mounts = ["-p", f"ReadOnlyPaths={cwd.parent.parent}",
+                  "-p", f"ReadOnlyPaths={TOOLS.parents[1]}"]
+        for scope in scopes:
+            path = cwd / scope
+            if path.resolve() != path or not path.is_relative_to(cwd):
+                raise ValueError("Invalid worker mount")
+            if scope.endswith("/"):
+                path.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                mounts.extend(["-p", f"ReadWritePaths={path}"])
     if unit:
         command = [
             "systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", f"--unit={unit}",
+            *([f"--working-directory={cwd}"] if cwd else []),
             "-p", "CPUQuota=400%", "-p", "MemoryMax=8G", "-p", "TasksMax=256",
             "-p", f"RuntimeMaxSec={timeout}", "-p", "TimeoutStopSec=5s",
-            "-p", "LimitFSIZE=2147483648", "-p", "KillMode=control-group", *command,
+            "-p", "LimitFSIZE=2147483648", "-p", "KillMode=control-group", *mounts, *command,
         ]
-    with subprocess.Popen(command, start_new_session=True, env=env,
+    with subprocess.Popen(command, start_new_session=True, env=env, cwd=cwd,
                           stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
@@ -281,7 +298,8 @@ def codex_args(repo, mode, allowed=(), tools=()):
             runtime_paths[str(path)] = "write"
     fs = "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}" for path, access in runtime_paths.items()) + "}"
     return [
-        str(binary), "exec", "-C", str(repo),
+        str(binary), "exec", "-C", str(repo), "-m", "gpt-6.2-astra",
+        "-c", 'model_reasoning_effort="high"',
         "--ignore-user-config", "--json", "--color", "never",
         "-c", 'approval_policy="never"', "-c", "allow_login_shell=false",
         "-c", 'shell_environment_policy.inherit="none"', "-c", 'shell_environment_policy.set.PATH="/usr/bin"',
@@ -357,12 +375,63 @@ def extract_opencode_report(stdout):
     raise ValueError("OpenCode did not return a valid schema JSON decision")
 
 
+def _agy_available():
+    return bool(shutil.which("agy") or Path.home().joinpath(".local/bin/agy").is_file())
+
+
+def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
+    del output, tools
+    if mode != "edit":
+        raise ValueError("AGY is reserved for implementation; reviews require Codex")
+    binary = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
+    if not shutil.which("agy") and not Path(binary).is_file():
+        raise FileNotFoundError("AGY binary not found")
+    command = [binary, "--output-format", "json", "--json-schema", str(schema),
+               "--model", "gemini-4-hydrogen-xhigh", "--mode", "accept-edits", "--sandbox",
+               "--disable-slash-commands", "-p", prompt]
+    code, stdout, stderr = invoke(command, timeout=timeout, unit=unit, scratch=repo, cwd=repo, scopes=scopes)
+    raw = (stdout + b"\n" + stderr).lower()
+    facts = {"exit": code, "provider": "agy", "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+             "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
+    category = next((kind for kind, needles in {
+        "quota": (b"quota", b"rate limit", b"usage limit", b"resource exhausted"),
+        "auth": (b"unauthorized", b"authentication required", b"login required"),
+        "network": (b"network", b"connection reset", b"failed to fetch", b"timed out"),
+    }.items() if any(needle in raw for needle in needles)), "provider")
+    if code:
+        facts["classification"] = category
+        raise ValueError(f"AGY did not complete: {json.dumps(facts)}")
+    try:
+        payload = json.loads(stdout)
+        if payload.get("status") != "SUCCESS":
+            raise ValueError
+        report = payload.get("structured_output", payload.get("response"))
+        if isinstance(report, str):
+            report = json.loads(report)
+        if report.get("decision") not in {"implemented", "accept", "repair", "blocked"} or not isinstance(report.get("summary"), str):
+            raise ValueError
+    except (KeyError, AttributeError, TypeError, ValueError):
+        facts["classification"] = "schema"
+        raise ValueError(f"AGY did not return a valid structured report: {json.dumps(facts)}")
+    return report, facts
+
+
+def probe_agy(repo, schema, timeout=45):
+    probe = "Return JSON with decision implemented and summary quota probe only. Do not use tools or edit files."
+    try:
+        exec_agy(repo, probe, "edit", schema, repo / ".probe-report.json",
+                 "devdeck-attempt-" + uuid.uuid4().hex, timeout=timeout)
+        return True
+    except (ValueError, FileNotFoundError, TimeoutError, OSError):
+        return False
+
+
 def _opencode_available():
     return bool(shutil.which("opencode") or (Path.home() / ".opencode/bin/opencode").is_file())
 
 
 def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
-    del schema, output, tools, scopes
+    del schema, output, tools
     binary = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
     if not Path(binary).is_file():
         raise ValueError("OpenCode binary not found for quota fallback")
@@ -394,7 +463,8 @@ def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(),
     for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
         if os.environ.get(key):
             env_args.append(f"{key}={os.environ[key]}")
-    code, stdout, stderr = invoke([*env_args, *command], timeout=timeout, unit=unit + "-oc", scratch=repo)
+    code, stdout, stderr = invoke([*env_args, *command], timeout=timeout, unit=unit + "-oc", scratch=repo, cwd=repo,
+                                  scopes=scopes if mode == "edit" else ())
     facts = {"exit": code, "provider": "opencode",
              "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
              "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
@@ -407,8 +477,30 @@ def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(),
 
 
 def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
-    global _CODEX_COOLDOWN_UNTIL
+    global _CODEX_COOLDOWN_UNTIL, _AGY_COOLDOWN_UNTIL
     prefer = os.environ.get("DEVDECK_IMPLEMENTER", "auto").strip().lower()
+    if mode == "edit" and prefer != "opencode" and time.monotonic() >= _AGY_COOLDOWN_UNTIL and _agy_available():
+        try:
+            return exec_agy(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        except (ValueError, FileNotFoundError) as error:
+            if '"classification": "quota"' not in str(error) and '"classification": "network"' not in str(error):
+                raise
+            _AGY_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS
+            if not _opencode_available():
+                raise ValueError('Both coding providers unavailable: {"classification": "quota"}') from error
+            report, facts = exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+            facts["fallback_from"] = "agy"
+            if probe_agy(repo, schema):
+                _AGY_COOLDOWN_UNTIL = 0.0
+            return report, facts
+    if mode == "edit" and prefer != "opencode" and _agy_available() and time.monotonic() < _AGY_COOLDOWN_UNTIL:
+        if _opencode_available():
+            report, facts = exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+            facts["provider"] = "opencode"
+            if probe_agy(repo, schema):
+                _AGY_COOLDOWN_UNTIL = 0.0
+            return report, facts
+        raise ValueError('Both coding providers unavailable: {"classification": "quota"}')
     if mode == "edit" and prefer == "opencode" and _opencode_available():
         return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
     if _opencode_available() and time.monotonic() < _CODEX_COOLDOWN_UNTIL:
@@ -419,7 +511,8 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
         message = str(error)
         codex_missing = isinstance(error, FileNotFoundError) and shutil.which("codex") is None
         fallback_class = codex_missing or any(
-            f'"classification": "{kind}"' in message for kind in ("quota", "auth", "provider")
+            f'"classification": "{kind}"' in message
+            for kind in (("quota", "auth") if mode == "review" else ("quota", "auth", "provider"))
         )
         if fallback_class and _opencode_available():
             _CODEX_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS

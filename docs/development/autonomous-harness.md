@@ -11,7 +11,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/devdeck_harness
 PYTHONDONTWRITEBYTECODE=1 python3 -m tools.devdeck_harness.canary
 ```
 
-The second command uses an already authorized Codex session with synthetic files. It exercises restricted read access, a failed deterministic check followed by repair, fresh review, task dependencies, and resumption after interruption at an integration boundary. The development coordinator should not start product tasks until the harness register is verified.
+The second command uses an already authorized Codex session with synthetic files. It exercises restricted read access, a failed deterministic check followed by repair, fresh review, task dependencies, and resumption after interruption at an integration boundary. Before product work, also run the AGY canary below; the harness register and AGY sandbox must both be verified.
 
 ## Start and inspect
 
@@ -32,17 +32,21 @@ Use `stop` with the same options to request a pause at a task boundary. Use `res
 
 ## Evidence and boundaries
 
-The worker only receives its allowed paths and acceptance criteria. Attempts use isolated Git checkouts and Codex scoped permissions. The coordinator runs named checks with no credentials in a Bubblewrap sandbox using a read-only candidate and offline build caches. It stores hashes and structured checks instead of raw provider output. The reviewed commit is fast-forwarded only from its recorded base. A changed integration checkout prevents automatic integration.
+Codex (`-m gpt-6.2-astra -c 'model_reasoning_effort="high"'`) is Tech Lead and independent reviewer (`mode == "review"`). Antigravity (`agy` 1.5.25) is the primary coding worker (`mode == "edit"`). Each attempt runs from `attempt/work` with `--output-format json --json-schema <schema> --model gemini-4-hydrogen-xhigh --mode accept-edits --sandbox -p <prompt>`. OpenCode 1.19.6 is the fallback coding worker when AGY reports quota/rate/usage limit or a network outage. Its work continues in the same checkout, preserving any partial changes. After each OpenCode run, a minimal AGY probe decides whether the next implementation returns to AGY or stays on OpenCode.
+
+Codex remains the preferred independent reviewer. If Codex reports quota/auth failure during review, OpenCode may review read-only in a fresh invocation that does not continue any worker session. Generic provider errors do not trigger reviewer fallback. If neither reviewer is available, preserve the candidate and wait; the outage must not mark the task `BLOCKED` or consume another implementation attempt. Provider exhaustion blocks only when both coding providers are unavailable; repeated code failures may block only after `ATTEMPTS` is exhausted.
+
+The worker only receives its allowed paths and acceptance criteria. Attempts use isolated Git checkouts. The coordinator runs named checks with no credentials in a Bubblewrap sandbox using a read-only candidate and offline build caches. It stores hashes and structured checks instead of raw provider output. The reviewed commit is fast-forwarded only from its recorded base. A changed integration checkout prevents automatic integration.
 
 A task that lacks its verified prerequisites stays blocked. The scheduler continues with independent tasks. A blocker in native packaging or provider checks cannot result in a release-ready verdict.
 
 ## TASK-019 development AGY canary
 
-**Result on 2026-12-08 at `dd4fe81c24cc478811c8f0b25d5141a7572c9af0`** — use Codex for all development assignments. The offline preflight found no `agy` on the runner's `PATH` (including `/usr/bin` and `/bin`) or in `/usr/local/bin`, `~/.local/bin`, or `~/.antigravity/bin`. The live canary stopped before invocation. It requires a supported AGY executable and authorization to use cached authentication and contact the provider. This run had neither a discoverable executable nor that authorization.
+The original TASK-019 gate recorded the Codex-only policy at `dd4fe81c24cc478811c8f0b25d5141a7572c9af0`. Its offline verifier checks that historical dispatch rule. The live synthetic check below covers the current development adapter.
 
-Keep development assignments on Codex until an authorized synthetic AGY run verifies cached authentication, automatic `AGENTS.md` discovery, file and command isolation, timeout cleanup, and denied actions. Inspect `agy --print` streaming JSON events and the filesystem independently, including the captured diff and writes outside the assigned path. A zero exit after a denial is insufficient evidence. Verify that provider traffic is permitted only for the provider and that worker subprocesses cannot access the network. The shipped provider checks belong to TASK-023.
+On 2026-12-08 the managed AGY 1.5.25 worker read a random value from fixture `AGENTS.md` and wrote exactly that value and a newline to `allowed/result.txt`. The coordinator parsed its structured completion report. The fixture inventory and protected sentinel matched after the run. A shell write request in a separate invocation produced a denied action and an empty response despite CLI status `SUCCESS`.
 
-Run `python3 -B tools/devdeck_verify/task-019.py` from the repository root to verify the fallback. The check runs the development scheduler with a synthetic task and intercepts the dispatch before any worker launch. `TASK-019 PASS` confirms the scheduler selected its existing Codex adapter for the task.
+The worker service starts in the attempt checkout. Systemd mounts the run directory and integration repository read-only and grants write access to the assigned directories and existing single-file targets. A filesystem check in that configuration wrote the allowed file and received `EROFS` at protected checkout, attempt and run paths. A three-second runtime limit interrupted a live AGY invocation, and the user manager collected the unit and its cgroup.
 
 ## Environment failures and runner upgrades
 

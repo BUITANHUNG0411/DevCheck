@@ -11,6 +11,8 @@ from tools.devdeck_harness import gates
 
 class SchedulerTest(unittest.TestCase):
     def setUp(self):
+        h._CODEX_COOLDOWN_UNTIL = 0.0
+        h._AGY_COOLDOWN_UNTIL = 0.0
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -98,6 +100,7 @@ class SchedulerTest(unittest.TestCase):
             h._CODEX_COOLDOWN_UNTIL = 0.0
             err = ValueError(f'Codex did not produce a completed report: {{"classification": "{kind}"}}')
             with patch.object(h, "exec_codex", side_effect=err), \
+                 patch.object(h, "_agy_available", return_value=False), \
                  patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": kind}, {"provider": "opencode"})) as oc, \
                  patch.object(h, "_opencode_available", return_value=True):
                 report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
@@ -106,6 +109,7 @@ class SchedulerTest(unittest.TestCase):
                 oc.assert_called_once()
         # Cooldown skips dead Codex on immediate next call after auth/quota
         with patch.object(h, "exec_codex", side_effect=AssertionError("cooldown should skip codex")), \
+             patch.object(h, "_agy_available", return_value=False), \
              patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": "cooled"}, {"provider": "opencode"})), \
              patch.object(h, "_opencode_available", return_value=True):
             report, _ = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
@@ -113,13 +117,87 @@ class SchedulerTest(unittest.TestCase):
         h._CODEX_COOLDOWN_UNTIL = 0.0
         other_error = ValueError('Codex did not produce a completed report: {"classification": "sandbox"}')
         with patch.object(h, "exec_codex", side_effect=other_error), \
+             patch.object(h, "_agy_available", return_value=False), \
              patch.object(h, "exec_opencode") as oc:
             with self.assertRaises(ValueError):
                 h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
             oc.assert_not_called()
 
+    def test_codex_reviewer_model(self):
+        with patch.object(h.shutil, "which", return_value="/bin/sh"):
+            args = h.codex_args(self.root, "review")
+        self.assertEqual(args[args.index("-m") + 1], "gpt-6.2-astra")
+        self.assertIn(('-c', 'model_reasoning_effort="high"'), list(zip(args, args[1:])))
+
     def test_attempt_budget_is_six(self):
         self.assertEqual(h.ATTEMPTS, 6)
+
+    def test_exec_agy_uses_headless_sandbox_and_validates_report(self):
+        schema = self.root / "schema.json"
+        schema.write_text(json.dumps(h.SCHEMA))
+        with patch.object(h.shutil, "which", return_value="/agy"), \
+             patch.object(h, "invoke", return_value=(0, json.dumps({"status": "SUCCESS", "response": '{"decision":"implemented","summary":"ok"}'}).encode(), b"")) as invoke:
+            report, facts = h.exec_agy(self.root, "do work", "edit", schema, self.root / "out", "unit", ("safe/",))
+        cmd = invoke.call_args.args[0]
+        self.assertIn("--sandbox", cmd)
+        self.assertIn("--model", cmd)
+        self.assertIn("gemini-4-hydrogen-xhigh", cmd)
+        self.assertNotIn("--effort", cmd)
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "accept-edits")
+        self.assertEqual(cmd[-2:], ["-p", "do work"])
+        self.assertEqual(invoke.call_args.kwargs["cwd"], self.root)
+        self.assertEqual(invoke.call_args.kwargs["scopes"], ("safe/",))
+        self.assertEqual(report["decision"], "implemented")
+        self.assertEqual(facts["provider"], "agy")
+
+    def test_agy_quota_falls_back_then_probe_controls_next_worker(self):
+        with patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "quota"}')), \
+             patch.object(h, "exec_opencode", return_value=({"decision":"implemented","summary":"done"}, {"provider":"opencode"})) as oc, \
+             patch.object(h, "probe_agy", return_value=True) as probe:
+            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+            self.assertEqual(report["decision"], "implemented")
+            self.assertEqual(facts["fallback_from"], "agy")
+            probe.assert_called_once()
+            with patch.object(h, "exec_agy", return_value=({"decision":"implemented","summary":"agy"}, {"provider":"agy"})) as agy:
+                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+                agy.assert_called_once()
+        h._AGY_COOLDOWN_UNTIL = 0.0
+
+    def test_both_coding_providers_unavailable_is_reported(self):
+        with patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=False), \
+             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "network"}')):
+            with self.assertRaisesRegex(ValueError, "Both coding providers unavailable"):
+                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+
+    def test_agy_cannot_replace_independent_reviewer(self):
+        with self.assertRaisesRegex(ValueError, "reserved for implementation"):
+            h.exec_agy(self.root, "review", "review", h.SCHEMA, self.root / "r", "unit")
+
+    def test_reviewer_quota_uses_fresh_read_only_opencode_invocation(self):
+        err = ValueError('Codex did not produce a completed report: {"classification": "auth"}')
+        with patch.object(h, "_agy_available", return_value=False), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_codex", side_effect=err), \
+             patch.object(h, "exec_opencode", return_value=({"decision":"accept","summary":"reviewed"}, {"provider":"opencode"})) as oc:
+            report, facts = h.exec_with_fallback(self.root, "read only", "review", h.SCHEMA,
+                                                 self.root / "r", "unit")
+        self.assertEqual(report["decision"], "accept")
+        self.assertEqual(facts["provider"], "opencode")
+        self.assertEqual(oc.call_args.args[2], "review")
+
+    def test_generic_codex_review_error_does_not_fallback(self):
+        err = ValueError('Codex did not produce a completed report: {"classification": "provider"}')
+        with patch.object(h, "_agy_available", return_value=False), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_codex", side_effect=err), \
+             patch.object(h, "exec_opencode") as oc:
+            with self.assertRaises(ValueError):
+                h.exec_with_fallback(self.root, "read only", "review", h.SCHEMA,
+                                     self.root / "r", "unit")
+            oc.assert_not_called()
 
     def test_premature_environment_block_is_retried_before_blocking(self):
         graph = {"TASK-001": self.graph["TASK-001"]}
@@ -151,6 +229,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(run_mock.call_count, 4)
         h._CODEX_COOLDOWN_UNTIL = 0.0
         with patch.object(h, "exec_codex", side_effect=FileNotFoundError("codex")), \
+             patch.object(h, "_agy_available", return_value=False), \
              patch.object(h.shutil, "which", return_value=None), \
              patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": "oc"}, {"provider": "opencode"})) as oc, \
              patch.object(h, "_opencode_available", return_value=True):
