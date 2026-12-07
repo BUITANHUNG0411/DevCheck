@@ -379,6 +379,10 @@ def _agy_available():
     return bool(shutil.which("agy") or Path.home().joinpath(".local/bin/agy").is_file())
 
 
+class WorkerPermissionDenied(RuntimeError):
+    """The headless worker needs a tool its account cannot use."""
+
+
 def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
     del output, tools
     if mode != "edit":
@@ -386,6 +390,10 @@ def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), time
     binary = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
     if not shutil.which("agy") and not Path(binary).is_file():
         raise FileNotFoundError("AGY binary not found")
+    prompt = ("Use the native file reading, search and editing tools for this assignment. "
+              "Headless shell commands are denied. Do not invoke Bash, run commands, or call "
+              "terminal tools, including for repository inspection. The coordinator runs checks. "
+              "Return one JSON object with decision and summary.\n\n" + prompt)
     command = [binary, "--output-format", "json", "--json-schema", str(schema),
                "--model", "gemini-4-hydrogen-xhigh", "--mode", "accept-edits", "--sandbox",
                "--disable-slash-commands", "-p", prompt]
@@ -406,6 +414,8 @@ def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), time
         if payload.get("status") != "SUCCESS":
             raise ValueError
         report = payload.get("structured_output", payload.get("response"))
+        if not report and payload.get("denied_actions"):
+            raise WorkerPermissionDenied("AGY tool permission denied before reporting completion")
         if isinstance(report, str):
             report = json.loads(report)
         if report.get("decision") not in {"implemented", "accept", "repair", "blocked"} or not isinstance(report.get("summary"), str):
@@ -422,7 +432,7 @@ def probe_agy(repo, schema, timeout=45):
         exec_agy(repo, probe, "edit", schema, repo / ".probe-report.json",
                  "devdeck-attempt-" + uuid.uuid4().hex, timeout=timeout)
         return True
-    except (ValueError, FileNotFoundError, TimeoutError, OSError):
+    except (ValueError, WorkerPermissionDenied, TimeoutError, OSError):
         return False
 
 
@@ -742,6 +752,11 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
                 continue
         try:
             attempt_task(root, directory, db, task, check, scope(key), provider)
+        except WorkerPermissionDenied as error:
+            row = state(db, key)
+            transition(db, key, "INTERRUPTED", str(error), base=row["base"], unit=row["unit"])
+            (directory / "stop").touch()
+            return "STOPPED"
         except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
             row = state(db, key)
             note = bounded_summary(str(error))

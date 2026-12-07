@@ -123,6 +123,19 @@ class SchedulerTest(unittest.TestCase):
                 h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
             oc.assert_not_called()
 
+    def test_denied_headless_tool_pauses_before_another_dispatch(self):
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        envelope = json.dumps({"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command"}]})
+        with patch.object(h, "head", return_value="a" * 40), patch.object(h, "clone"), \
+             patch.object(h.shutil, "which", return_value="/agy"), \
+             patch.object(h, "invoke", return_value=(0, envelope.encode(), b"")) as invoke:
+            result = h.drive(self.root, self.root, self.db, graph, Mock(), scope=lambda _: (),
+                             provider=h.exec_agy, project=lambda *_: None)
+        self.assertEqual(result, "STOPPED")
+        self.assertTrue((self.root / "stop").exists())
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "INTERRUPTED")
+        invoke.assert_called_once()
+
     def test_codex_reviewer_model(self):
         with patch.object(h.shutil, "which", return_value="/bin/sh"):
             args = h.codex_args(self.root, "review")
@@ -144,7 +157,9 @@ class SchedulerTest(unittest.TestCase):
         self.assertIn("gemini-4-hydrogen-xhigh", cmd)
         self.assertNotIn("--effort", cmd)
         self.assertEqual(cmd[cmd.index("--mode") + 1], "accept-edits")
-        self.assertEqual(cmd[-2:], ["-p", "do work"])
+        self.assertEqual(cmd[-2], "-p")
+        self.assertIn("Do not invoke Bash", cmd[-1])
+        self.assertTrue(cmd[-1].endswith("do work"))
         self.assertEqual(invoke.call_args.kwargs["cwd"], self.root)
         self.assertEqual(invoke.call_args.kwargs["scopes"], ("safe/",))
         self.assertEqual(report["decision"], "implemented")
