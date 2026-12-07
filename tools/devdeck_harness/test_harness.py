@@ -121,6 +121,20 @@ class SchedulerTest(unittest.TestCase):
     def test_attempt_budget_is_six(self):
         self.assertEqual(h.ATTEMPTS, 6)
 
+    def test_premature_environment_block_is_retried_before_blocking(self):
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        provider = Mock(side_effect=[
+            ({"decision": "blocked", "summary": "cargo/rustc absent in checkout"}, {"provider": "opencode"}),
+            ({"decision": "blocked", "summary": "missing hardware device"}, {"provider": "opencode"}),
+        ])
+        with patch.object(h, "head", return_value="a" * 40), \
+             patch.object(h, "clone"):
+            with self.assertRaises(ValueError):
+                h.attempt_task(self.root, self.root, self.db, graph["TASK-001"], Mock(), (), provider=provider)
+            h.transition(self.db, "TASK-001", "TODO", "retry")
+            h.attempt_task(self.root, self.root, self.db, graph["TASK-001"], Mock(), (), provider=provider)
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "BLOCKED")
+
 
 if __name__ == "__main__":
     unittest.main()

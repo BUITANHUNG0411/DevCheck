@@ -199,9 +199,14 @@ def evidence_check(repo, key):
     path = repo / "tools/devdeck_verify" / f"{key.lower()}.py"
     if not path.is_file():
         raise ValueError(f"Missing executable validation for {key} in the authorized fixture or Fedora runner")
-    # The candidate's executable check runs without account credentials or access
-    # to the user desktop. A fresh reviewer validates the asserted behavior.
-    result = run_check(repo, ["python3", f"/repo/tools/devdeck_verify/{path.name}"])
+    # Native WebDriver and RPM tasks need host WebKitWebDriver/tauri-driver/rpmbuild and rust toolchain.
+    number = int(key.split("-")[1])
+    if number in {10, 12, 18, 20, 22, 24, 25, 26, 27}:
+        result = run_host_check(repo, ["python3", f"tools/devdeck_verify/{path.name}"], rust=rust_toolchain())
+    else:
+        # The candidate's executable check runs without account credentials or access
+        # to the user desktop. A fresh reviewer validates the asserted behavior.
+        result = run_check(repo, ["python3", f"/repo/tools/devdeck_verify/{path.name}"])
     if f"{key} PASS" not in result.splitlines():
         raise ValueError(f"Verification did not report the required {key} PASS marker")
     return f"{key} validation exited zero"

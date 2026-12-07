@@ -378,10 +378,17 @@ def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(),
     if mode == "edit":
         command.append("--auto")
     command.append(prompt + contract)
+    path_entries = [str(Path.home() / ".opencode/bin"), str(Path.home() / ".local/node/bin"), str(Path.home() / ".local/bin"), "/usr/bin"]
+    for seed in sorted(Path("/tmp").glob("devdeck-tools.*")):
+        if not seed.is_symlink() and seed.stat().st_uid == os.getuid() and not (seed.stat().st_mode & 0o077):
+            for tool in (seed / "rustup/toolchains").glob("stable-*"):
+                if (tool / "bin/cargo").is_file():
+                    path_entries.append(str(tool / "bin"))
+                    break
     env_args = [
         "/usr/bin/env", "-i",
         f"HOME={Path.home()}",
-        f"PATH={Path.home() / '.opencode/bin'}:{Path.home() / '.local/bin'}:/usr/bin",
+        f"PATH={':'.join(path_entries)}",
         "LANG=C.UTF-8",
     ]
     for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
@@ -533,7 +540,12 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
     output = attempt / "report.json"
     transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
     clone(root, repo, base)
-    previous = list(directory.glob(f"{task.id.lower()}-{row['attempts']}-*/change.patch"))
+    previous = []
+    for attempt_num in range(row["attempts"], 0, -1):
+        matches = list(directory.glob(f"{task.id.lower()}-{attempt_num}-*/change.patch"))
+        if matches:
+            previous = matches
+            break
     if len(previous) == 1 and previous[0].is_file():
         try:
             git(repo, "apply", "--check", str(previous[0]))
@@ -543,12 +555,16 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
             git(repo, "apply", str(previous[0]))
     prompt = task_prompt(task, base, scopes, row["evidence"])
     prompt += (" Build and test runtimes, dependencies, browsers, and the host user bus are "
-               "isolated from the editor. Hand completed code and tests to the coordinator "
-               "with decision implemented and list unexecuted checks. The independent offline "
-               "gates run them before review. Report missing implementation separately.")
+               "isolated from the editor. Do NOT return decision blocked merely because cargo, "
+               "rustc, npm, playwright, or systemd is unavailable in the editor environment. "
+               "Hand completed code and tests to the coordinator with decision implemented and "
+               "list unexecuted checks. The independent offline gates run them before review. "
+               "Report missing implementation separately.")
     report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
     detail = bounded_summary(report.get("summary"))
     if report.get("decision") == "blocked":
+        if row["attempts"] < 2 and re.search(r"\b(cargo|rustc|npm|node|playwright|toolchain|absent|not found)\b", detail, re.I):
+            raise ValueError(f"Worker returned premature environment block; implement code and return implemented: {detail}")
         transition(db, task.id, "BLOCKED", detail)
         return
     if report.get("decision") != "implemented":
