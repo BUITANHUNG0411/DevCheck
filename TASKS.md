@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | Note: Cargo.lock already provides dbus/libdbus-sys (not zbus); Fedora also provides gdbus/busctl. Implement MPRIS using offline-available crates or CLI. |
+| TASK-017 | Now playing | TASK-011 | TODO | Codex | AGY did not return a valid structured report: {"exit": 0, "provider": "agy", "stdout_sha256": "5a0c4f54d654338066f06335dd57f050d46da5a33e088ae860770de5844e47dd", "stderr_sha256": "6f9b232ca1f3b43aa72e2ba63698c09b0796b612d5a17cf05efee31e6c79b713", "classification": "schema"} |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
