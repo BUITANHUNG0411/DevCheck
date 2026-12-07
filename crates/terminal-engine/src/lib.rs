@@ -126,6 +126,7 @@ struct Entry {
     state: Mutex<State>,
     changed: Notify,
     updates: async_mpsc::UnboundedSender<Session>,
+    supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Entry {
@@ -176,17 +177,43 @@ pub struct Output {
     pub finished: bool,
 }
 
+/// Programs used to create and control the transient systemd user scope that owns each
+/// session's process tree.
+#[derive(Clone, Debug)]
+pub struct ScopeManager {
+    pub run: PathBuf,
+    pub ctl: PathBuf,
+}
+
+impl Default for ScopeManager {
+    fn default() -> Self {
+        Self {
+            run: "systemd-run".into(),
+            ctl: "systemctl".into(),
+        }
+    }
+}
+
 pub struct Engine {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
     updates: async_mpsc::UnboundedSender<Session>,
+    manager: ScopeManager,
 }
 
 impl Engine {
     pub fn new(history: Vec<Session>) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
+        Self::with_scope_manager(history, ScopeManager::default())
+    }
+
+    pub fn with_scope_manager(
+        history: Vec<Session>,
+        manager: ScopeManager,
+    ) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
         let (updates, rx) = async_mpsc::unbounded_channel();
         let engine = Self {
             sessions: Mutex::new(HashMap::new()),
             updates,
+            manager,
         };
         for session in history {
             engine.insert(&mut engine.sessions.lock().unwrap(), session);
@@ -206,6 +233,7 @@ impl Engine {
                 }),
                 changed: Notify::new(),
                 updates: self.updates.clone(),
+                supervisor: Mutex::new(None),
             }),
         );
     }
@@ -255,14 +283,33 @@ impl Engine {
             state.session.launch.clone()
         };
         let worker = Arc::clone(&entry);
-        if let Err(error) = std::thread::Builder::new()
+        let manager = self.manager.clone();
+        match std::thread::Builder::new()
             .name("devdeck-pty".into())
-            .spawn(move || pty::run(&worker, &launch, &rx))
+            .spawn(move || pty::run(&worker, &launch, &manager, &rx))
         {
-            entry.transition(SessionState::Failed, |session| {
-                session.error = Some(error.to_string());
-            })?;
-            return Err(error.into());
+            Ok(handle) => {
+                *entry.supervisor.lock().unwrap() = Some(handle);
+                Ok(())
+            }
+            Err(error) => {
+                entry.transition(SessionState::Failed, |session| {
+                    session.error = Some(error.to_string());
+                })?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Waits until the supervisor of a started session has finished, including scope cleanup.
+    pub async fn join(&self, id: &str) -> Result<()> {
+        let entry = self.entry(id)?;
+        let handle = entry.supervisor.lock().unwrap().take();
+        if let Some(handle) = handle {
+            tokio::task::spawn_blocking(move || handle.join())
+                .await
+                .context("Wait for terminal supervisor")?
+                .map_err(|_| anyhow::anyhow!("Terminal supervisor panicked"))?;
         }
         Ok(())
     }

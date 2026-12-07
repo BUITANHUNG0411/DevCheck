@@ -9,3 +9,13 @@ The DevDeck master specification defines Fedora Linux, local persistence, a real
 5. Build and launch on Fedora and run the frontend and backend checks in CI.
 
 Process ownership comes from the child handle created by DevDeck. Terminal output stays in memory. Session restart starts a fresh process with a new session ID so readers can never confuse old and new output.
+
+## Process scope ownership (TASK-007)
+
+- Each session runs as the PTY job of `systemd-run --user --scope --unit=devdeck-<session-id>`, so the scope keeps the controlling terminal and every descendant lands in one unit.
+- The supervisor checks the systemd user manager before launch and refuses to start (session `Failed`, no process) when it is unavailable.
+- After launch the supervisor waits until systemd reports the scope active before publishing `Running`. A launch whose scope never activates is killed and recorded as `Failed`.
+- Regular stop sends SIGHUP to the scope. After the 800 ms grace period, and in the forced path, the supervisor sends SIGKILL to the scope and kills the direct child.
+- Before a finished state is published, the scope is killed and stopped, so no descendant survives the session. A scope that is not loaded holds no processes and is treated as already empty.
+- `Engine::join(id)` waits for the owned supervisor thread, including scope cleanup.
+- Tests: `crates/terminal-engine/tests/scope.rs` covers unavailable-manager refusal, regular stop, forced stop with a `sleep 300` descendant, and a foreground job.
