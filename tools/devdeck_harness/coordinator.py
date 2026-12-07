@@ -20,7 +20,7 @@ import uuid
 TASK_ID = r"(?:TASK|HARNESS)-\d{3}"
 ROW = re.compile(rf"^\| ({TASK_ID}) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$", re.M)
 TERMINAL = {"DONE", "BLOCKED"}
-ATTEMPTS = 3
+ATTEMPTS = 6
 LOG_LIMIT = 10 * 1024 * 1024
 TOOLS = Path(__file__).resolve().parent
 
@@ -322,6 +322,86 @@ def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), ti
         output.unlink(missing_ok=True)
     return report, facts
 
+
+def extract_opencode_report(stdout):
+    chunks = []
+    for line in stdout.decode(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "text":
+            text = (event.get("part") or {}).get("text")
+            if isinstance(text, str):
+                chunks.append(text)
+    combined = "\n".join(chunks).strip()
+    decoder = json.JSONDecoder()
+    for index in range(len(combined)):
+        if combined[index] != "{":
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(combined[index:])
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(candidate, dict)
+                and candidate.get("decision") in {"implemented", "accept", "repair", "blocked"}
+                and isinstance(candidate.get("summary"), str)):
+            return candidate
+    raise ValueError("OpenCode did not return a valid schema JSON decision")
+
+
+def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
+    del schema, output, tools, scopes
+    binary = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
+    if not Path(binary).is_file():
+        raise ValueError("OpenCode binary not found for quota fallback")
+    contract = (
+        '\n\nEnd your response with ONLY raw JSON matching '
+        '{"decision":"implemented"|"accept"|"repair"|"blocked","summary":"..."} '
+        "with no markdown code fences."
+    )
+    command = [str(binary), "run", "--format", "json", "--pure", "--dir", str(repo)]
+    model = os.environ.get("DEVDECK_OPENCODE_MODEL", "").strip()
+    if model:
+        command += ["--model", model]
+    if mode == "edit":
+        command.append("--auto")
+    command.append(prompt + contract)
+    env_args = [
+        "/usr/bin/env", "-i",
+        f"HOME={Path.home()}",
+        f"PATH={Path.home() / '.opencode/bin'}:{Path.home() / '.local/bin'}:/usr/bin",
+        "LANG=C.UTF-8",
+    ]
+    for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if os.environ.get(key):
+            env_args.append(f"{key}={os.environ[key]}")
+    code, stdout, stderr = invoke([*env_args, *command], timeout=timeout, unit=unit + "-oc", scratch=repo)
+    facts = {"exit": code, "provider": "opencode",
+             "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+             "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
+    if code:
+        raise ValueError(f"OpenCode did not produce a completed report: {json.dumps(facts)}")
+    report = extract_opencode_report(stdout)
+    return report, facts
+
+
+def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
+    prefer = os.environ.get("DEVDECK_IMPLEMENTER", "auto").strip().lower()
+    if mode == "edit" and prefer == "opencode":
+        try:
+            return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        except ValueError:
+            return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+    try:
+        return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+    except ValueError as error:
+        if '"classification": "quota"' in str(error) and (
+            shutil.which("opencode") or (Path.home() / ".opencode/bin/opencode").is_file()
+        ):
+            return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        raise
+
 BUILD = ("apps/desktop/", "crates/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/", "docs/development/", "tools/devdeck_verify/")
 DESKTOP = ("apps/desktop/", "docs/development/")
 CORE = ("crates/app-core/", "crates/terminal-engine/", "crates/persistence/", "docs/development/")
@@ -425,7 +505,7 @@ def bounded_summary(value):
                   "[redacted]", value)[:1500]
 
 
-def attempt_task(root, directory, db, task, check, scopes, provider=exec_codex):
+def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fallback):
     row = state(db, task.id)
     base = head(root)
     unit = f"devdeck-attempt-{uuid.uuid4().hex}"
@@ -506,7 +586,7 @@ def integrate(root, db, row, check):
     transition(db, row["id"], "DONE", f"{row['evidence']}; integrated {candidate[:12]}; {outcome}")
 
 
-def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_codex, project=write_register, preflight=None):
+def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_with_fallback, project=write_register, preflight=None):
     for row in db.execute("SELECT * FROM tasks WHERE status NOT IN ('DONE','TODO','BLOCKED')").fetchall():
         if row["status"] == "IN_REVIEW":
             integrate(root, db, row, check)

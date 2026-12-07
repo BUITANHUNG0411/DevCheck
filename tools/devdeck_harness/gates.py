@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 
 from tools.devdeck_harness.coordinator import invoke
@@ -49,8 +50,8 @@ def preflight(root, key):
         run_check(root, ["/bin/sh", "-ec", "cargo --version && rustc --version"], rust=rust_toolchain())
     if key == "TASK-007":
         try:
-            run_check(root, ["/bin/sh", "-ec", "test -r /sys/fs/cgroup/cgroup.controllers && "
-                             "systemctl --user show --property=Version --value"])
+            run_host_check(root, ["/bin/sh", "-ec", "test -r /sys/fs/cgroup/cgroup.controllers && "
+                                  "systemctl --user show --property=Version --value"])
         except ValueError as error:
             raise ValueError("PTY acceptance requires a disposable Fedora user manager and "
                              "delegated cgroup v2 inside the verification environment") from error
@@ -60,6 +61,52 @@ def preflight(root, key):
             # Exercise the locked browser and shared libraries inside the actual gate.
             command += """ && node -e "require('playwright').chromium.launch().then(b => b.close())" """
         run_check(root, ["/bin/sh", "-ec", command], frontend=frontend_runtime(root))
+
+
+def run_host_check(repo, command, *, rust=None):
+    with tempfile.TemporaryDirectory(prefix="devdeck-host-gate-") as tmp:
+        tmp_path = Path(tmp)
+        env = {
+            "HOME": str(Path.home()),
+            "PATH": f"{Path.home() / '.local/bin'}:/usr/bin",
+            "LANG": "C.UTF-8",
+            "CI": "true",
+            "CARGO_INCREMENTAL": "0",
+            "TMPDIR": tmp,
+            "npm_config_offline": "true",
+        }
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+        if rust:
+            tool, registry = rust
+            cargo_home = tmp_path / "cargo"
+            cargo_home.mkdir()
+            shutil.copytree(registry, cargo_home / "registry", symlinks=True)
+            env["PATH"] = f"{tool / 'bin'}:{env['PATH']}"
+            env["CARGO_HOME"] = str(cargo_home)
+            env["CARGO_TARGET_DIR"] = str(tmp_path / "target")
+        env_args = [
+            "/usr/bin/env", "-C", str(repo), "-i",
+            f"HOME={Path.home()}",
+            f"PATH={env['PATH']}",
+            "LANG=C.UTF-8",
+            "CI=true",
+            "CARGO_INCREMENTAL=0",
+            f"TMPDIR={tmp}",
+            "npm_config_offline=true",
+        ]
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "CARGO_HOME", "CARGO_TARGET_DIR"):
+            if env.get(key):
+                env_args.append(f"{key}={env[key]}")
+        code, stdout, stderr = invoke([*env_args, *command], timeout=1200,
+                                      unit=f"devdeck-attempt-{uuid.uuid4().hex}", scratch=repo)
+        result = (stdout + stderr).decode(errors="replace")
+        if code:
+            lines = [line for line in result.splitlines()
+                     if re.search(r"error|fail|No tests|could not|not found|doesn.t exist", line, re.I)]
+            raise ValueError(f"Independent check exit {code}: {' '.join((lines or result.splitlines())[-8:])[:850]}")
+        return result
 
 
 def run_check(repo, command, *, frontend=None, rust=None):
@@ -113,10 +160,16 @@ def verify(integration, repo, key):
     number = int(key.split("-")[1])
     outcomes = []
     if number in RUST:
-        result = run_check(repo, ["/usr/bin/bash", "-ec",
-            'mkdir -p /tmp/cargo; cp -a /registry /tmp/cargo/registry; cargo fmt --all -- --check; '
-            'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
-            'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
+        if key == "TASK-007":
+            result = run_host_check(repo, ["/usr/bin/bash", "-ec",
+                'cargo fmt --all -- --check; '
+                'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
+                'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
+        else:
+            result = run_check(repo, ["/usr/bin/bash", "-ec",
+                'mkdir -p /tmp/cargo; cp -a /registry /tmp/cargo/registry; cargo fmt --all -- --check; '
+                'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
+                'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
         passed = sum(map(int, re.findall(r"test result: ok\. (\d+) passed", result)))
         if passed < 6:
             raise ValueError("Cargo did not run the six baseline tests")

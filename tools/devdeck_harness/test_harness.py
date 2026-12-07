@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 import shutil
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from pathlib import Path
+import json
 
 from tools.devdeck_harness import coordinator as h
 from tools.devdeck_harness import gates
@@ -83,6 +84,33 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(output, "checked-in\ncached\n")
         self.assertFalse((desktop / "node_modules").exists())
         self.assertFalse((desktop / "generated.txt").exists())
+
+    def test_extract_opencode_report_reads_text_events(self):
+        stream = "\n".join([
+            json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+            json.dumps({"type": "text", "part": {"type": "text", "text": 'Done:\n{"decision":"implemented","summary":"ok"}'}}),
+            json.dumps({"type": "step_finish", "part": {"type": "step-finish"}}),
+        ]).encode()
+        self.assertEqual(h.extract_opencode_report(stream), {"decision": "implemented", "summary": "ok"})
+
+    def test_exec_with_fallback_uses_opencode_only_on_quota(self):
+        quota_error = ValueError('Codex did not produce a completed report: {"classification": "quota"}')
+        with patch.object(h, "exec_codex", side_effect=quota_error), \
+             patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": "oc"}, {"provider": "opencode"})) as oc, \
+             patch.object(h.shutil, "which", return_value="/usr/bin/opencode"):
+            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
+            self.assertEqual(report["summary"], "oc")
+            self.assertEqual(facts["provider"], "opencode")
+            oc.assert_called_once()
+        other_error = ValueError('Codex did not produce a completed report: {"classification": "sandbox"}')
+        with patch.object(h, "exec_codex", side_effect=other_error), \
+             patch.object(h, "exec_opencode") as oc:
+            with self.assertRaises(ValueError):
+                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
+            oc.assert_not_called()
+
+    def test_attempt_budget_is_six(self):
+        self.assertEqual(h.ATTEMPTS, 6)
 
 
 if __name__ == "__main__":
