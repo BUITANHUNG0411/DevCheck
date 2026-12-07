@@ -21,7 +21,9 @@ pub(super) fn run(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) 
 }
 
 fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Result<()> {
-    let pair = native_pty_system().openpty(size(80, 24)).context("Open PTY")?;
+    let pair = native_pty_system()
+        .openpty(size(80, 24))
+        .context("Open PTY")?;
     let fd = pair.master.as_raw_fd().context("Get PTY descriptor")?;
     // The PTY master owns this fd for the duration of the supervisor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -35,10 +37,16 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
     builder.args(&launch.args);
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
-    let mut child = pair.slave.spawn_command(builder).context("Launch terminal executable")?;
+    let mut child = pair
+        .slave
+        .spawn_command(builder)
+        .context("Launch terminal executable")?;
     drop(pair.slave);
     let pid = child.process_id();
-    let group = pair.master.process_group_leader().filter(|group| *group > 0);
+    let group = pair
+        .master
+        .process_group_leader()
+        .filter(|group| *group > 0);
     entry.transition(SessionState::Running, |session| {
         session.pid = pid;
         session.process_group = group;
@@ -49,7 +57,11 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
     let mut eof = false;
     let mut input = None::<(Vec<u8>, usize)>;
     loop {
-        let readable = if eof { false } else { drain(entry, &mut reader, &mut output, &mut eof)? };
+        let readable = if eof {
+            false
+        } else {
+            drain(entry, &mut reader, &mut output, &mut eof)?
+        };
         if let Some(exit) = child.try_wait().context("Check PTY child status")? {
             // The child may have written its final bytes between the read and wait calls.
             for _ in 0..8 {
@@ -59,11 +71,11 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
             }
             return finish(entry, exit, stopping.is_some());
         }
-        if let Some(deadline) = stopping {
-            if Instant::now() >= deadline {
-                force_stop(child.as_mut())?;
-                stopping = Some(Instant::now() + Duration::from_secs(2));
-            }
+        if let Some(deadline) = stopping
+            && Instant::now() >= deadline
+        {
+            force_stop(child.as_mut())?;
+            stopping = Some(Instant::now() + Duration::from_secs(2));
         }
         if let Some((bytes, written)) = &mut input {
             match writer.write(&bytes[*written..]) {
@@ -80,7 +92,11 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
             }
         }
 
-        let wait = if readable { Duration::ZERO } else { Duration::from_millis(12) };
+        let wait = if readable {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(12)
+        };
         let command = match commands.recv_timeout(wait) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -100,7 +116,9 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
                 result
             }
             _ if stopping.is_some() => Err(anyhow::anyhow!("Terminal is closing")),
-            Operation::Input(_) if input.is_some() => Err(anyhow::anyhow!("Terminal input is busy")),
+            Operation::Input(_) if input.is_some() => {
+                Err(anyhow::anyhow!("Terminal input is busy"))
+            }
             Operation::Input(bytes) => {
                 entry.state.lock().unwrap().session.last_activity = super::now();
                 input = Some((bytes, 0));
@@ -113,17 +131,28 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
-    PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
 }
 
 fn drain(entry: &Entry, reader: &mut impl Read, output: &mut [u8], eof: &mut bool) -> Result<bool> {
     for _ in 0..8 {
         match reader.read(output) {
-            Ok(0) => { *eof = true; return Ok(false); }
+            Ok(0) => {
+                *eof = true;
+                return Ok(false);
+            }
             Ok(count) => entry.append(&output[..count]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => { *eof = true; return Ok(false); }
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                *eof = true;
+                return Ok(false);
+            }
             Err(error) => return Err(error).context("Read PTY output"),
         }
     }
@@ -131,7 +160,10 @@ fn drain(entry: &Entry, reader: &mut impl Read, output: &mut [u8], eof: &mut boo
 }
 
 fn hangup(pid: Option<u32>) -> Result<()> {
-    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0) else {
+    let Some(pid) = pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+    else {
         bail!("The terminal child has no usable process ID");
     };
     // The supervisor still owns this unreaped child. An unreaped PID cannot be reused.
@@ -154,7 +186,11 @@ fn force_stop(child: &mut (dyn Child + Send + Sync)) -> Result<()> {
 }
 
 fn finish(entry: &Entry, exit: ExitStatus, stopped: bool) -> Result<()> {
-    let next = if stopped { SessionState::Terminated } else { SessionState::Exited };
+    let next = if stopped {
+        SessionState::Terminated
+    } else {
+        SessionState::Exited
+    };
     entry.transition(next, |session| {
         session.exit_signal = exit.signal().map(str::to_owned);
         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());

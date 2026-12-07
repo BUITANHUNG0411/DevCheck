@@ -1,0 +1,49 @@
+name: Build and test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  fedora:
+    runs-on: ubuntu-24.04
+    container: fedora:45
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Fedora build prerequisites
+        run: >-
+          dnf -y install git /usr/bin/curl gcc gcc-c++ make file pkgconf-pkg-config
+          gtk3-devel webkit2gtk4.1-devel libappindicator-gtk3-devel
+          librsvg2-devel openssl-devel libxdo-devel
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: apps/desktop/.node-version
+      - name: Install rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs -o "$RUNNER_TEMP/rustup-init.sh"
+          sh "$RUNNER_TEMP/rustup-init.sh" -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install locked frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build the frontend
+        working-directory: apps/desktop
+        run: npm run build
+      - name: Run the Playwright build regression
+        working-directory: apps/desktop
+        run: npm test
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Lint the Rust workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test the Rust workspace
+        run: cargo test --locked --workspace
+      - name: Build the native desktop with bundled frontend assets
+        run: cargo build --locked -p devdeck-desktop --features custom-protocol

@@ -1,6 +1,9 @@
 use devdeck_core::App;
 use devdeck_terminal::{Launch, Session};
-use std::{path::PathBuf, sync::atomic::{AtomicBool, Ordering}};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tauri::{Manager, RunEvent, State, ipc::Response};
 
 type CommandResult<T> = Result<T, String>;
@@ -15,14 +18,21 @@ fn terminal_list(app: State<'_, App>) -> Vec<Session> {
 }
 
 #[tauri::command]
-async fn terminal_create(app: State<'_, App>, name: String, cwd: Option<PathBuf>) -> CommandResult<Session> {
+async fn terminal_create(
+    app: State<'_, App>,
+    name: String,
+    cwd: Option<PathBuf>,
+) -> CommandResult<Session> {
     let shell = std::env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|shell| shell.is_absolute() && shell.is_file())
         .unwrap_or_else(|| "/bin/bash".into());
-    let cwd = cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    let cwd = cwd
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .ok_or_else(|| "Enter a working directory".to_string())?;
-    app.launch(&name, Launch::shell(cwd, shell)).await.map_err(readable)
+    app.launch(&name, Launch::shell(cwd, shell))
+        .await
+        .map_err(readable)
 }
 
 #[tauri::command]
@@ -31,7 +41,9 @@ async fn terminal_restart(app: State<'_, App>, id: String) -> CommandResult<Sess
     if !previous.state.finished() {
         return Err("Close the running terminal before restarting it".into());
     }
-    app.launch(&previous.name, previous.launch).await.map_err(readable)
+    app.launch(&previous.name, previous.launch)
+        .await
+        .map_err(readable)
 }
 
 #[tauri::command]
@@ -50,7 +62,12 @@ async fn terminal_input(app: State<'_, App>, id: String, bytes: Vec<u8>) -> Comm
 }
 
 #[tauri::command]
-async fn terminal_resize(app: State<'_, App>, id: String, cols: u16, rows: u16) -> CommandResult<()> {
+async fn terminal_resize(
+    app: State<'_, App>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> CommandResult<()> {
     app.engine().resize(&id, cols, rows).await.map_err(readable)
 }
 
@@ -68,8 +85,10 @@ struct Exiting(AtomicBool);
 
 fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "warn,devdeck_terminal=info,devdeck_core=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,devdeck_terminal=info,devdeck_core=info".into()),
+        )
         .with_writer(std::io::stderr)
         .init();
     let application = tauri::Builder::default()
@@ -81,8 +100,14 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            terminal_list, terminal_create, terminal_restart, terminal_rename,
-            terminal_stop, terminal_input, terminal_resize, terminal_read
+            terminal_list,
+            terminal_create,
+            terminal_restart,
+            terminal_rename,
+            terminal_stop,
+            terminal_input,
+            terminal_resize,
+            terminal_read
         ])
         .build(tauri::generate_context!());
     let application = match application {
@@ -93,7 +118,10 @@ fn main() {
         }
     };
     application.run(|app, event| {
-        if let RunEvent::ExitRequested { api, code: None, .. } = event {
+        if let RunEvent::ExitRequested {
+            api, code: None, ..
+        } = event
+        {
             api.prevent_exit();
             if !app.state::<Exiting>().0.swap(true, Ordering::AcqRel) {
                 let app = app.clone();

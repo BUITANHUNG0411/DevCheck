@@ -61,7 +61,10 @@ pub enum SessionState {
 
 impl SessionState {
     pub fn finished(self) -> bool {
-        matches!(self, Self::Exited | Self::Failed | Self::Terminated | Self::Lost)
+        matches!(
+            self,
+            Self::Exited | Self::Failed | Self::Terminated | Self::Lost
+        )
     }
 
     fn allows(self, next: Self) -> bool {
@@ -126,11 +129,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn transition(
-        &self,
-        next: SessionState,
-        update: impl FnOnce(&mut Session),
-    ) -> Result<()> {
+    fn transition(&self, next: SessionState, update: impl FnOnce(&mut Session)) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         ensure!(
             state.session.state.allows(next),
@@ -185,7 +184,10 @@ pub struct Engine {
 impl Engine {
     pub fn new(history: Vec<Session>) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
         let (updates, rx) = async_mpsc::unbounded_channel();
-        let engine = Self { sessions: Mutex::new(HashMap::new()), updates };
+        let engine = Self {
+            sessions: Mutex::new(HashMap::new()),
+            updates,
+        };
         for session in history {
             engine.insert(&mut engine.sessions.lock().unwrap(), session);
         }
@@ -210,13 +212,25 @@ impl Engine {
 
     pub fn register(&self, name: &str, mut launch: Launch) -> Result<Session> {
         validate_name(name)?;
-        ensure!(launch.cwd.is_absolute(), "Enter an absolute working directory");
-        launch.cwd = launch.cwd.canonicalize().context("Open working directory")?;
+        ensure!(
+            launch.cwd.is_absolute(),
+            "Enter an absolute working directory"
+        );
+        launch.cwd = launch
+            .cwd
+            .canonicalize()
+            .context("Open working directory")?;
         ensure!(launch.cwd.is_dir(), "Working path must be a directory");
-        ensure!(launch.executable.is_absolute(), "Executable must be an absolute path");
+        ensure!(
+            launch.executable.is_absolute(),
+            "Executable must be an absolute path"
+        );
         let mut sessions = self.sessions.lock().unwrap();
         ensure!(
-            sessions.values().filter(|entry| !entry.state.lock().unwrap().session.state.finished()).count()
+            sessions
+                .values()
+                .filter(|entry| !entry.state.lock().unwrap().session.state.finished())
+                .count()
                 < LIVE_LIMIT,
             "The limit is {LIVE_LIMIT} active terminals"
         );
@@ -273,7 +287,10 @@ impl Engine {
         validate_name(name)?;
         let entry = self.entry(id)?;
         let mut state = entry.state.lock().unwrap();
-        ensure!(state.session.state != SessionState::Creating, "Terminal is being saved");
+        ensure!(
+            state.session.state != SessionState::Creating,
+            "Terminal is being saved"
+        );
         state.session.name = name.trim().into();
         let _ = self.updates.send(state.session.clone());
         Ok(())
@@ -285,7 +302,10 @@ impl Engine {
     }
 
     pub async fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
-        ensure!((1..=1000).contains(&cols) && (1..=1000).contains(&rows), "Invalid terminal geometry");
+        ensure!(
+            (1..=1000).contains(&cols) && (1..=1000).contains(&rows),
+            "Invalid terminal geometry"
+        );
         self.send(id, Operation::Resize(cols, rows)).await
     }
 
@@ -313,17 +333,32 @@ impl Engine {
         let state = entry.state.lock().unwrap();
         let offset = offset.max(state.offset);
         let skip = offset - state.offset;
-        ensure!(skip <= state.output.len() as u64, "Terminal output offset is invalid");
-        let bytes: Vec<_> = state.output.iter().skip(skip as usize).take(CHUNK_SIZE).copied().collect();
+        ensure!(
+            skip <= state.output.len() as u64,
+            "Terminal output offset is invalid"
+        );
+        let bytes: Vec<_> = state
+            .output
+            .iter()
+            .skip(skip as usize)
+            .take(CHUNK_SIZE)
+            .copied()
+            .collect();
         Ok(Output {
             offset,
-            finished: state.session.state.finished() && skip as usize + bytes.len() == state.output.len(),
+            finished: state.session.state.finished()
+                && skip as usize + bytes.len() == state.output.len(),
             bytes,
         })
     }
 
     fn entry(&self, id: &str) -> Result<Arc<Entry>> {
-        self.sessions.lock().unwrap().get(id).cloned().context("Terminal session was not found")
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .context("Terminal session was not found")
     }
 
     async fn send(&self, id: &str, operation: Operation) -> Result<()> {
@@ -331,23 +366,33 @@ impl Engine {
         let (result, rx) = oneshot::channel();
         {
             let state = entry.state.lock().unwrap();
-            let Some(commands) = &state.commands else { bail!("Terminal is unavailable") };
-            commands.try_send(Command { operation, result }).context("Terminal command queue is unavailable")?;
+            let Some(commands) = &state.commands else {
+                bail!("Terminal is unavailable")
+            };
+            commands
+                .try_send(Command { operation, result })
+                .context("Terminal command queue is unavailable")?;
         }
-        rx.await.context("Terminal exited before accepting the command")?
+        rx.await
+            .context("Terminal exited before accepting the command")?
     }
 }
 
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
-        !name.trim().is_empty() && name.trim().chars().count() <= 80 && !name.chars().any(char::is_control),
+        !name.trim().is_empty()
+            && name.trim().chars().count() <= 80
+            && !name.chars().any(char::is_control),
         "Use a terminal name of 1–80 printable characters"
     );
     Ok(())
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[cfg(test)]
@@ -369,7 +414,9 @@ mod tests {
     #[test]
     fn history_indicates_when_older_bytes_were_evicted() {
         let (engine, _) = Engine::new(Vec::new());
-        let session = engine.register("bounded", Launch::shell("/tmp".into(), "/bin/sh".into())).unwrap();
+        let session = engine
+            .register("bounded", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .unwrap();
         let entry = engine.entry(&session.id).unwrap();
         for _ in 0..128 {
             entry.append(&[b'x'; 8192]);
