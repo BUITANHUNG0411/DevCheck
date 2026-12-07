@@ -130,7 +130,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-011 | Application shell | TASK-006 | TODO | Codex | Previous candidate restored with corrected TypeScript refresh callback annotation. Independent offline production build and 5 Playwright tests passed. Inspect preserved changes, hand back for normal verification and fresh review. |
+| TASK-011 | Application shell | TASK-006 | TODO | Codex | Independent review requires repair: 1. Outcome   TASK-011 needs repair. When the terminal list is empty and keyboard focus is on the workbench s  New terminal  button, a polling error unmounts the workbench and drops focus to the document. Keep the focused control available or move focus to the header s  New terminal  button. Ad |
 | TASK-012 | Terminal Workspace | TASK-010, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-013 | Project registration | TASK-009, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
