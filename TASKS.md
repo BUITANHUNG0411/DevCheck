@@ -125,7 +125,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | HARNESS-002 | Codex execution and verification | HARNESS-001 | DONE | Codex | Authenticated Codex, structured evidence, failed check repaired, independent review passed |
 | HARNESS-003 | Authenticated recovery canary | HARNESS-002 | DONE | Codex | Synthetic two-task chain recovered after coordinator exit between integration and final verification |
 | HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Verified frontend sandbox repair and six harness tests; upgraded runner SHA-256 bffccf697d2ee9f0af63397c3f27637800cb37d496b140e9d6ff1eaca235bcfd |
-| TASK-006 | Build baseline and CI | HARNESS-004 | TODO | Codex | Independent review requires repair: 1. **Outcome**   The stylesheet is restored and linked by the production build. The toolchain pins, lockfiles, and CI commands are present. The locked native build and CI run still lack passing evidence.  2. **Changes**   None made during review. The candidate adds the stylesheet, bundle regre |
+| TASK-006 | Build baseline and CI | HARNESS-004 | BLOCKED | Codex | 1. **Outcome**   The TASK-006 diff is ready for verification. Acceptance remains blocked on a passing Fedora CI run covering clean `npm ci`, workspace Clippy and tests, and the locked native Tauri build.  2. **Changes**   Preserved the restored CSS, browser-free Playwright bundle regression, Rust and Node pins, and locked build  |
 | TASK-007 | Owned processes | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
