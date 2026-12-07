@@ -126,7 +126,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | HARNESS-003 | Authenticated recovery canary | HARNESS-002 | DONE | Codex | Synthetic two-task chain recovered after coordinator exit between integration and final verification |
 | HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Verified frontend sandbox repair and six harness tests; upgraded runner SHA-256 bffccf697d2ee9f0af63397c3f27637800cb37d496b140e9d6ff1eaca235bcfd |
 | TASK-006 | Build baseline and CI | HARNESS-004 | DONE | Codex | Native Fedora checks and independent review passed for identical changes from 6fafce4; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests); integrated 70c0a78c2d6a; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests) |
-| TASK-007 | Owned processes | HARNESS-004 | TODO | Codex | Implementation did not report completion: TASK-007 scope ownership is implemented in crates/terminal-engine (systemd-run user scope per session, unavailable-manager refusal before launch, scope-routed hangup/SIGKILL, supervisor JoinHandle owned by Entry with new Engine::join). Full PTY suite still fails deterministically under p |
+| TASK-007 | Owned processes | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-007-3-f78c956f; integrated 2547b35fcf53; cargo fmt/clippy/test passed (10 tests) |
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
