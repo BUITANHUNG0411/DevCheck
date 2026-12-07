@@ -126,7 +126,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | HARNESS-003 | Authenticated recovery canary | HARNESS-002 | DONE | Codex | Synthetic two-task chain recovered after coordinator exit between integration and final verification |
 | HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Verified frontend sandbox repair and six harness tests; upgraded runner SHA-256 bffccf697d2ee9f0af63397c3f27637800cb37d496b140e9d6ff1eaca235bcfd |
 | TASK-006 | Build baseline and CI | HARNESS-004 | DONE | Codex | Native Fedora checks and independent review passed for identical changes from 6fafce4; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests); integrated 70c0a78c2d6a; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests) |
-| TASK-007 | Owned processes | HARNESS-004 | BLOCKED | Codex | TASK-007 not implemented: no Rust 1.100.1 toolchain in the checkout (cargo/rustc absent), so code and tests cannot be compiled or run. The terminal engine has no systemd transient scope creation, no join of the supervisor JoinHandle, and no five-second overall cancel deadline. Needed: a toolchain, a scope design decision, and au |
+| TASK-007 | Owned processes | HARNESS-004 | TODO | Codex | Recovered interrupted attempt without accepting its changes |
 | TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | BLOCKED | Codex | TASK-017 (MPRIS now-playing) is not implemented: no Rust toolchain is on the host (cargo missing), zbus is absent from Cargo.lock and the local cargo registry so it cannot be added offline, and no MPRIS code exists yet. No files were changed; working tree is clean at 11f80d1a52924dc08c128be955ca95ada722bc59. Needed: a Rust toolc |
+| TASK-017 | Now playing | TASK-011 | TODO | Codex | Note: Cargo.lock already provides dbus/libdbus-sys (not zbus); Fedora also provides gdbus/busctl. Implement MPRIS using offline-available crates or CLI. |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
