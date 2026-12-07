@@ -208,7 +208,7 @@ def run_lock(directory):
 
 
 def service_stop(name):
-    if name and re.fullmatch(r"devdeck-attempt-[0-9a-f]{32}(?:-review)?", name):
+    if name and re.fullmatch(r"devdeck-attempt-[0-9a-f]{32}(?:-review)?(?:-oc)?", name):
         subprocess.run(["systemctl", "--user", "stop", name], timeout=20,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -415,9 +415,10 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
         return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
     try:
         return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
-    except ValueError as error:
+    except (ValueError, FileNotFoundError) as error:
         message = str(error)
-        fallback_class = any(
+        codex_missing = isinstance(error, FileNotFoundError) and shutil.which("codex") is None
+        fallback_class = codex_missing or any(
             f'"classification": "{kind}"' in message for kind in ("quota", "auth", "provider")
         )
         if fallback_class and _opencode_available():
@@ -433,7 +434,7 @@ PRODUCT = CORE + DESKTOP + ("Cargo.toml", "Cargo.lock", "tools/devdeck_verify/")
 SCOPES = dict(zip(range(6, 30), (
     BUILD, CORE + ("Cargo.toml", "Cargo.lock"), CORE + ("apps/desktop/src/TerminalView.tsx",),
     CORE + ("apps/desktop/src/terminal-api.ts",), NATIVE, DESKTOP,
-    DESKTOP, PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT,
+    DESKTOP + ("tools/devdeck_verify/",), PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT,
     ("docs/development/", "tools/devdeck_verify/"), PRODUCT, PRODUCT, PRODUCT, ("docs/development/", "tools/devdeck_verify/", "apps/desktop/tests/"),
     PRODUCT + (".github/workflows/",), PRODUCT, NATIVE + ("tools/devdeck_verify/",), ("docs/development/", "tools/devdeck_verify/"),
     ("docs/", "README.md", "tools/devdeck_verify/"), ("docs/release/", "tools/devdeck_verify/"),
@@ -625,7 +626,9 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
         else:
             service_stop(row["unit"])
             if row["unit"]:
+                service_stop(row["unit"] + "-oc")
                 service_stop(row["unit"] + "-review")
+                service_stop(row["unit"] + "-review-oc")
             transition(db, row["id"], "TODO" if row["attempts"] < ATTEMPTS else "BLOCKED",
                        "Recovered interrupted attempt without accepting its changes")
     project(root, db)
@@ -653,9 +656,7 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
                 "SELECT 1 FROM events WHERE task=? AND detail=?", (key, note)
             ))
             attempts_left = row["attempts"] < ATTEMPTS
-            if attempts_left and not repeated:
-                transition(db, key, "TODO", note)
-            elif attempts_left and row["attempts"] < 2:
+            if attempts_left and repeated < 3:
                 transition(db, key, "TODO", note)
             else:
                 transition(db, key, "BLOCKED", note)

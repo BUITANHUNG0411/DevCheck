@@ -135,6 +135,29 @@ class SchedulerTest(unittest.TestCase):
             h.attempt_task(self.root, self.root, self.db, graph["TASK-001"], Mock(), (), provider=provider)
         self.assertEqual(h.state(self.db, "TASK-001")["status"], "BLOCKED")
 
+    def test_evidence_gate_tasks_have_verify_write_scope(self):
+        for num in (10, 12, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29):
+            self.assertTrue(
+                any("devdeck_verify" in path for path in h.SCOPES[num]),
+                f"TASK-{num:03d} requires tools/devdeck_verify/ in SCOPES",
+            )
+
+    def test_service_stop_accepts_opencode_units_and_missing_codex_falls_back(self):
+        self.addCleanup(setattr, h, "_CODEX_COOLDOWN_UNTIL", 0.0)
+        with patch.object(h.subprocess, "run") as run_mock:
+            u = "devdeck-attempt-" + "a" * 32
+            for suffix in ("", "-oc", "-review", "-review-oc"):
+                h.service_stop(u + suffix)
+            self.assertEqual(run_mock.call_count, 4)
+        h._CODEX_COOLDOWN_UNTIL = 0.0
+        with patch.object(h, "exec_codex", side_effect=FileNotFoundError("codex")), \
+             patch.object(h.shutil, "which", return_value=None), \
+             patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": "oc"}, {"provider": "opencode"})) as oc, \
+             patch.object(h, "_opencode_available", return_value=True):
+            report, _ = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
+            self.assertEqual(report["summary"], "oc")
+            oc.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
