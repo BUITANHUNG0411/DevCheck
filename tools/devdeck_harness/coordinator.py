@@ -20,7 +20,7 @@ import uuid
 TASK_ID = r"(?:TASK|HARNESS)-\d{3}"
 ROW = re.compile(rf"^\| ({TASK_ID}) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$", re.M)
 TERMINAL = {"DONE", "BLOCKED"}
-ATTEMPTS = 6
+ATTEMPTS = None
 CODEX_COOLDOWN_SECONDS = 900
 _CODEX_COOLDOWN_UNTIL = 0.0
 _AGY_COOLDOWN_UNTIL = 0.0
@@ -734,7 +734,7 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
                 service_stop(row["unit"] + "-oc")
                 service_stop(row["unit"] + "-review")
                 service_stop(row["unit"] + "-review-oc")
-            transition(db, row["id"], "TODO" if row["attempts"] < ATTEMPTS else "BLOCKED",
+            transition(db, row["id"], "TODO" if (ATTEMPTS is None or row["attempts"] < ATTEMPTS) else "BLOCKED",
                        "Recovered interrupted attempt without accepting its changes")
     project(root, db)
     while True:
@@ -765,8 +765,9 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
             repeated = sum(1 for event in db.execute(
                 "SELECT 1 FROM events WHERE task=? AND detail=?", (key, note)
             ))
-            attempts_left = row["attempts"] < ATTEMPTS
-            if attempts_left and repeated < 3:
+            attempts_left = ATTEMPTS is None or row["attempts"] < ATTEMPTS
+            both_exhausted = "Both coding providers unavailable" in note
+            if attempts_left and not both_exhausted and (ATTEMPTS is None or repeated < 3):
                 transition(db, key, "TODO", note)
             else:
                 transition(db, key, "BLOCKED", note)

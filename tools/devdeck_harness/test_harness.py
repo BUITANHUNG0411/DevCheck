@@ -142,8 +142,15 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(args[args.index("-m") + 1], "gpt-6.2-astra")
         self.assertIn(('-c', 'model_reasoning_effort="high"'), list(zip(args, args[1:])))
 
-    def test_attempt_budget_is_six(self):
-        self.assertEqual(h.ATTEMPTS, 6)
+    def test_attempt_budget_is_unlimited(self):
+        self.assertIsNone(h.ATTEMPTS)
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        for _ in range(7):
+            h.transition(self.db, "TASK-001", "TODO", "retry")
+            h.transition(self.db, "TASK-001", "IN_PROGRESS", "started")
+        h.transition(self.db, "TASK-001", "TODO", "still unlimited")
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "TODO")
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 7)
 
     def test_exec_agy_uses_headless_sandbox_and_validates_report(self):
         schema = self.root / "schema.json"
