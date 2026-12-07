@@ -280,7 +280,8 @@ def codex_args(repo, mode, allowed=(), tools=()):
         str(binary), "exec", "-C", str(repo),
         "--ignore-user-config", "--json", "--color", "never",
         "-c", 'approval_policy="never"', "-c", "allow_login_shell=false",
-        "-c", 'shell_environment_policy.inherit="none"', "-c", 'web_search="disabled"',
+        "-c", 'shell_environment_policy.inherit="none"', "-c", 'shell_environment_policy.set.PATH="/usr/bin"',
+        "-c", 'web_search="disabled"',
         "-c", 'default_permissions="devdeck"',
         "-c", 'permissions.devdeck.extends=":read-only"',
         "-c", f"permissions.devdeck.filesystem={fs}",
@@ -292,7 +293,7 @@ def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), ti
     command = codex_args(repo, mode, scopes, tools)
     command += ["--output-schema", str(schema), "-o", str(output), "-"]
     outer = ["/usr/bin/env", "-i", f"HOME={Path.home()}",
-             f"PATH={Path.home() / '.local/bin'}:/usr/bin", "LANG=C.UTF-8", *command]
+             "PATH=/usr/bin", "LANG=C.UTF-8", *command]
     code, stdout, stderr = invoke(outer, timeout=timeout, unit=unit, input_text=prompt, scratch=repo)
     events = []
     for line in stdout.splitlines():
@@ -445,14 +446,11 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_codex):
         else:
             git(repo, "apply", str(previous[0]))
     prompt = task_prompt(task, base, scopes, row["evidence"])
-    if task.id == "TASK-006" and provider is exec_codex:
-        from tools.devdeck_harness.gates import rust_toolchain
-        toolchain, _ = rust_toolchain()
-        bin_path = toolchain / "bin"
-        prompt += f" The existing approved Rust toolchain is readable at {bin_path}. Use {bin_path}/cargo fmt --all. The coordinator runs offline Rust tests, Clippy, Vite and Playwright separately."
-        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes, (toolchain,))
-    else:
-        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
+    prompt += (" Build and test runtimes, dependencies, browsers, and the host user bus are "
+               "isolated from the editor. Hand completed code and tests to the coordinator "
+               "with decision implemented and list unexecuted checks. The independent offline "
+               "gates run them before review. Report missing implementation separately.")
+    report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
     detail = bounded_summary(report.get("summary"))
     if report.get("decision") == "blocked":
         transition(db, task.id, "BLOCKED", detail)
@@ -508,7 +506,7 @@ def integrate(root, db, row, check):
     transition(db, row["id"], "DONE", f"{row['evidence']}; integrated {candidate[:12]}; {outcome}")
 
 
-def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_codex, project=write_register):
+def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_codex, project=write_register, preflight=None):
     for row in db.execute("SELECT * FROM tasks WHERE status NOT IN ('DONE','TODO','BLOCKED')").fetchall():
         if row["status"] == "IN_REVIEW":
             integrate(root, db, row, check)
@@ -527,6 +525,13 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_cod
             return "RELEASE READY" if all(state(db, key)["status"] == "DONE" for key in graph) else "BLOCKED"
         key = available[0]
         task = graph[key]
+        if preflight:
+            try:
+                preflight(root, key)
+            except (ValueError, OSError, subprocess.SubprocessError, TimeoutError) as error:
+                transition(db, key, "BLOCKED", f"Environment preflight: {bounded_summary(str(error))}")
+                project(root, db)
+                continue
         try:
             attempt_task(root, directory, db, task, check, scope(key), provider)
         except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
@@ -557,12 +562,12 @@ def config_run(db, digest, revision):
         for key, value in identity.items():
             row = db.execute("SELECT value FROM run WHERE key=?", (key,)).fetchone()
             if row and row["value"] != value:
-                raise ValueError(f"The {key} changed since the run was created")
+                raise ValueError(f"The {key} changed since the run was created (registered {row['value']}, observed {value}). Inspect the revision before registering an upgrade.")
             db.execute("INSERT OR IGNORE INTO run(key,value) VALUES (?,?)", (key, value))
 
 
 def main():
-    from tools.devdeck_harness.gates import verify
+    from tools.devdeck_harness.gates import preflight, verify
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["run", "resume", "status", "stop"])
     parser.add_argument("--repo", required=True, type=Path)
@@ -588,7 +593,11 @@ def main():
                 (directory / "stop").unlink(missing_ok=True)
             graph, digest = load_graph(root)
             revision = hashlib.sha256(b"".join(path.read_bytes() for path in sorted(TOOLS.glob("*.py")))).hexdigest()
-            config_run(db, digest, revision)
+            try:
+                config_run(db, digest, revision)
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                return 2  # Stable configuration failure; automatic restart cannot repair it.
             seed(db, graph)
             if any(state(db, key)["status"] != "DONE" for key in ("HARNESS-001", "HARNESS-002", "HARNESS-003")):
                 raise ValueError("The three bootstrap harness gates must be verified before product execution")
@@ -596,7 +605,7 @@ def main():
                 if not re.fullmatch(r"[0-9a-f]{32}", os.environ.get("INVOCATION_ID", "")):
                     raise ValueError("Initial launch must be a managed systemd user service")
                 transition(db, "HARNESS-004", "DONE", f"Managed user service started; verified runner SHA-256 {revision}")
-            outcome = drive(root, directory, db, graph, verify)
+            outcome = drive(root, directory, db, graph, verify, preflight=preflight)
             private_write(directory / "status.json", json.dumps({"outcome": outcome, "head": head(root)}) + "\n")
             print(outcome)
             return 0 if outcome in {"RELEASE READY", "STOPPED"} else 2

@@ -6,7 +6,11 @@ import shutil
 import subprocess
 import uuid
 
-from tools.devdeck_harness.coordinator import git, invoke
+from tools.devdeck_harness.coordinator import invoke
+
+
+RUST = {6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 25}
+FRONTEND = {6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 25}
 
 
 def rust_toolchain():
@@ -17,6 +21,8 @@ def rust_toolchain():
         if (cache / "src").is_dir() and (tool / "lib/rustlib").is_dir():
             return tool, cache
     for seed in sorted(Path("/tmp").glob("devdeck-tools.*")):
+        if seed.is_symlink() or seed.stat().st_uid != os.getuid() or seed.stat().st_mode & 0o077:
+            continue
         for tool in (seed / "rustup/toolchains").glob("stable-*"):
             cache = seed / "cargo/registry"
             if (tool / "bin/cargo").is_file() and (cache / "src").is_dir():
@@ -24,11 +30,49 @@ def rust_toolchain():
     raise ValueError("A local Rust toolchain and offline Cargo cache are required")
 
 
+def frontend_runtime(integration):
+    binary = shutil.which("node") or str(Path.home() / ".local/bin/node")
+    node = Path(binary).resolve(strict=True).parent.parent
+    modules = integration / "apps/desktop/node_modules"
+    if not modules.is_dir():
+        raise ValueError("Provision the locked apps/desktop/node_modules dependency cache")
+    return node, modules
+
+
+def preflight(root, key):
+    manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],
+                             capture_output=True, text=True, timeout=10)
+    if manager.returncode or not manager.stdout.strip():
+        raise ValueError("systemctl --user cannot reach the runner's user manager")
+    number = int(key.split("-")[1])
+    if number in RUST:
+        run_check(root, ["/bin/sh", "-ec", "cargo --version && rustc --version"], rust=rust_toolchain())
+    if key == "TASK-007":
+        try:
+            run_check(root, ["/bin/sh", "-ec", "test -r /sys/fs/cgroup/cgroup.controllers && "
+                             "systemctl --user show --property=Version --value"])
+        except ValueError as error:
+            raise ValueError("PTY acceptance requires a disposable Fedora user manager and "
+                             "delegated cgroup v2 inside the verification environment") from error
+    if number in FRONTEND:
+        command = "node --version && npm --version"
+        if number >= 11:
+            # Exercise the locked browser and shared libraries inside the actual gate.
+            command += """ && node -e "require('playwright').chromium.launch().then(b => b.close())" """
+        run_check(root, ["/bin/sh", "-ec", command], frontend=frontend_runtime(root))
+
+
 def run_check(repo, command, *, frontend=None, rust=None):
     mounts = ["--ro-bind", str(repo), "/repo"]
     if frontend:
         node, modules = frontend
         mounts += ["--ro-bind", str(node), "/node", "--ro-bind", str(modules), "/modules"]
+        browsers = Path.home() / ".cache/ms-playwright"
+        if browsers.is_dir():
+            mounts += ["--ro-bind", str(browsers), "/browsers",
+                       "--setenv", "PLAYWRIGHT_BROWSERS_PATH", "/browsers"]
+        if Path("/etc/fonts").is_dir():
+            mounts += ["--ro-bind", "/etc/fonts", "/etc/fonts"]
         command = [
             "/usr/bin/bash", "-ec", 'set -o pipefail; mkdir /tmp/desktop; '
             'tar -C /repo/apps/desktop --exclude=./node_modules --exclude=./dist -cf - . '
@@ -44,21 +88,22 @@ def run_check(repo, command, *, frontend=None, rust=None):
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
         "--proc", "/proc", "--remount-ro", "/proc", "--dev", "/dev",
         "--size", "2147483648", "--tmpfs", "/tmp", "--dir", "/tmp/home",
-        *mounts, "--clearenv", "--setenv", "HOME", "/tmp/home",
+        "--clearenv", *mounts, "--setenv", "HOME", "/tmp/home",
         "--setenv", "PATH", "/rust/bin:/node/bin:/usr/bin",
         "--setenv", "CARGO_HOME", "/tmp/cargo", "--setenv", "CARGO_TARGET_DIR", "/tmp/target",
         "--setenv", "SHELL", "/bin/sh", "--setenv", "CI", "true", "--setenv", "CARGO_INCREMENTAL", "0",
         "--setenv", "TMPDIR", "/tmp", "--setenv", "npm_config_offline", "true",
         "--setenv", "NODE_OPTIONS", "--disable-wasm-trap-handler --max-old-space-size=512",
         "--chdir", "/repo", "/usr/bin/prlimit",
-        "--cpu=1150", "--as=34359738368" if frontend else "--as=4294967296",
+        # Chromium reserves a large sparse address range. The enclosing service caps RAM at 8 GiB.
+        "--cpu=1150", "--as=4398046511104" if frontend else "--as=4294967296",
         "--nproc=256", "--fsize=268435456", "--nofile=8192", "--", *command,
     ]
     code, stdout, stderr = invoke(args, timeout=1200, unit=f"devdeck-attempt-{uuid.uuid4().hex}")
     result = (stdout + stderr).decode(errors="replace")
     if code:
-        lines = [line for line in result.splitlines() if re.search(r"bwrap:|error|fail|No tests|could not", line, re.I)]
-        raise ValueError(f"Independent check exit {code}: {' '.join(lines[-5:])[:850]}")
+        lines = [line for line in result.splitlines() if re.search(r"bwrap:|error|fail|No tests|could not|not found|doesn.t exist", line, re.I)]
+        raise ValueError(f"Independent check exit {code}: {' '.join((lines or result.splitlines())[-8:])[:850]}")
     return result
 
 
@@ -67,7 +112,7 @@ def verify(integration, repo, key):
         return evidence_check(repo, key)
     number = int(key.split("-")[1])
     outcomes = []
-    if number in {6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 25}:
+    if number in RUST:
         result = run_check(repo, ["/usr/bin/bash", "-ec",
             'mkdir -p /tmp/cargo; cp -a /registry /tmp/cargo/registry; cargo fmt --all -- --check; '
             'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
@@ -76,16 +121,13 @@ def verify(integration, repo, key):
         if passed < 6:
             raise ValueError("Cargo did not run the six baseline tests")
         outcomes.append(f"cargo fmt/clippy/test passed ({passed} tests)")
-    if number in {6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 25}:
-        node = Path(shutil.which("node") or "node").resolve(strict=True).parent.parent
-        installed = integration / "apps/desktop/node_modules"
-        if not installed.is_dir():
-            raise ValueError("A matching approved frontend dependency cache is required")
+    if number in FRONTEND:
+        node, installed = frontend_runtime(integration)
         if (integration / "apps/desktop/package-lock.json").read_bytes() != (repo / "apps/desktop/package-lock.json").read_bytes():
             raise ValueError("Changed frontend lockfile requires a freshly verified dependency cache")
         result = run_check(repo, ["/usr/bin/bash", "-ec",
             'npm run build -- --configLoader runner --outDir /tmp/devdeck-dist; '
-            'npm test -- --output /tmp/devdeck-playwright --reporter=json'],
+            'npm test -- --workers=1 --output /tmp/devdeck-playwright --reporter=json'],
             frontend=(node, installed))
         stats = re.findall(r'"expected"\s*:\s*(\d+)', result)
         if not stats or int(stats[-1]) == 0:

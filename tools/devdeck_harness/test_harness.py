@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import shutil
+from unittest.mock import Mock
 from pathlib import Path
 
 from tools.devdeck_harness import coordinator as h
@@ -25,6 +26,17 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(h.ready(self.db, self.graph), ["TASK-001", "TASK-003"])
         h.transition(self.db, "TASK-001", "BLOCKED", "auth required")
         self.assertEqual(h.ready(self.db, self.graph), ["TASK-003"])
+
+    def test_preflight_failure_records_diagnostic_without_spending_attempt(self):
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        provider = Mock(side_effect=AssertionError("unexpected worker dispatch"))
+        outcome = h.drive(self.root, self.root, self.db, graph, Mock(), scope=lambda _: (),
+                          provider=provider, project=lambda *_: None,
+                          preflight=Mock(side_effect=FileNotFoundError("npm")))
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((outcome, row["status"], row["attempts"]), ("BLOCKED", "BLOCKED", 0))
+        self.assertIn("npm", row["evidence"])
+        provider.assert_not_called()
 
     def test_pending_integration_reconciles_only_exact_head(self):
         before, after = "a" * 40, "b" * 40
