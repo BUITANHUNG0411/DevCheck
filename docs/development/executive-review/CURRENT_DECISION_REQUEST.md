@@ -1,6 +1,6 @@
 # Current decision request — TASK-009 parked after the executive grant
 
-**Status:** open (2026-12-08 ~21:00 UTC+7). The previous request (strategy B/C/D/E/F) was decided in `EXECUTIVE_DECISION.md` and is preserved in this file's Git history.
+**Status:** decided: P (2026-12-08) — see `EXECUTIVE_DECISION_P.md`. Opened 2026-12-08 ~21:00 UTC+7. The previous request (strategy B/C/D/E/F) was decided in `EXECUTIVE_DECISION.md` and is preserved in this file's Git history.
 
 ## What happened under the decision
 - Harness change C+D landed on `devdeck/runner` (`5f1b65c`, repair `cc3bfe9`; registered as HARNESS-004; pushed). The owner stopped the re-review of the repair commit; `cc3bfe9` has its own 70 unit tests but no second independent review.
