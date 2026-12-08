@@ -1,6 +1,8 @@
 # Current decision request — TASK-009 recovery strategy
 
-**Status:** open. The owner deferred this decision to the Executive Supervisor on 2026-12-08. No implementation has been dispatched since. The runner is stopped, and TASK-009 and TASK-017 are both BLOCKED at 6/6.
+**Status:** decided — see EXECUTIVE_DECISION.md (Executive Supervisor, 2026-12-08: B′ single persistence actor, runner changes C and D, desktop history kept working in TASK-009 per I6, +2 attempts in supervisor-candidate mode only).
+
+_Original status:_ open. The owner deferred this decision to the Executive Supervisor on 2026-12-08.
 
 ## References
 
