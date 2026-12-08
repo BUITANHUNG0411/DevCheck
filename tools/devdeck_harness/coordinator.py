@@ -20,7 +20,7 @@ import uuid
 TASK_ID = r"(?:TASK|HARNESS)-\d{3}"
 ROW = re.compile(rf"^\| ({TASK_ID}) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$", re.M)
 TERMINAL = {"DONE", "BLOCKED"}
-ATTEMPTS = None
+ATTEMPTS = 6
 CODEX_COOLDOWN_SECONDS = 900
 _CODEX_COOLDOWN_UNTIL = 0.0
 _AGY_COOLDOWN_UNTIL = 0.0
@@ -298,8 +298,8 @@ def codex_args(repo, mode, allowed=(), tools=()):
             runtime_paths[str(path)] = "write"
     fs = "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}" for path, access in runtime_paths.items()) + "}"
     return [
-        str(binary), "exec", "-C", str(repo), "-m", "gpt-6.2-astra",
-        "-c", 'model_reasoning_effort="high"',
+        str(binary), "exec", "-C", str(repo), "-m", "gpt-6-sol",
+        "-c", 'model_reasoning_effort="xhigh"',
         "--ignore-user-config", "--json", "--color", "never",
         "-c", 'approval_policy="never"', "-c", "allow_login_shell=false",
         "-c", 'shell_environment_policy.inherit="none"', "-c", 'shell_environment_policy.set.PATH="/usr/bin"',
@@ -537,7 +537,7 @@ CORE = ("crates/app-core/", "crates/terminal-engine/", "crates/persistence/", "d
 NATIVE = ("apps/desktop/src-tauri/", "apps/desktop/src/terminal-api.ts", "apps/desktop/tests/", "docs/development/", "tools/devdeck_verify/")
 PRODUCT = CORE + DESKTOP + ("Cargo.toml", "Cargo.lock", "tools/devdeck_verify/")
 SCOPES = dict(zip(range(6, 30), (
-    BUILD, CORE + ("Cargo.toml", "Cargo.lock"), CORE + ("apps/desktop/src/TerminalView.tsx",),
+    BUILD, CORE + ("Cargo.toml", "Cargo.lock"), CORE + ("apps/desktop/src/TerminalView.tsx", "apps/desktop/src/terminal-api.ts", "apps/desktop/src-tauri/src/main.rs", "apps/desktop/tests/"),
     CORE + ("apps/desktop/src/terminal-api.ts",), NATIVE, DESKTOP,
     DESKTOP + ("tools/devdeck_verify/",), PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT, PRODUCT,
     ("docs/development/", "tools/devdeck_verify/"), PRODUCT, PRODUCT, PRODUCT, ("docs/development/", "tools/devdeck_verify/", "apps/desktop/tests/"),
@@ -646,19 +646,15 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
     output = attempt / "report.json"
     transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
     clone(root, repo, base)
-    previous = []
-    for attempt_num in range(row["attempts"], 0, -1):
-        matches = list(directory.glob(f"{task.id.lower()}-{attempt_num}-*/change.patch"))
-        if matches:
-            previous = matches
-            break
-    if len(previous) == 1 and previous[0].is_file():
+    previous = sorted(directory.glob(f"{task.id.lower()}-*/change.patch"),
+                      key=lambda path: path.stat().st_mtime, reverse=True)
+    for patch in previous:
         try:
-            git(repo, "apply", "--check", str(previous[0]))
+            git(repo, "apply", "--check", str(patch))
         except subprocess.CalledProcessError:
-            pass
-        else:
-            git(repo, "apply", str(previous[0]))
+            continue
+        git(repo, "apply", str(patch))
+        break
     prompt = task_prompt(task, base, scopes, row["evidence"])
     prompt += (" Build and test runtimes, dependencies, browsers, and the host user bus are "
                "isolated from the editor. Do NOT return decision blocked merely because cargo, "

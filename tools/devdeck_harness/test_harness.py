@@ -139,18 +139,41 @@ class SchedulerTest(unittest.TestCase):
     def test_codex_reviewer_model(self):
         with patch.object(h.shutil, "which", return_value="/bin/sh"):
             args = h.codex_args(self.root, "review")
-        self.assertEqual(args[args.index("-m") + 1], "gpt-6.2-astra")
-        self.assertIn(('-c', 'model_reasoning_effort="high"'), list(zip(args, args[1:])))
+        self.assertEqual(args[args.index("-m") + 1], "gpt-6-sol")
+        self.assertIn(('-c', 'model_reasoning_effort="xhigh"'), list(zip(args, args[1:])))
 
-    def test_attempt_budget_is_unlimited(self):
-        self.assertIsNone(h.ATTEMPTS)
-        graph = {"TASK-001": self.graph["TASK-001"]}
-        for _ in range(7):
-            h.transition(self.db, "TASK-001", "TODO", "retry")
-            h.transition(self.db, "TASK-001", "IN_PROGRESS", "started")
-        h.transition(self.db, "TASK-001", "TODO", "still unlimited")
-        self.assertEqual(h.state(self.db, "TASK-001")["status"], "TODO")
-        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 7)
+    def test_attempt_budget_and_terminal_scope(self):
+        self.assertEqual(h.ATTEMPTS, 6)
+        self.assertIn("apps/desktop/tests/", h.task_scope("TASK-008"))
+        self.assertIn("apps/desktop/src-tauri/src/main.rs", h.task_scope("TASK-008"))
+        self.assertIn("apps/desktop/src/terminal-api.ts", h.task_scope("TASK-008"))
+
+    def test_saved_patch_survives_retry_counter_reset(self):
+        repo = self.root / "source"
+        repo.mkdir()
+        h.git(repo, "init", "-q")
+        allowed = repo / "allowed"
+        allowed.mkdir()
+        value = allowed / "value.txt"
+        value.write_text("old\n")
+        h.git(repo, "add", "--", "allowed/value.txt")
+        h.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-m", "fixture")
+        value.write_text("repaired\n")
+        saved = self.root / "task-001-17-prior" / "change.patch"
+        saved.parent.mkdir()
+        saved.write_bytes(h.git(repo, "diff", "--binary", "--", "allowed/value.txt"))
+        h.git(repo, "restore", "--", "allowed/value.txt")
+        seen = []
+
+        def provider(checkout, *_):
+            seen.append((checkout / "allowed/value.txt").read_text())
+            raise ValueError("observed saved patch")
+
+        with self.assertRaisesRegex(ValueError, "observed saved patch"):
+            h.attempt_task(repo, self.root, self.db, self.graph["TASK-001"],
+                           Mock(), ("allowed/",), provider)
+        self.assertEqual(seen, ["repaired\n"])
 
     def test_exec_agy_uses_headless_sandbox_and_validates_report(self):
         schema = self.root / "schema.json"

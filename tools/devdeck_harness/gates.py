@@ -15,17 +15,18 @@ FRONTEND = {6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 25}
 
 
 def rust_toolchain():
+    personal_cache = Path.home() / ".cargo/registry"
     cargo = shutil.which("cargo")
     if cargo and (Path(cargo).resolve().parent / "rustc").exists():
         tool = Path(cargo).resolve().parent.parent
-        cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry"
+        cache = personal_cache if (personal_cache / "src").is_dir() else Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry"
         if (cache / "src").is_dir() and (tool / "lib/rustlib").is_dir():
             return tool, cache
     for seed in sorted(Path("/tmp").glob("devdeck-tools.*")):
         if seed.is_symlink() or seed.stat().st_uid != os.getuid() or seed.stat().st_mode & 0o077:
             continue
         for tool in (seed / "rustup/toolchains").glob("stable-*"):
-            cache = seed / "cargo/registry"
+            cache = personal_cache if (personal_cache / "src").is_dir() else seed / "cargo/registry"
             if (tool / "bin/cargo").is_file() and (cache / "src").is_dir():
                 return tool, cache
     raise ValueError("A local Rust toolchain and offline Cargo cache are required")
@@ -64,7 +65,9 @@ def preflight(root, key):
 
 
 def run_host_check(repo, command, *, rust=None):
-    with tempfile.TemporaryDirectory(prefix="devdeck-host-gate-") as tmp:
+    gate_root = Path.home() / ".local/state/devdeck/host-gates"
+    gate_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="devdeck-host-gate-", dir=gate_root) as tmp:
         tmp_path = Path(tmp)
         env = {
             "HOME": str(Path.home()),
