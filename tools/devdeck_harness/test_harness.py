@@ -560,6 +560,9 @@ class SchedulerTest(unittest.TestCase):
                 f"TASK-{num:03d} requires tools/devdeck_verify/ in SCOPES",
             )
 
+    def test_terminal_ui_change_has_frontend_gate(self):
+        self.assertIn(8, gates.FRONTEND)
+
     def test_service_stop_accepts_opencode_units_and_missing_codex_falls_back(self):
         self.addCleanup(setattr, h, "_CODEX_COOLDOWN_UNTIL", 0.0)
         with patch.object(h.subprocess, "run") as run_mock:
