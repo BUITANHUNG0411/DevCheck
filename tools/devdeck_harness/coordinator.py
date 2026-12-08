@@ -216,7 +216,7 @@ def service_stop(name):
 
 
 def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None, cwd=None,
-           scopes=None, writable_output=None):
+           scopes=None, writable_output=None, atomic_parent_scopes=False):
     mounts = []
     if scopes is not None:
         if not unit or cwd is None:
@@ -230,8 +230,9 @@ def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=No
                 raise ValueError("Invalid worker mount")
             if scope.endswith("/"):
                 path.mkdir(parents=True, exist_ok=True)
-            if path.exists():
-                mounts.extend(["-p", f"ReadWritePaths={path}"])
+            mount = path.parent if atomic_parent_scopes and not scope.endswith("/") else path
+            if mount.exists():
+                mounts.extend(["-p", f"ReadWritePaths={mount}"])
         if writable_output is not None:
             if writable_output.is_symlink() or not writable_output.is_file():
                 raise ValueError("Invalid worker report path")
@@ -326,7 +327,7 @@ def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), ti
              "PATH=/usr/bin", "LANG=C.UTF-8", *command]
     code, stdout, stderr = invoke(outer, timeout=timeout, unit=unit, input_text=prompt, scratch=repo,
                                   cwd=repo, scopes=scopes if mode == "edit" else (),
-                                  writable_output=output)
+                                  writable_output=output, atomic_parent_scopes=mode == "edit")
     events = []
     for line in stdout.splitlines():
         try:
@@ -347,7 +348,10 @@ def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), ti
                 "schema": (b"schema",),
             }.items() if any(needle in failure_text for needle in needles)), "provider"
         )
-        raise ValueError(f"Codex did not produce a completed report: {json.dumps(facts)}")
+        failure = f"Codex did not produce a completed report: {json.dumps(facts)}"
+        if not events and facts["classification"] == "sandbox":
+            raise WorkerStartupFailure(failure)
+        raise ValueError(failure)
     try:
         report = json.loads(output.read_text())
     finally:
@@ -424,6 +428,10 @@ class ReviewUnavailable(RuntimeError):
 
 class ReviewRepairRequired(ValueError):
     """A completed review found work that needs another implementation attempt."""
+
+
+class WorkerStartupFailure(ValueError):
+    """The managed worker failed before its first provider event."""
 
 
 def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
@@ -879,6 +887,10 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
         except ReviewUnavailable:
             (directory / "stop").touch()
             return "STOPPED"
+        except WorkerStartupFailure as error:
+            transition(db, key, "BLOCKED", f"Worker startup failed before provider work: {bounded_summary(str(error))}")
+            with db:
+                db.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE id=?", (key,))
         except WorkerPermissionDenied as error:
             row = state(db, key)
             transition(db, key, "INTERRUPTED", str(error), base=row["base"], unit=row["unit"])

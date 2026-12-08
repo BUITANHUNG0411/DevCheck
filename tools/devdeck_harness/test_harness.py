@@ -42,6 +42,17 @@ class SchedulerTest(unittest.TestCase):
         self.assertIn("npm", row["evidence"])
         provider.assert_not_called()
 
+    def test_worker_sandbox_startup_failure_does_not_spend_attempt(self):
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        with patch.object(h, "head", return_value="a" * 40), patch.object(h, "clone"):
+            outcome = h.drive(self.root, self.root, self.db, graph, Mock(),
+                              scope=lambda _: (),
+                              provider=Mock(side_effect=h.WorkerStartupFailure("sandbox initialization")),
+                              project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((outcome, row["status"], row["attempts"]), ("BLOCKED", "BLOCKED", 0))
+        self.assertIn("sandbox initialization", row["evidence"])
+
     def test_pending_integration_reconciles_only_exact_head(self):
         before, after = "a" * 40, "b" * 40
         h.transition(self.db, "TASK-001", "IN_REVIEW", "intent", base=before, candidate=after)
