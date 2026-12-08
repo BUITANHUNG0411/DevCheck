@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | [('/tmp/devdeck-tools.u3Y0GF/cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/we/b-/web-sys', '/tmp/devdeck-host-gate-hswg6pas/cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/we/b-/web-sys', "[Errno 122] Disk quota exceeded: '/tmp/devdeck-tools.u3Y0GF/cargo/registry/index/index.crates.io-1949cf8c6b5b557f |
+| TASK-017 | Now playing | TASK-011 | TODO | Codex | [('/tmp/devdeck-tools.u3Y0GF/cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/et/ce/etcetera', '/tmp/devdeck-host-gate-axhp46l4/cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/et/ce/etcetera', "[Errno 122] Disk quota exceeded: '/tmp/devdeck-tools.u3Y0GF/cargo/registry/index/index.crates.io-1949cf8c6b5b55 |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
