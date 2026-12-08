@@ -53,6 +53,33 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual((outcome, row["status"], row["attempts"]), ("BLOCKED", "BLOCKED", 0))
         self.assertIn("sandbox initialization", row["evidence"])
 
+    def test_provider_transport_failure_preserves_work_and_budget(self):
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        with patch.object(h, "head", return_value="a" * 40), patch.object(h, "clone"):
+            outcome = h.drive(self.root, self.root, self.db, graph, Mock(),
+                              scope=lambda _: (),
+                              provider=Mock(side_effect=TimeoutError("provider transport")),
+                              project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((outcome, row["status"], row["attempts"]), ("BLOCKED", "BLOCKED", 0))
+        self.assertIn("provider transport", row["evidence"])
+
+    def test_no_progress_deadline_blocks_unchanged_implementation(self):
+        graph = {"TASK-001": self.graph["TASK-001"]}
+        with self.db:
+            self.db.execute("INSERT INTO events(at,task,status,detail) VALUES (?,?,?,?)",
+                            ("2020-01-01 00:00:00", "TASK-001", "TODO", "old [progress:none]"))
+        with patch.dict("os.environ", {"DEVDECK_NO_PROGRESS_SECONDS": "60"}), \
+             patch.object(h, "head", return_value="a" * 40), \
+             patch.object(h, "clone"), patch.object(h, "changed_files", return_value=[]), \
+             patch.object(h, "preserve_interrupted_edit", return_value=None):
+            outcome = h.drive(self.root, self.root, self.db, graph, Mock(), scope=lambda _: (),
+                              provider=Mock(return_value=({"decision": "implemented", "summary": "done"}, {})),
+                              project=lambda *_: None)
+        self.assertEqual(outcome, "BLOCKED")
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 1)
+        self.assertIn("No progress deadline", h.state(self.db, "TASK-001")["evidence"])
+
     def test_pending_integration_reconciles_only_exact_head(self):
         before, after = "a" * 40, "b" * 40
         h.transition(self.db, "TASK-001", "IN_REVIEW", "intent", base=before, candidate=after)
@@ -108,6 +135,122 @@ class SchedulerTest(unittest.TestCase):
         h.transition(self.db, "TASK-001", "IN_PROGRESS", "interrupted")
         self.assertEqual(h.state(self.db, "TASK-001")["status"], "IN_PROGRESS")
         self.assertNotIn("TASK-002", h.ready(self.db, self.graph))
+
+    def test_interrupted_edit_preserves_patch_without_spending_attempt(self):
+        repo = self.root / "source"
+        repo.mkdir()
+        h.git(repo, "init", "-q")
+        (repo / "allowed").mkdir()
+        (repo / "allowed/value.txt").write_text("old\n")
+        h.git(repo, "add", "--", "allowed/value.txt")
+        h.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-m", "fixture")
+        unit = "devdeck-attempt-" + "a" * 32
+        attempt = self.root / "task-001-1-aaaaaaaa"
+        work = attempt / "work"
+        attempt.mkdir()
+        h.clone(repo, work, h.head(repo))
+        (work / "allowed/value.txt").write_text("new\n")
+        (work / "allowed/new.txt").write_text("added\n")
+        h.transition(self.db, "TASK-001", "IN_PROGRESS", "started", base=h.head(repo), unit=unit)
+        (self.root / "stop").touch()
+        with patch.object(h, "service_stop"):
+            result = h.drive(repo, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                             Mock(), scope=lambda _: ("allowed/",), project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((result, row["status"], row["attempts"]), ("STOPPED", "TODO", 0))
+        patch_file = attempt / "change.patch"
+        self.assertTrue(patch_file.is_file())
+        self.assertIn(b"allowed/new.txt", patch_file.read_bytes())
+        self.assertEqual((work / "allowed/value.txt").read_text(), "new\n")
+
+    def test_failed_gate_retains_committed_candidate_patch(self):
+        repo = self.root / "source"
+        repo.mkdir()
+        h.git(repo, "init", "-q")
+        (repo / "allowed").mkdir()
+        (repo / "allowed/value.txt").write_text("old\n")
+        h.git(repo, "add", "--", "allowed/value.txt")
+        h.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-m", "fixture")
+        base = h.head(repo)
+        unit = "devdeck-attempt-" + "b" * 32
+        attempt = self.root / "task-001-1-bbbbbbbb"
+        attempt.mkdir()
+        work = attempt / "work"
+        h.clone(repo, work, base)
+        (work / "allowed/value.txt").write_text("new\n")
+        h.git(work, "add", "--", "allowed/value.txt")
+        h.git(work, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-m", "candidate")
+        patch_file = attempt / "change.patch"
+        patch_file.write_bytes(h.git(work, "diff", "--binary", base, h.head(work), "--"))
+        h.transition(self.db, "TASK-001", "IN_PROGRESS", "started", base=base, unit=unit)
+        recovered = h.preserve_interrupted_edit(repo, self.root, h.state(self.db, "TASK-001"), ("allowed/",))
+        self.assertEqual(recovered, patch_file)
+        h.transition(self.db, "TASK-001", "IMPLEMENTED", "worker completed", base=base, unit=unit)
+        (self.root / "stop").touch()
+        with patch.object(h, "service_stop"):
+            result = h.drive(repo, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                             Mock(), scope=lambda _: ("allowed/",), project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((result, row["status"], row["attempts"]), ("STOPPED", "TODO", 1))
+        self.assertEqual(patch_file.read_bytes(), recovered.read_bytes())
+
+    def test_recovery_patch_io_error_records_blocker_and_continues(self):
+        h.transition(self.db, "TASK-001", "IN_PROGRESS", "started", unit="devdeck-attempt-" + "c" * 32)
+        (self.root / "stop").touch()
+        with patch.object(h, "service_stop"), \
+             patch.object(h, "preserve_interrupted_edit", side_effect=OSError("disk unavailable")):
+            result = h.drive(self.root, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                             Mock(), scope=lambda _: (), project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((result, row["status"], row["attempts"]), ("STOPPED", "BLOCKED", 0))
+        self.assertIn("disk unavailable", row["evidence"])
+
+    def test_completed_sixth_attempt_is_not_dispatched_again_after_interruption(self):
+        unit = "devdeck-attempt-" + "d" * 32
+        for _ in range(h.ATTEMPTS):
+            h.transition(self.db, "TASK-001", "IN_PROGRESS", "started", unit=unit)
+        h.transition(self.db, "TASK-001", "IMPLEMENTED", "worker completed", unit=unit)
+        (self.root / "stop").touch()
+        with patch.object(h, "service_stop"), patch.object(h, "preserve_interrupted_edit", return_value=None):
+            h.drive(self.root, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                    Mock(), scope=lambda _: (), project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", h.ATTEMPTS))
+
+    def test_completed_attempt_with_missing_checkout_requires_inspection(self):
+        unit = "devdeck-attempt-" + "e" * 32
+        h.transition(self.db, "TASK-001", "IN_PROGRESS", "started", unit=unit)
+        h.transition(self.db, "TASK-001", "IMPLEMENTED", "worker completed", unit=unit)
+        (self.root / "stop").touch()
+        with patch.object(h, "service_stop"):
+            h.drive(self.root, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                    Mock(), scope=lambda _: (), project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 1))
+        self.assertIn("needs inspection", row["evidence"])
+
+    def test_clone_failure_does_not_spend_attempt(self):
+        with patch.object(h, "head", return_value="a" * 40), \
+             patch.object(h, "clone", side_effect=OSError("clone disk error")):
+            result = h.drive(self.root, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                             Mock(), scope=lambda _: (), project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((result, row["status"], row["attempts"]), ("BLOCKED", "BLOCKED", 0))
+
+    def test_uninspectable_candidate_blocks_without_redispatch(self):
+        with patch.object(h, "head", return_value="a" * 40), patch.object(h, "clone"), \
+             patch.object(h, "changed_files", side_effect=ValueError("invalid change")), \
+             patch.object(h, "preserve_interrupted_edit", side_effect=OSError("cannot read checkout")):
+            result = h.drive(self.root, self.root, self.db, {"TASK-001": self.graph["TASK-001"]},
+                             Mock(), scope=lambda _: (),
+                             provider=Mock(return_value=({"decision": "implemented", "summary": "done"}, {})),
+                             project=lambda *_: None)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((result, row["status"], row["attempts"]), ("BLOCKED", "BLOCKED", 1))
+        self.assertIn("checkout needs inspection", row["evidence"])
 
     def test_invalid_graphs_and_low_trust_paths_are_rejected(self):
         invalid = dict(self.graph, **{
@@ -341,6 +484,21 @@ class SchedulerTest(unittest.TestCase):
              patch.object(h, "_opencode_available", return_value=False), \
              patch.object(h, "exec_codex") as codex:
             with self.assertRaisesRegex(ValueError, "No authorized coding provider"):
+                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+            codex.assert_not_called()
+
+    def test_direct_codex_requires_both_confirmed_quotas(self):
+        with patch.dict("os.environ", {"DEVDECK_IMPLEMENTER": "codex",
+                                     "DEVDECK_AGY_QUOTA_CONFIRMED": "1",
+                                     "DEVDECK_OPENCODE_QUOTA_CONFIRMED": "1"}), \
+             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "ok"}, {})) as codex:
+            h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+            self.assertEqual(codex.call_args.kwargs, {"model": "gpt-6-luna", "effort": "medium"})
+        with patch.dict("os.environ", {"DEVDECK_IMPLEMENTER": "codex",
+                                     "DEVDECK_AGY_QUOTA_CONFIRMED": "1",
+                                     "DEVDECK_OPENCODE_QUOTA_CONFIRMED": "0"}), \
+             patch.object(h, "exec_codex") as codex:
+            with self.assertRaisesRegex(ValueError, "both confirmed quotas"):
                 h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
             codex.assert_not_called()
 

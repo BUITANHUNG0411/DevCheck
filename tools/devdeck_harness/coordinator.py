@@ -175,7 +175,7 @@ def changed_files(repo, scopes):
     for record in records[:-1]:
         kind, raw = record[:2], record[3:].decode("utf-8", "strict")
         path = repo / raw
-        if kind not in {b" M", b"??"} or not writable_path(raw, scopes):
+        if kind not in {b" M", b"??", b" A"} or not writable_path(raw, scopes):
             raise ValueError(f"Rejected status or path for {raw!r}")
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(repo):
             raise ValueError(f"Rejected non-regular file {raw!r}")
@@ -434,6 +434,10 @@ class WorkerStartupFailure(ValueError):
     """The managed worker failed before its first provider event."""
 
 
+class ProviderInvocationFailure(ValueError):
+    """No completed implementation report; provider availability is not code quality."""
+
+
 def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
     del output, tools
     if mode != "edit":
@@ -563,6 +567,12 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
             return report, facts
 
     prefer = os.environ.get("DEVDECK_IMPLEMENTER", "auto").strip().lower()
+    if mode == "edit" and prefer == "codex":
+        if not (os.environ.get("DEVDECK_AGY_QUOTA_CONFIRMED") == "1"
+                and os.environ.get("DEVDECK_OPENCODE_QUOTA_CONFIRMED") == "1"):
+            raise ValueError("Direct Codex edit requires both confirmed quotas")
+        return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools,
+                          timeout, model="gpt-6-luna", effort="medium")
     if mode == "edit" and prefer != "opencode" and time.monotonic() >= _AGY_COOLDOWN_UNTIL and _agy_available():
         try:
             return exec_agy(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
@@ -717,6 +727,37 @@ def clone(root, target, base):
     git(target, "remote", "remove", "origin")
 
 
+def preserve_interrupted_edit(root, directory, row, scopes):
+    """Keep an interrupted checkout and a reusable patch without accepting it."""
+    if not row["unit"]:
+        return None
+    matches = list(directory.glob(f"{row['id'].lower()}-*-{row['unit'][-8:]}"))
+    if len(matches) != 1 or not (matches[0] / "work/.git").exists():
+        raise ValueError("Interrupted checkout missing or ambiguous")
+    attempt = matches[0]
+    work = attempt / "work"
+    if head(work) != row["base"]:
+        patch = attempt / "change.patch"
+        if not patch.is_file() or patch.read_bytes() != git(work, "diff", "--binary", row["base"], head(work), "--"):
+            raise ValueError("Interrupted checkout base changed without a matching candidate patch")
+        return patch
+    changed = changed_files(work, scopes)
+    if not changed:
+        return None
+    untracked = git(work, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+    if untracked[-1:] == [b""]:
+        untracked.pop()
+    if untracked:
+        git(work, "add", "-N", "--", *(path.decode("utf-8", "strict") for path in untracked))
+    patch = attempt / "change.patch"
+    patch.write_bytes(git(work, "diff", "--binary", "HEAD", "--", *changed))
+    if not patch.stat().st_size:
+        raise ValueError("Interrupted checkout changed but produced an empty patch")
+    if head(root) == row["base"]:
+        git(root, "apply", "--check", str(patch))
+    return patch
+
+
 def artifact_id(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -739,17 +780,19 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
     schema = attempt / "schema.json"
     schema.write_text(json.dumps(SCHEMA))
     output = attempt / "report.json"
-    transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
-    clone(root, repo, base)
-    previous = sorted(directory.glob(f"{task.id.lower()}-*/change.patch"),
-                      key=lambda path: path.stat().st_mtime, reverse=True)
-    for patch in previous:
-        try:
-            git(repo, "apply", "--check", str(patch))
-        except subprocess.CalledProcessError:
-            continue
-        git(repo, "apply", str(patch))
-        break
+    try:
+        clone(root, repo, base)
+        previous = sorted(directory.glob(f"{task.id.lower()}-*/change.patch"),
+                          key=lambda path: path.stat().st_mtime, reverse=True)
+        for patch in previous:
+            try:
+                git(repo, "apply", "--check", str(patch))
+            except subprocess.CalledProcessError:
+                continue
+            git(repo, "apply", str(patch))
+            break
+    except (OSError, subprocess.SubprocessError) as error:
+        raise WorkerStartupFailure(f"Checkout preparation failed: {error}") from error
     prompt = task_prompt(task, base, scopes, row["evidence"])
     prompt += (" Build and test runtimes, dependencies, browsers, and the host user bus are "
                "isolated from the editor. Do NOT return decision blocked merely because cargo, "
@@ -757,7 +800,13 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
                "Hand completed code and tests to the coordinator with decision implemented and "
                "list unexecuted checks. The independent offline gates run them before review. "
                "Report missing implementation separately.")
-    report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
+    transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
+    try:
+        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
+    except (WorkerStartupFailure, WorkerPermissionDenied):
+        raise
+    except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
+        raise ProviderInvocationFailure(str(error)) from error
     detail = bounded_summary(report.get("summary"))
     if report.get("decision") == "blocked":
         if row["attempts"] < 2 and re.search(r"\b(cargo|rustc|npm|node|playwright|toolchain|absent|not found)\b", detail, re.I):
@@ -766,6 +815,7 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
         return
     if report.get("decision") != "implemented":
         raise ValueError(f"Implementation did not report completion: {detail}")
+    transition(db, task.id, "IMPLEMENTED", detail, base=base, unit=unit)
     if head(repo) != base:
         raise ValueError("The worker changed Git history")
     changed = changed_files(repo, scopes)
@@ -864,8 +914,22 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
                 service_stop(row["unit"] + "-oc")
                 service_stop(row["unit"] + "-review")
                 service_stop(row["unit"] + "-review-oc")
-            transition(db, row["id"], "TODO" if (ATTEMPTS is None or row["attempts"] < ATTEMPTS) else "BLOCKED",
-                       "Recovered interrupted attempt without accepting its changes")
+            try:
+                patch = preserve_interrupted_edit(root, directory, row, scope(row["id"]))
+                note = "Recovered interrupted attempt without accepting its changes"
+                if patch:
+                    note += f"; preserved {patch.name} in {patch.parent.name}"
+                charged = row["status"] == "IMPLEMENTED"
+                exhausted = charged and row["attempts"] >= ATTEMPTS
+                if exhausted:
+                    note += "; implementation budget exhausted"
+                transition(db, row["id"], "BLOCKED" if exhausted else "TODO", note)
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                transition(db, row["id"], "BLOCKED",
+                           f"Interrupted checkout needs inspection: {bounded_summary(str(error))}")
+            if row["status"] in {"IN_PROGRESS", "INTERRUPTED"}:
+                with db:
+                    db.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE id=?", (row["id"],))
     project(root, db)
     while True:
         if (directory / "stop").exists():
@@ -888,7 +952,20 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
             (directory / "stop").touch()
             return "STOPPED"
         except WorkerStartupFailure as error:
+            charged = state(db, key)["status"] == "IN_PROGRESS"
             transition(db, key, "BLOCKED", f"Worker startup failed before provider work: {bounded_summary(str(error))}")
+            if charged:
+                with db:
+                    db.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE id=?", (key,))
+        except ProviderInvocationFailure as error:
+            row = state(db, key)
+            try:
+                patch = preserve_interrupted_edit(root, directory, row, scope(key))
+                saved = f"; partial patch {patch.parent.name}" if patch else ""
+            except (ValueError, OSError, subprocess.SubprocessError) as preserve_error:
+                saved = f"; checkout needs inspection: {bounded_summary(str(preserve_error))}"
+            transition(db, key, "BLOCKED",
+                       f"Provider unavailable before completed report: {bounded_summary(str(error))}{saved}")
             with db:
                 db.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE id=?", (key,))
         except WorkerPermissionDenied as error:
@@ -898,13 +975,29 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
             return "STOPPED"
         except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
             row = state(db, key)
-            note = bounded_summary(str(error))
+            try:
+                patch = preserve_interrupted_edit(root, directory, row, scope(key))
+                progress = hashlib.sha256(patch.read_bytes()).hexdigest()[:16] if patch else "none"
+            except (ValueError, OSError, subprocess.SubprocessError) as preserve_error:
+                progress = "uninspectable"
+                error = ValueError(f"{error}; checkout needs inspection: {preserve_error}")
+            marker = f"[progress:{progress}]"
+            note = f"{bounded_summary(str(error))} {marker}"
             repeated = sum(1 for event in db.execute(
                 "SELECT 1 FROM events WHERE task=? AND detail=?", (key, note)
             ))
+            first = db.execute(
+                "SELECT MIN(at) FROM events WHERE task=? AND status IN ('TODO','BLOCKED') AND detail LIKE ?",
+                (key, f"%{marker}%"),
+            ).fetchone()[0]
+            deadline = max(0, int(os.environ.get("DEVDECK_NO_PROGRESS_SECONDS", "3600")))
+            age = db.execute("SELECT (julianday('now')-julianday(?))*86400", (first,)).fetchone()[0] if first else 0
+            stalled = bool(deadline and first and age >= deadline)
             attempts_left = ATTEMPTS is None or row["attempts"] < ATTEMPTS
             both_exhausted = "Both coding providers unavailable" in note
-            if attempts_left and not both_exhausted and (ATTEMPTS is None or repeated < 3):
+            if stalled:
+                note = f"No progress deadline ({deadline}s) reached; materially different recovery required: {note}"
+            if attempts_left and not both_exhausted and not stalled and progress != "uninspectable" and repeated < 2:
                 transition(db, key, "TODO", note)
             else:
                 transition(db, key, "BLOCKED", note)
