@@ -155,3 +155,9 @@ See `task-017/CANDIDATES.md`. In short: review findings across rounds were bound
 - Frozen list: `docs/development/acceptance/TASK-009.md` v1 (`016da73`, sha256 `6ef8ade6…`); `docs/development/BACKLOG.md` (BL-001–BL-004).
 - Codex mode S: one run, implemented N1–N5 with five regression tests. Host and runner gates PASS (60 tests). +1 grant used.
 - Independent review: repair, 7 BLOCKING with valid bases (A4, A8, A9 ×3, A11, A13). Stop-loss reached: TASK-009 BLOCKED 6/6. Recommendation Q (split) is in `CURRENT_DECISION_REQUEST.md`.
+
+## I. Decision Q outcome (2026-12-08 ~22:50 UTC+7)
+
+- Split applied: TASK-009 = durable records and crash recovery; new TASK-030 = shutdown, ownership, process collection (blocks TASK-024). Plan digest `40e6fef7…`; harness gives TASK-030 TASK-009's scope and Rust gates and passes frozen acceptance files to workers.
+- TASK-009 accepted by owner decision after one round (gates PASS, review repair with 3 BLOCKING → BACKLOG BL-007–BL-009, owner TASK-030). Integrated on `devdeck/runner` `f6ae746`.
+- Runner unblocked; TASK-030 in progress under its frozen list v1.

@@ -10,6 +10,13 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-08 ~22:50 (supervises everything below)
+- Decision Q executed (`EXECUTIVE_DECISION_Q.md`). `devdeck/runner` @ `918cb84` or later: plan amendment + harness `8754f9a` (plan digest `40e6fef7…`, coordinator `07a8ab7f…`, registered with backup `journal-before-plan-amendment-Q-*.db`); TASK-009 integrated `f6ae746`; BACKLOG BL-007–BL-009 `918cb84`.
+- TASK-009 (narrowed, acceptance v2 `8af2ad31…`): one round only (owner instruction). Candidate = decision-P patch + event-744 test (Codex mode S), sha256 `42e8d7c7…`, gates PASS (host and runner, 61 tests). Review = repair with 3 BLOCKING (756 A7, 757 A6, 758 REGRESSION exit code lost when scope cleanup fails). **Owner decision: accepted**, findings recorded as BL-007–BL-009 (owner TASK-030; BL-009 is a regression and has priority). Journal: +1 grant (backup + event 751), DONE event 770 (backup `journal-before-owner-acceptance-*.db`).
+- Runner restarted (the transient unit stays loaded after it exits: use `systemctl --user start devdeck-development`; never `reset-failed`). It picked TASK-030 (event 771, acceptance `3f72fca2…`).
+- **Supervise TASK-030:** stop-loss if the BLOCKING count does not strictly decrease across two consecutive reviews → `stop`, leave BLOCKED, escalate. TASK-030 must also close BL-007–BL-009 and BL-005.
+- Next: TASK-017 per `EXECUTIVE_DECISION_Q.md` §3 (write `acceptance/TASK-017.md` from §3.4, rebase, bounded scan via Codex mode S, +2, `--candidate`). Recommend a fresh session for the TASK-030/TASK-017 phase.
+
 ## Update 2026-12-08 ~22:10 (supervises everything below)
 - Decision P executed (`EXECUTIVE_DECISION_P.md`). `devdeck/runner` @ `3f6deab` or later: H1 `72b819c` (registered, event 733; backup `journal-before-h1-upgrade-20261208T140626Z.db`), frozen list and backlog `016da73`, then runner checkpoints. `devdeck/implementation` @ `550ef9f` (rule line).
 - TASK-009: Codex mode S candidate `task-009/decisionP-codex-modeS.patch` (sha256 `e1597df2…`), host and runner gates PASS (60 tests), review = repair with 7 valid-basis BLOCKING findings. **BLOCKED 6/6, stop-loss.** +1 grant used (backup `journal-before-budget-grant-20261208T141544Z.db`, event row). Scratch: `claude-wp/t009-p/work`.
