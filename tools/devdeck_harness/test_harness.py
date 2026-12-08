@@ -13,6 +13,7 @@ class SchedulerTest(unittest.TestCase):
     def setUp(self):
         h._CODEX_COOLDOWN_UNTIL = 0.0
         h._AGY_COOLDOWN_UNTIL = 0.0
+        h._AGY_COOLDOWN_REASON = None
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -50,6 +51,47 @@ class SchedulerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             h.integration_position(row, "c" * 40)
         self.assertNotIn("TASK-002", h.ready(self.db, self.graph))
+
+    def test_unavailable_review_preserves_candidate_without_new_attempt(self):
+        repo = self.root / "source"
+        repo.mkdir()
+        h.git(repo, "init", "-q")
+        (repo / "AGENTS.md").write_text("Synthetic fixture.\n")
+        (repo / "TASKS.md").write_text("| TASK-001 | first | — | TODO | Codex | pending |\n")
+        h.git(repo, "add", "--", "AGENTS.md", "TASKS.md")
+        h.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-m", "fixture")
+        graph = {"TASK-001": self.graph["TASK-001"]}
+
+        def unavailable_provider(checkout, _, mode, *__):
+            if mode == "edit":
+                allowed = checkout / "allowed"
+                allowed.mkdir(exist_ok=True)
+                (allowed / "result.txt").write_text("verified\n")
+                return {"decision": "implemented", "summary": "done"}, {"provider": "fixture"}
+            raise ValueError("review transport failed")
+
+        def recovered_provider(checkout, _, mode, *__):
+            self.assertEqual(mode, "review")
+            self.assertEqual((checkout / "allowed/result.txt").read_text(), "verified\n")
+            return {"decision": "accept", "summary": "reviewed"}, {"provider": "fixture"}
+
+        with patch.dict("os.environ", {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                                     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}):
+            base = h.head(repo)
+            outcome = h.drive(repo, self.root, self.db, graph, lambda *_: "verified",
+                              scope=lambda _: ("allowed/",), provider=unavailable_provider)
+            waiting = h.state(self.db, "TASK-001")
+            self.assertEqual((outcome, waiting["status"], waiting["attempts"]),
+                             ("STOPPED", "REVIEW_WAIT", 1))
+            self.assertEqual(h.head(repo), base)
+            self.assertTrue(Path(waiting["patch"]).is_file())
+            (self.root / "stop").unlink()
+            outcome = h.drive(repo, self.root, self.db, graph, lambda *_: "verified",
+                              scope=lambda _: ("allowed/",), provider=recovered_provider)
+        self.assertEqual(outcome, "RELEASE READY")
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 1)
+        self.assertEqual((repo / "allowed/result.txt").read_text(), "verified\n")
 
     def test_crash_during_unverified_work_never_records_done(self):
         h.transition(self.db, "TASK-001", "IN_PROGRESS", "interrupted")
@@ -95,15 +137,15 @@ class SchedulerTest(unittest.TestCase):
         ]).encode()
         self.assertEqual(h.extract_opencode_report(stream), {"decision": "implemented", "summary": "ok"})
 
-    def test_exec_with_fallback_uses_opencode_on_quota_auth_provider(self):
-        for kind in ("quota", "auth", "provider"):
+    def test_reviewer_uses_opencode_on_codex_quota_or_auth(self):
+        for kind in ("quota", "auth"):
             h._CODEX_COOLDOWN_UNTIL = 0.0
             err = ValueError(f'Codex did not produce a completed report: {{"classification": "{kind}"}}')
             with patch.object(h, "exec_codex", side_effect=err), \
                  patch.object(h, "_agy_available", return_value=False), \
-                 patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": kind}, {"provider": "opencode"})) as oc, \
+                 patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": kind}, {"provider": "opencode"})) as oc, \
                  patch.object(h, "_opencode_available", return_value=True):
-                report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
+                report, facts = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
                 self.assertEqual(report["summary"], kind)
                 self.assertEqual(facts["provider"], "opencode")
                 oc.assert_called_once()
@@ -120,7 +162,7 @@ class SchedulerTest(unittest.TestCase):
              patch.object(h, "_agy_available", return_value=False), \
              patch.object(h, "exec_opencode") as oc:
             with self.assertRaises(ValueError):
-                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
+                h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
             oc.assert_not_called()
 
     def test_denied_headless_tool_pauses_before_another_dispatch(self):
@@ -210,12 +252,72 @@ class SchedulerTest(unittest.TestCase):
                 agy.assert_called_once()
         h._AGY_COOLDOWN_UNTIL = 0.0
 
+    def test_double_quota_uses_codex_luna_only_for_edit(self):
+        quota = ValueError('Provider failed: {"classification": "quota"}')
+        with patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_agy", side_effect=quota), \
+             patch.object(h, "exec_opencode", side_effect=quota), \
+             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "done"}, {"provider": "codex"})) as codex, \
+             patch.object(h, "probe_agy", return_value=False):
+            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA,
+                                                 self.root / "r", "unit", ("safe/",))
+        self.assertEqual(report["decision"], "implemented")
+        self.assertEqual(facts["fallback_from"], "agy,opencode")
+        self.assertEqual(codex.call_args.args[2], "edit")
+        self.assertEqual(codex.call_args.args[6], ("safe/",))
+        self.assertEqual(codex.call_args.kwargs, {"model": "gpt-6-luna", "effort": "medium"})
+        with patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_agy") as agy, \
+             patch.object(h, "exec_opencode", side_effect=quota), \
+             patch.object(h, "probe_agy", return_value=False), \
+             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "again"}, {"provider": "codex"})) as codex:
+            h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+            agy.assert_not_called()
+            self.assertEqual(codex.call_args.kwargs["model"], "gpt-6-luna")
+
+    def test_generic_opencode_failure_does_not_use_codex_luna(self):
+        with patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "quota"}')), \
+             patch.object(h, "exec_opencode", side_effect=ValueError('OpenCode failed {"classification": "provider"}')), \
+             patch.object(h, "exec_codex") as codex:
+            with self.assertRaisesRegex(ValueError, "provider"):
+                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+            codex.assert_not_called()
+
+    def test_opencode_balance_error_is_classified_before_truncation(self):
+        provider = json.dumps({"code": "insufficient_balance", "message": "x" * 400})
+        event = json.dumps({"type": "error", "error": {"data": {"message": provider}}}).encode()
+        with patch.object(h, "invoke", return_value=(1, event, b"")) as invoke:
+            with self.assertRaisesRegex(ValueError, '"classification": "quota"'):
+                h.exec_opencode(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+        command = invoke.call_args.args[0]
+        self.assertIn("/usr/bin/taskset", command)
+        self.assertLessEqual(len(command[command.index("-c") + 1].split(",")), 4)
+
+    def test_generic_opencode_output_cannot_claim_quota(self):
+        event = json.dumps({"type": "text", "part": {"text": "A tool mentioned quota then failed"}}).encode()
+        with patch.object(h, "invoke", return_value=(1, event, b"")):
+            with self.assertRaises(ValueError) as failure:
+                h.exec_opencode(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+        self.assertNotIn('"classification": "quota"', str(failure.exception))
+
     def test_both_coding_providers_unavailable_is_reported(self):
         with patch.object(h, "_agy_available", return_value=True), \
              patch.object(h, "_opencode_available", return_value=False), \
              patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "network"}')):
             with self.assertRaisesRegex(ValueError, "Both coding providers unavailable"):
                 h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+
+    def test_missing_workers_do_not_dispatch_unqualified_codex_edit(self):
+        with patch.object(h, "_agy_available", return_value=False), \
+             patch.object(h, "_opencode_available", return_value=False), \
+             patch.object(h, "exec_codex") as codex:
+            with self.assertRaisesRegex(ValueError, "No authorized coding provider"):
+                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
+            codex.assert_not_called()
 
     def test_agy_cannot_replace_independent_reviewer(self):
         with self.assertRaisesRegex(ValueError, "reserved for implementation"):
@@ -232,6 +334,16 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(report["decision"], "accept")
         self.assertEqual(facts["provider"], "opencode")
         self.assertEqual(oc.call_args.args[2], "review")
+
+    def test_both_reviewers_quota_preserves_candidate(self):
+        quota = ValueError('Provider failed: {"classification": "quota"}')
+        with patch.object(h, "_agy_available", return_value=False), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_codex", side_effect=quota), \
+             patch.object(h, "exec_opencode", side_effect=quota):
+            with self.assertRaises(h.ReviewUnavailable):
+                h.exec_with_fallback(self.root, "review", "review", h.SCHEMA,
+                                     self.root / "r", "unit")
 
     def test_generic_codex_review_error_does_not_fallback(self):
         err = ValueError('Codex did not produce a completed report: {"classification": "provider"}')

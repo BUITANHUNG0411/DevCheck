@@ -112,7 +112,7 @@ Record the blocker, evidence, attempted remedies, exact requested decision/actio
 
 ## 8. Durable task register
 
-During Phase A, replace the placeholder below with the complete ordered task graph. Keep the register current. Use child task files for detailed plans if the register becomes large. Preserve stable IDs and the history of completed/blocked work. Status values: TODO, READY, IN_PROGRESS, DELEGATED, IN_REVIEW, BLOCKED, DONE. A checkbox may supplement status but is not a substitute for evidence.
+During Phase A, replace the placeholder below with the complete ordered task graph. Keep the register current. Use child task files for detailed plans if the register becomes large. Preserve stable IDs and the history of completed/blocked work. Status values: TODO, READY, IN_PROGRESS, DELEGATED, REVIEW_WAIT, IN_REVIEW, BLOCKED, DONE. A checkbox may supplement status but is not a substitute for evidence.
 
 | ID | Task | Depends on | Status | Owner | Evidence / next action |
 |---|---|---|---|---|---|

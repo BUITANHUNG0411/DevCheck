@@ -24,6 +24,7 @@ ATTEMPTS = 6
 CODEX_COOLDOWN_SECONDS = 900
 _CODEX_COOLDOWN_UNTIL = 0.0
 _AGY_COOLDOWN_UNTIL = 0.0
+_AGY_COOLDOWN_REASON = None
 LOG_LIMIT = 10 * 1024 * 1024
 TOOLS = Path(__file__).resolve().parent
 
@@ -214,7 +215,8 @@ def service_stop(name):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None, cwd=None, scopes=None):
+def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None, cwd=None,
+           scopes=None, writable_output=None):
     mounts = []
     if scopes is not None:
         if not unit or cwd is None:
@@ -230,6 +232,10 @@ def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=No
                 path.mkdir(parents=True, exist_ok=True)
             if path.exists():
                 mounts.extend(["-p", f"ReadWritePaths={path}"])
+        if writable_output is not None:
+            if writable_output.is_symlink() or not writable_output.is_file():
+                raise ValueError("Invalid worker report path")
+            mounts.extend(["-p", f"ReadWritePaths={writable_output}"])
     if unit:
         command = [
             "systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", f"--unit={unit}",
@@ -278,7 +284,7 @@ def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=No
             raise
 
 
-def codex_args(repo, mode, allowed=(), tools=()):
+def codex_args(repo, mode, allowed=(), tools=(), *, model="gpt-6-sol", effort="xhigh"):
     binary = Path(shutil.which("codex") or "codex").resolve(strict=True)
     runtime_paths = {
         ":root": "deny", ":minimal": "read",
@@ -298,8 +304,8 @@ def codex_args(repo, mode, allowed=(), tools=()):
             runtime_paths[str(path)] = "write"
     fs = "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}" for path, access in runtime_paths.items()) + "}"
     return [
-        str(binary), "exec", "-C", str(repo), "-m", "gpt-6-sol",
-        "-c", 'model_reasoning_effort="xhigh"',
+        str(binary), "exec", "-C", str(repo), "-m", model,
+        "-c", f'model_reasoning_effort="{effort}"',
         "--ignore-user-config", "--json", "--color", "never",
         "-c", 'approval_policy="never"', "-c", "allow_login_shell=false",
         "-c", 'shell_environment_policy.inherit="none"', "-c", 'shell_environment_policy.set.PATH="/usr/bin"',
@@ -311,12 +317,16 @@ def codex_args(repo, mode, allowed=(), tools=()):
     ]
 
 
-def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
-    command = codex_args(repo, mode, scopes, tools)
+def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700,
+               *, model="gpt-6-sol", effort="xhigh"):
+    output.touch(exist_ok=False)
+    command = codex_args(repo, mode, scopes, tools, model=model, effort=effort)
     command += ["--output-schema", str(schema), "-o", str(output), "-"]
     outer = ["/usr/bin/env", "-i", f"HOME={Path.home()}",
              "PATH=/usr/bin", "LANG=C.UTF-8", *command]
-    code, stdout, stderr = invoke(outer, timeout=timeout, unit=unit, input_text=prompt, scratch=repo)
+    code, stdout, stderr = invoke(outer, timeout=timeout, unit=unit, input_text=prompt, scratch=repo,
+                                  cwd=repo, scopes=scopes if mode == "edit" else (),
+                                  writable_output=output)
     events = []
     for line in stdout.splitlines():
         try:
@@ -324,7 +334,7 @@ def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), ti
         except json.JSONDecodeError:
             continue
     thread = next((event.get("thread_id") for event in events if event.get("type") == "thread.started"), None)
-    facts = {"exit": code, "event_count": len(events), "thread": thread,
+    facts = {"exit": code, "provider": "codex", "model": model, "event_count": len(events), "thread": thread,
              "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
              "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
     failure_text = (stderr + stdout).lower()
@@ -375,12 +385,45 @@ def extract_opencode_report(stdout):
     raise ValueError("OpenCode did not return a valid schema JSON decision")
 
 
+def opencode_quota_error(stdout):
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "error":
+            continue
+        error = event.get("error") or {}
+        data = error.get("data") if isinstance(error, dict) else None
+        if not isinstance(data, dict):
+            continue
+        provider = data.get("message")
+        if isinstance(provider, str):
+            try:
+                provider = json.loads(provider)
+            except json.JSONDecodeError:
+                continue
+        if isinstance(provider, dict) and provider.get("code") in {
+            "insufficient_balance", "quota_exceeded", "rate_limit_exceeded", "usage_limit_exceeded"
+        }:
+            return True
+    return False
+
+
 def _agy_available():
     return bool(shutil.which("agy") or Path.home().joinpath(".local/bin/agy").is_file())
 
 
 class WorkerPermissionDenied(RuntimeError):
     """The headless worker needs a tool its account cannot use."""
+
+
+class ReviewUnavailable(RuntimeError):
+    """Independent review cannot complete; retain the verified candidate."""
+
+
+class ReviewRepairRequired(ValueError):
+    """A completed review found work that needs another implementation attempt."""
 
 
 def exec_agy(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
@@ -473,12 +516,16 @@ def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(),
     for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
         if os.environ.get(key):
             env_args.append(f"{key}={os.environ[key]}")
-    code, stdout, stderr = invoke([*env_args, *command], timeout=timeout, unit=unit + "-oc", scratch=repo, cwd=repo,
+    cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[:4]))
+    code, stdout, stderr = invoke([*env_args, "/usr/bin/taskset", "-c", cpus, *command],
+                                  timeout=timeout, unit=unit + "-oc", scratch=repo, cwd=repo,
                                   scopes=scopes if mode == "edit" else ())
     facts = {"exit": code, "provider": "opencode",
              "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
              "stderr_sha256": hashlib.sha256(stderr).hexdigest()}
     if code:
+        if opencode_quota_error(stdout):
+            facts["classification"] = "quota"
         tail = (stderr + stdout).decode(errors="replace").splitlines()[-3:]
         facts["detail"] = " ".join(tail)[:300]
         raise ValueError(f"OpenCode did not produce a completed report: {json.dumps(facts)}")
@@ -487,7 +534,19 @@ def exec_opencode(repo, prompt, mode, schema, output, unit, scopes=(), tools=(),
 
 
 def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
-    global _CODEX_COOLDOWN_UNTIL, _AGY_COOLDOWN_UNTIL
+    global _CODEX_COOLDOWN_UNTIL, _AGY_COOLDOWN_UNTIL, _AGY_COOLDOWN_REASON
+
+    def after_agy_quota():
+        try:
+            return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        except ValueError as error:
+            if _AGY_COOLDOWN_REASON != "quota" or '"classification": "quota"' not in str(error):
+                raise
+            report, facts = exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools,
+                                       timeout, model="gpt-6-luna", effort="medium")
+            facts["fallback_from"] = "agy,opencode"
+            return report, facts
+
     prefer = os.environ.get("DEVDECK_IMPLEMENTER", "auto").strip().lower()
     if mode == "edit" and prefer != "opencode" and time.monotonic() >= _AGY_COOLDOWN_UNTIL and _agy_available():
         try:
@@ -496,27 +555,38 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
             if not isinstance(error, WorkerPermissionDenied) and '"classification": "quota"' not in str(error) and '"classification": "network"' not in str(error):
                 raise
             _AGY_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS
+            _AGY_COOLDOWN_REASON = "quota" if '"classification": "quota"' in str(error) else "network"
             if not _opencode_available():
                 if isinstance(error, WorkerPermissionDenied):
                     raise
                 raise ValueError('Both coding providers unavailable: {"classification": "quota"}') from error
-            report, facts = exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
-            facts["fallback_from"] = "agy"
+            report, facts = after_agy_quota()
+            facts.setdefault("fallback_from", "agy")
             if not isinstance(error, WorkerPermissionDenied) and probe_agy(repo, schema):
                 _AGY_COOLDOWN_UNTIL = 0.0
+                _AGY_COOLDOWN_REASON = None
             return report, facts
     if mode == "edit" and prefer != "opencode" and _agy_available() and time.monotonic() < _AGY_COOLDOWN_UNTIL:
         if _opencode_available():
-            report, facts = exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
-            facts["provider"] = "opencode"
+            report, facts = after_agy_quota()
             if probe_agy(repo, schema):
                 _AGY_COOLDOWN_UNTIL = 0.0
+                _AGY_COOLDOWN_REASON = None
             return report, facts
         raise ValueError('Both coding providers unavailable: {"classification": "quota"}')
     if mode == "edit" and prefer == "opencode" and _opencode_available():
         return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+    if mode == "edit":
+        if _opencode_available():
+            return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        raise ValueError("No authorized coding provider is available for this edit")
     if _opencode_available() and time.monotonic() < _CODEX_COOLDOWN_UNTIL:
-        return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        try:
+            return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+        except ValueError as error:
+            if mode == "review" and '"classification": "quota"' in str(error):
+                raise ReviewUnavailable("Independent review unavailable: Codex cooldown and OpenCode quota") from error
+            raise
     try:
         return exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
     except (ValueError, FileNotFoundError) as error:
@@ -526,6 +596,16 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
             f'"classification": "{kind}"' in message
             for kind in (("quota", "auth") if mode == "review" else ("quota", "auth", "provider"))
         )
+        if fallback_class and mode == "review":
+            if not _opencode_available():
+                raise ReviewUnavailable("Independent review unavailable: Codex quota/auth and OpenCode absent") from error
+            _CODEX_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS
+            try:
+                return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
+            except ValueError as fallback_error:
+                if '"classification": "quota"' in str(fallback_error):
+                    raise ReviewUnavailable("Independent review unavailable: Codex quota/auth and OpenCode quota") from fallback_error
+                raise
         if fallback_class and _opencode_available():
             _CODEX_COOLDOWN_UNTIL = time.monotonic() + CODEX_COOLDOWN_SECONDS
             return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
@@ -686,23 +766,47 @@ def attempt_task(root, directory, db, task, check, scopes, provider=exec_with_fa
     check_repo = attempt / "verified"
     clone(repo, check_repo, candidate)
     checks = check(root, check_repo, task.id)
-    transition(db, task.id, "IN_PROGRESS_VERIFY", "independent verification recorded",
-               base=base, unit=unit)
-    review, reviewer_facts = provider(
-        check_repo, reviewer_prompt(task, base, checks, changed), "review",
-        schema, output, unit + "-review",
-    )
+    private_write(attempt / "verification.json", json.dumps({
+        "checks": checks, "paths": changed, "provider": provider_facts,
+    }) + "\n")
+    transition(db, task.id, "REVIEW_WAIT", "Candidate verified; independent review pending",
+               base=base, candidate=candidate, patch=str(patch), unit=unit)
+    finish_review(root, db, task, state(db, task.id), provider)
+
+
+def finish_review(root, db, task, row, provider):
+    base, candidate = row["base"], row["candidate"]
+    patch = Path(row["patch"])
+    attempt = patch.parent
+    check_repo = attempt / "verified"
+    if head(root) != base or head(check_repo) != candidate or not clean(check_repo):
+        raise ValueError("Pending review candidate or integration base changed")
+    verification = json.loads((attempt / "verification.json").read_text())
+    schema, output = attempt / "schema.json", attempt / "report.json"
+    output.unlink(missing_ok=True)
+    try:
+        review, reviewer_facts = provider(
+            check_repo, reviewer_prompt(task, base, verification["checks"], verification["paths"]),
+            "review", schema, output, row["unit"] + "-review",
+        )
+    except ReviewUnavailable:
+        output.unlink(missing_ok=True)
+        raise
+    except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
+        output.unlink(missing_ok=True)
+        raise ReviewUnavailable("Independent review transport failed; candidate retained") from error
     if review.get("decision") == "blocked":
         transition(db, task.id, "BLOCKED", bounded_summary(review.get("summary")))
         return
     if review.get("decision") != "accept":
-        raise ValueError(f"Independent review requires repair: {bounded_summary(review.get('summary'))}")
+        raise ReviewRepairRequired(f"Independent review requires repair: {bounded_summary(review.get('summary'))}")
     if head(root) != base or not clean(root) or not clean(check_repo):
         raise ValueError("The integration or verification checkout changed during the attempt")
-    git(root, "fetch", "--no-tags", "--no-write-fetch-head", str(repo), candidate)
+    git(root, "fetch", "--no-tags", "--no-write-fetch-head", str(attempt / "work"), candidate)
     evidence = {
-        "checks": checks, "candidate": candidate, "base": base, "paths": changed,
-        "patch_sha256": artifact_id(patch), "provider": provider_facts, "review": reviewer_facts,
+        "checks": verification["checks"], "candidate": candidate, "base": base,
+        "paths": verification["paths"], "patch_sha256": artifact_id(patch),
+        "provider": verification["provider"], "review": reviewer_facts,
     }
     private_write(attempt / "evidence.json", json.dumps(evidence, indent=2) + "\n")
     transition(db, task.id, "IN_REVIEW", f"Candidate checks and fresh review passed; evidence {attempt.name}",
@@ -724,6 +828,21 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
     for row in db.execute("SELECT * FROM tasks WHERE status NOT IN ('DONE','TODO','BLOCKED')").fetchall():
         if row["status"] == "IN_REVIEW":
             integrate(root, db, row, check)
+        elif row["status"] == "REVIEW_WAIT":
+            try:
+                finish_review(root, db, graph[row["id"]], row, provider)
+            except ReviewUnavailable:
+                (directory / "stop").touch()
+                return "STOPPED"
+            except ReviewRepairRequired as error:
+                transition(db, row["id"], "TODO" if row["attempts"] < ATTEMPTS else "BLOCKED",
+                           bounded_summary(str(error)))
+            except ValueError as error:
+                transition(db, row["id"], "BLOCKED", bounded_summary(str(error)))
+            else:
+                updated = state(db, row["id"])
+                if updated["status"] == "IN_REVIEW":
+                    integrate(root, db, updated, check)
         else:
             service_stop(row["unit"])
             if row["unit"]:
@@ -750,6 +869,9 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=exec_wit
                 continue
         try:
             attempt_task(root, directory, db, task, check, scope(key), provider)
+        except ReviewUnavailable:
+            (directory / "stop").touch()
+            return "STOPPED"
         except WorkerPermissionDenied as error:
             row = state(db, key)
             transition(db, key, "INTERRUPTED", str(error), base=row["base"], unit=row["unit"])
