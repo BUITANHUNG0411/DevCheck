@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
@@ -13,6 +13,7 @@ use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
 const OUTPUT_LIMIT: usize = 512 * 1024;
 const CHUNK_SIZE: usize = 64 * 1024;
 const LIVE_LIMIT: usize = 32;
+const ENDED_OUTPUT_LIMIT: usize = 16;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,35 +128,69 @@ struct Entry {
     changed: Notify,
     updates: async_mpsc::UnboundedSender<Session>,
     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
 }
 
 impl Entry {
-    fn transition(&self, next: SessionState, update: impl FnOnce(&mut Session)) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        ensure!(
-            state.session.state.allows(next),
-            "Invalid terminal transition {:?} → {next:?}",
-            state.session.state
-        );
-        state.session.state = next;
-        state.session.last_activity = now();
-        update(&mut state.session);
-        if next.finished() {
-            state.commands = None;
+    fn transition(
+        self: &Arc<Self>,
+        next: SessionState,
+        update: impl FnOnce(&mut Session),
+    ) -> Result<()> {
+        let (snapshot, track_ended) = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(
+                state.session.state.allows(next),
+                "Invalid terminal transition {:?} → {next:?}",
+                state.session.state
+            );
+            state.session.state = next;
+            state.session.last_activity = now();
+            update(&mut state.session);
+            if next.finished() {
+                state.commands = None;
+            }
+            let snapshot = state.session.clone();
+            // Publish before releasing the session lock so a concurrent rename cannot
+            // enqueue newer metadata ahead of this lifecycle snapshot.
+            let _ = self.updates.send(snapshot.clone());
+            (snapshot, next.finished() && !state.output.is_empty())
+        };
+        if track_ended {
+            let evicted = {
+                let mut ended = self.ended_output.lock().unwrap();
+                ended.push_back(Arc::downgrade(self));
+                if ended.len() > ENDED_OUTPUT_LIMIT {
+                    ended.pop_front().and_then(|entry| entry.upgrade())
+                } else {
+                    None
+                }
+            };
+            if let Some(oldest) = evicted {
+                // Only entries that have already finished can be evicted here.
+                let mut oldest = oldest.state.lock().unwrap();
+                oldest.offset += oldest.output.len() as u64;
+                oldest.output = VecDeque::new();
+            }
         }
-        let _ = self.updates.send(state.session.clone());
-        tracing::debug!(id = %state.session.id, ?next, "Terminal state changed");
+        tracing::debug!(id = %snapshot.id, ?next, "Terminal state changed");
         self.changed.notify_waiters();
         Ok(())
     }
 
     fn append(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().unwrap();
-        state.session.last_activity = now();
-        let evicted = (state.output.len() + bytes.len()).saturating_sub(OUTPUT_LIMIT);
-        state.output.drain(..evicted);
-        state.offset += evicted as u64;
-        state.output.extend(bytes);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.session.last_activity = now();
+            // Only the newest OUTPUT_LIMIT bytes of one append can survive; the rest is evicted.
+            let skipped = bytes.len().saturating_sub(OUTPUT_LIMIT);
+            let kept = &bytes[skipped..];
+            // kept.len() <= OUTPUT_LIMIT, so the buffer-side eviction never exceeds the buffer.
+            let evicted = (state.output.len() + kept.len()).saturating_sub(OUTPUT_LIMIT);
+            state.output.drain(..evicted);
+            state.offset += (skipped + evicted) as u64;
+            state.output.extend(kept);
+        }
         self.changed.notify_waiters();
     }
 }
@@ -198,6 +233,7 @@ pub struct Engine {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
     updates: async_mpsc::UnboundedSender<Session>,
     manager: ScopeManager,
+    ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
 }
 
 impl Engine {
@@ -214,6 +250,7 @@ impl Engine {
             sessions: Mutex::new(HashMap::new()),
             updates,
             manager,
+            ended_output: Arc::default(),
         };
         for session in history {
             engine.insert(&mut engine.sessions.lock().unwrap(), session);
@@ -234,6 +271,7 @@ impl Engine {
                 changed: Notify::new(),
                 updates: self.updates.clone(),
                 supervisor: Mutex::new(None),
+                ended_output: Arc::clone(&self.ended_output),
             }),
         );
     }
@@ -343,6 +381,7 @@ impl Engine {
         Ok(())
     }
 
+    /// Returns after the full frame has been written to the PTY master.
     pub async fn input(&self, id: &str, bytes: Vec<u8>) -> Result<()> {
         ensure!(bytes.len() <= CHUNK_SIZE, "Terminal input exceeds 64 KiB");
         self.send(id, Operation::Input(bytes)).await
@@ -421,7 +460,7 @@ impl Engine {
                 .context("Terminal command queue is unavailable")?;
         }
         rx.await
-            .context("Terminal exited before accepting the command")?
+            .context("Terminal exited before processing the command")?
     }
 }
 
@@ -459,6 +498,66 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_rename_cannot_publish_stale_lifecycle_metadata_last() {
+        for _ in 0..256 {
+            // Each race uses a fresh engine so completed iterations do not exhaust
+            // the 32 active terminal limit before later races can run.
+            let (engine, mut updates) = Engine::new(Vec::new());
+            let session = engine
+                .register("before", Launch::shell("/tmp".into(), "/bin/sh".into()))
+                .unwrap();
+            let entry = engine.entry(&session.id).unwrap();
+            entry.transition(SessionState::Starting, |_| {}).unwrap();
+            // Discard setup publication so the next two messages are the competing writes.
+            let _ = updates.try_recv();
+            let entry_for_transition = Arc::clone(&entry);
+            let id = session.id.clone();
+            let engine_ref = &engine;
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            std::thread::scope(|scope| {
+                let transition_barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    transition_barrier.wait();
+                    entry_for_transition
+                        .transition(SessionState::Running, |_| {})
+                        .unwrap();
+                });
+                let rename_barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    rename_barrier.wait();
+                    engine_ref.rename(&id, "renamed").unwrap();
+                });
+                barrier.wait();
+            });
+
+            let _first = updates.try_recv().unwrap();
+            let last = updates.try_recv().unwrap();
+            let current = engine.session(&session.id).unwrap();
+            assert_eq!(last.state, current.state);
+            assert_eq!(last.name, current.name);
+        }
+    }
+
+    #[test]
+    fn single_append_larger_than_limit_keeps_only_newest_bytes() {
+        let (engine, _) = Engine::new(Vec::new());
+        let session = engine
+            .register("oversized", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        let mut bytes = vec![b'a'; OUTPUT_LIMIT];
+        bytes.extend_from_slice(&[b'b'; 1024]);
+        entry.append(&bytes);
+        let output = Engine::snapshot(&entry, 0).unwrap();
+        assert_eq!(output.offset, 1024);
+        assert_eq!(output.bytes.len(), CHUNK_SIZE);
+        assert!(output.bytes.iter().all(|byte| *byte == b'a'));
+        // The retained tail is the 1 KiB of 'b' that arrived last.
+        let tail = Engine::snapshot(&entry, OUTPUT_LIMIT as u64).unwrap();
+        assert_eq!(tail.bytes, vec![b'b'; 1024]);
+    }
+
+    #[test]
     fn history_indicates_when_older_bytes_were_evicted() {
         let (engine, _) = Engine::new(Vec::new());
         let session = engine
@@ -471,5 +570,61 @@ mod tests {
         let output = Engine::snapshot(&entry, 0).unwrap();
         assert_eq!(output.offset, OUTPUT_LIMIT as u64);
         assert_eq!(output.bytes.len(), CHUNK_SIZE);
+    }
+
+    #[test]
+    fn oldest_finished_output_is_evicted_without_removing_session_metadata() {
+        let (engine, _) = Engine::new(Vec::new());
+        let launch = Launch::shell("/tmp".into(), "/bin/sh".into());
+        let mut sessions = Vec::new();
+        for _ in 0..=ENDED_OUTPUT_LIMIT {
+            let session = engine.register("completed", launch.clone()).unwrap();
+            let entry = engine.entry(&session.id).unwrap();
+            entry.transition(SessionState::Starting, |_| {}).unwrap();
+            entry.transition(SessionState::Running, |_| {}).unwrap();
+            entry.append(b"output");
+            entry.transition(SessionState::Exited, |_| {}).unwrap();
+            sessions.push(session.id);
+        }
+
+        let oldest = engine.entry(&sessions[0]).unwrap();
+        let output = Engine::snapshot(&oldest, 0).unwrap();
+        assert!(output.finished);
+        assert!(output.bytes.is_empty());
+        assert_eq!(output.offset, 6);
+        assert_eq!(
+            engine.session(&sessions[0]).unwrap().state,
+            SessionState::Exited
+        );
+        for id in &sessions[1..] {
+            let entry = engine.entry(id).unwrap();
+            let output = Engine::snapshot(&entry, 0).unwrap();
+            assert_eq!(output.offset, 0);
+            assert_eq!(output.bytes, b"output");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_wakes_on_append_and_rejects_invalid_future_offset() {
+        let (engine, _) = Engine::new(Vec::new());
+        let session = engine
+            .register("wait", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+
+        let read = engine.read(&session.id, 0);
+        let append = async {
+            tokio::task::yield_now().await;
+            entry.append(b"hello");
+        };
+        let (read_result, ()) = tokio::join!(read, append);
+        let chunk = read_result.unwrap();
+        assert_eq!(chunk.offset, 0);
+        assert_eq!(chunk.bytes, b"hello");
+        assert!(!chunk.finished);
+
+        let error = engine.read(&session.id, 6).await.err().unwrap();
+        assert!(error.to_string().contains("offset"));
+        assert!(engine.read(&session.id, u64::MAX).await.is_err());
     }
 }

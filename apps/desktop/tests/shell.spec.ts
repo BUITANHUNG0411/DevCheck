@@ -196,3 +196,71 @@ test('terminal status progresses from loading to empty, error, and recovery', as
   await expect(row).toHaveAttribute('aria-pressed', 'true');
   await expect(terminal.locator('.xterm-rows')).toContainText('devdeck output');
 });
+
+test('terminal input remains ordered and complete while output replay is pending', async ({ page }) => {
+  const session: Session = {
+    id: 'replay-shell',
+    name: 'Replay shell',
+    state: 'running',
+    launch: { executable: '/bin/bash', args: [], cwd: '/workspace', kind: 'shell', projectId: null, agentId: null },
+    pid: 123,
+    processGroup: 123,
+    createdAt: 0,
+    lastActivity: 0,
+    exitCode: null,
+    exitSignal: null,
+    error: null,
+  };
+  await page.addInitScript(mockSession => {
+    let releaseReplay: () => void;
+    const replay = new Promise<void>(resolve => { releaseReplay = resolve; });
+    const input: number[] = [];
+    Object.assign(window, {
+      isTauri: true,
+      __devdeckInput: input,
+      __devdeckReplayRequested: false,
+      __releaseReplay: () => releaseReplay(),
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string, args: unknown) => {
+          if (command === 'terminal_list') return [mockSession];
+          if (command === 'terminal_resize' || command === 'terminal_input') {
+            if (command === 'terminal_input') input.push(...(args as { bytes: number[] }).bytes);
+            return;
+          }
+          if (command === 'terminal_read') {
+            (window as typeof window & { __devdeckReplayRequested: boolean }).__devdeckReplayRequested = true;
+            window.dispatchEvent(new Event('devdeck-replay-requested'));
+            await replay;
+            const bytes = new TextEncoder().encode('replayed output\r\n');
+            const frame = new Uint8Array(9 + bytes.length);
+            new DataView(frame.buffer).setBigUint64(0, 0n, true);
+            frame[8] = 1;
+            frame.set(bytes, 9);
+            return frame.buffer;
+          }
+          throw new Error('Unexpected command: ' + command);
+        },
+      },
+    });
+  }, session);
+  await page.goto(appUrl);
+  const terminal = page.getByRole('region', { name: 'Integrated terminal' });
+  await page.getByRole('button', { name: /Replay shell/ }).click();
+  const input = page.locator('.xterm-helper-textarea');
+  await input.focus();
+  await expect(input).toBeFocused();
+  await page.waitForFunction(() => (window as typeof window & { __devdeckReplayRequested: boolean }).__devdeckReplayRequested);
+
+  // Keep the first replay read unresolved so input is exercised during asynchronous replay.
+  const payload = 'terminal-input-during-replay/'.repeat(600);
+  await page.keyboard.insertText(payload);
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __devdeckInput: number[] }).__devdeckInput.length))
+    .toBe(new TextEncoder().encode(payload).length);
+  const delivered = await page.evaluate(() => new TextDecoder().decode(
+    new Uint8Array((window as typeof window & { __devdeckInput: number[] }).__devdeckInput),
+  ));
+  expect(delivered).toBe(payload);
+
+  await page.evaluate(() => (window as typeof window & { __releaseReplay: () => void }).__releaseReplay());
+  await expect(terminal.locator('.xterm-rows')).toContainText('replayed output');
+});

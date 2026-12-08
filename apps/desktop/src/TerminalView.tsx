@@ -4,7 +4,10 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { Copy, Eraser, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { errorMessage, terminalApi, type Session } from './terminal-api';
+import { errorMessage, finished, terminalApi, type Session } from './terminal-api';
+
+const INPUT_CHUNK_SIZE = 8192;
+const READ_RETRY_DELAY_MS = 1000;
 
 export function TerminalView({ session, onError }: { session: Session; onError: (error: string) => void }) {
   const searchButton = useRef<HTMLButtonElement>(null);
@@ -12,6 +15,9 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
   const terminal = useRef<Terminal | null>(null);
   const search = useRef<SearchAddon | null>(null);
   const live = useRef(session.state === 'running');
+  const sessionFinished = useRef(finished(session.state));
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const sendInput = useRef<(bytes: Uint8Array) => void>(() => {});
   const fitTerminal = useRef<() => void>(() => {});
   const [searching, setSearching] = useState(false);
@@ -20,6 +26,7 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
 
   useEffect(() => {
     live.current = session.state === 'running';
+    sessionFinished.current = finished(session.state);
     if (terminal.current) terminal.current.options.disableStdin = !live.current;
     fitTerminal.current();
   }, [session.state]);
@@ -50,22 +57,24 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
 
     const element = host.current;
     let disposed = false;
-    let attached = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelRetry: (() => void) | undefined;
     let inputQueue = Promise.resolve();
+    let resizeQueue = Promise.resolve();
     let lastSize = '';
     const write = (data: string | Uint8Array) => new Promise<void>(resolve => term.write(data, resolve));
     sendInput.current = bytes => {
-      if (!live.current) return;
+      if (!live.current || !bytes.length) return;
       inputQueue = inputQueue.then(async () => {
-        for (let index = 0; !disposed && index < bytes.length; index += 8192) {
-          await terminalApi.input(session.id, bytes.subarray(index, index + 8192));
+        for (let index = 0; !disposed && live.current && index < bytes.length; index += INPUT_CHUNK_SIZE) {
+          await terminalApi.input(session.id, bytes.subarray(index, index + INPUT_CHUNK_SIZE));
         }
-      }).catch(error => { if (!disposed && live.current) onError(errorMessage(error)); });
+      }).catch(error => { if (!disposed && live.current) onErrorRef.current(errorMessage(error)); });
     };
     const encode = new TextEncoder();
-    term.onData(data => { if (attached) sendInput.current(encode.encode(data)); });
+    term.onData(data => sendInput.current(encode.encode(data)));
     term.onBinary(data => {
-      if (attached) sendInput.current(Uint8Array.from(data, char => char.charCodeAt(0)));
+      sendInput.current(Uint8Array.from(data, char => char.charCodeAt(0)));
     });
     term.attachCustomKeyEventHandler(event => {
       if (event.key === 'F6' && !event.altKey && event.ctrlKey && !event.metaKey && !event.shiftKey) {
@@ -77,12 +86,12 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
       }
       if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey || !navigator.clipboard) return true;
       if (event.code === 'KeyC') {
-        void navigator.clipboard.writeText(term.getSelection()).catch(error => onError(errorMessage(error)));
+        void navigator.clipboard.writeText(term.getSelection()).catch(error => onErrorRef.current(errorMessage(error)));
         return false;
       }
       if (event.code === 'KeyV' && live.current) {
         void navigator.clipboard.readText().then(text => { if (!disposed) term.paste(text); })
-          .catch(error => onError(errorMessage(error)));
+          .catch(error => onErrorRef.current(errorMessage(error)));
         return false;
       }
       return true;
@@ -90,12 +99,18 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
     const resize = () => {
       if (disposed || !element.clientWidth || !element.clientHeight) return;
       fit.fit();
-      const dimensions = `${term.cols}x${term.rows}`;
+      const cols = Math.min(1000, term.cols);
+      const rows = Math.min(1000, term.rows);
+      if (!(cols >= 1 && rows >= 1)) return;
+      const dimensions = `${cols}x${rows}`;
       if (live.current && dimensions !== lastSize) {
         lastSize = dimensions;
-        void terminalApi.resize(session.id, term.cols, term.rows).catch(error => {
-          lastSize = '';
-          if (!disposed && live.current) onError(errorMessage(error));
+        resizeQueue = resizeQueue.then(() => {
+          if (disposed || !live.current) return;
+          return terminalApi.resize(session.id, cols, rows);
+        }).catch(error => {
+          if (lastSize === dimensions) lastSize = '';
+          if (!disposed && live.current) onErrorRef.current(errorMessage(error));
         });
       }
     };
@@ -106,27 +121,51 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
 
     void (async () => {
       let offset = 0;
+      let errored = false;
       while (!disposed) {
-        const chunk = await terminalApi.read(session.id, offset);
-        if (disposed) return;
-        if (chunk.offset > offset) await write('\r\n[Earlier output is no longer available]\r\n');
-        if (disposed) return;
-        if (chunk.bytes.length) await write(chunk.bytes);
-        offset = chunk.offset + chunk.bytes.length;
-        if (chunk.finished) return;
-        attached = true;
+        try {
+          const chunk = await terminalApi.read(session.id, offset);
+          if (disposed) return;
+          errored = false;
+          if (chunk.offset > offset) await write('\r\n[Earlier output is no longer available]\r\n');
+          if (disposed) return;
+          if (chunk.bytes.length) await write(chunk.bytes);
+          offset = chunk.offset + chunk.bytes.length;
+          if (chunk.finished) return;
+        } catch (error) {
+          if (disposed) return;
+          if (!errored) {
+            errored = true;
+            onErrorRef.current(errorMessage(error));
+          }
+          if (sessionFinished.current) return;
+          await new Promise<void>(resolve => {
+            cancelRetry = resolve;
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined;
+              cancelRetry = undefined;
+              resolve();
+            }, READ_RETRY_DELAY_MS);
+          });
+        }
       }
-    })().catch(error => { if (!disposed) onError(errorMessage(error)); });
+    })();
     return () => {
       disposed = true;
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+      cancelRetry?.();
       terminal.current = null;
       search.current = null;
       fitTerminal.current = () => {};
+      sendInput.current = () => {};
       observer.disconnect();
       motion.removeEventListener('change', updateMotion);
       term.dispose();
     };
-  }, [session.id, onError]);
+  }, [session.id]);
 
   function find(value: string) {
     setQuery(value);

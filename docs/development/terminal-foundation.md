@@ -19,3 +19,11 @@ Process ownership comes from the child handle created by DevDeck. Terminal outpu
 - Before a finished state is published, the scope is killed and stopped, so no descendant survives the session. A scope that is not loaded holds no processes and is treated as already empty.
 - `Engine::join(id)` waits for the owned supervisor thread, including scope cleanup.
 - Tests: `crates/terminal-engine/tests/scope.rs` covers unavailable-manager refusal, regular stop, forced stop with a `sleep 300` descendant, and a foreground job.
+
+## Terminal I/O (TASK-008)
+
+- Input is accepted in order into a per-session queue of at most 256 KiB (`INPUT_LIMIT`) and 64 frames (`INPUT_FRAME_LIMIT`). Each frame is at most 64 KiB. The supervisor writes queued bytes to the PTY master as it becomes writable, so overlapping calls are deferred rather than rejected. A call that would exceed the queue fails with "Terminal input is busy".
+- The frontend (`TerminalView`) serializes input in 8 KiB frames and resize calls in order, clamps geometry to `1..=1000`, and retries transient read failures while the session has not finished. Multi-byte UTF-8 sequences split across input or read frames are preserved byte-for-byte.
+- Output history keeps the newest 512 KiB per live session and up to 16 ended sessions. A single append larger than the limit keeps only its tail and advances the offset by the discarded bytes; readers see the offset jump and the existing "Earlier output is no longer available" notice.
+- Resize applies to the PTY master for the running session and is observed by the child on its next geometry query.
+- Tests: `crates/terminal-engine/tests/io.rs` covers deferred ordered writes, concurrent 64 KiB deferred writes, UTF-8 sequences split across inputs and across 64 KiB read chunks, a 200 KiB paste, a deterministic mid-session resize with invalid-geometry rejection, real-PTY 512 KiB eviction, and oversized-frame rejection. `crates/terminal-engine/src/pty.rs` covers partial-write deferral, partial/undelivered close reporting, byte limits, and frame-count limits. `crates/terminal-engine/src/lib.rs` covers oversized single-append eviction, ended-session eviction, and read wakeup/offset bounds. `crates/terminal-engine/tests/pty.rs` covers two independent PTYs.

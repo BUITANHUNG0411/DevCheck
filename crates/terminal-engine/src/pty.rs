@@ -2,19 +2,89 @@ use super::{Command, Entry, Launch, Operation, ScopeManager, SessionState};
 use anyhow::{Context, Result, bail, ensure};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     process::{Command as Process, Stdio},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
+
+const INPUT_LIMIT: usize = 256 * 1024;
+const INPUT_FRAME_LIMIT: usize = 64;
+
+struct InputFrame {
+    bytes: Vec<u8>,
+    written: usize,
+    result: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Default)]
+struct PendingInput {
+    frames: VecDeque<InputFrame>,
+    bytes: usize,
+}
+
+impl PendingInput {
+    fn enqueue(&mut self, bytes: Vec<u8>, result: oneshot::Sender<Result<()>>) {
+        if self.bytes + bytes.len() > INPUT_LIMIT || self.frames.len() == INPUT_FRAME_LIMIT {
+            let error = anyhow::anyhow!("Terminal input is busy; 0 bytes written");
+            let _ = result.send(Err(error));
+            return;
+        }
+        self.bytes += bytes.len();
+        self.frames.push_back(InputFrame {
+            bytes,
+            written: 0,
+            result,
+        });
+    }
+
+    fn flush(&mut self, writer: &mut impl Write) -> io::Result<()> {
+        while let Some(frame) = self.frames.front_mut() {
+            if frame.written < frame.bytes.len() {
+                match writer.write(&frame.bytes[frame.written..]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(count) => frame.written += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+            if frame.written == frame.bytes.len() {
+                let frame = self.frames.pop_front().unwrap();
+                self.bytes -= frame.bytes.len();
+                let _ = frame.result.send(Ok(()));
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, reason: &str) {
+        for frame in self.frames.drain(..) {
+            let _ = frame.result.send(Err(anyhow::anyhow!(
+                "{reason}; wrote {} of {} bytes to the PTY",
+                frame.written,
+                frame.bytes.len()
+            )));
+        }
+        self.bytes = 0;
+    }
+}
 
 pub(super) fn run(
-    entry: &Entry,
+    entry: &Arc<Entry>,
     launch: &Launch,
     manager: &ScopeManager,
     commands: &Receiver<Command>,
 ) {
-    if let Err(error) = supervise(entry, launch, manager, commands) {
+    let mut input = PendingInput::default();
+    let result = supervise(entry, launch, manager, commands, &mut input);
+    input.fail("Terminal closed before input delivery");
+    if let Err(error) = result {
         let state = entry.state.lock().unwrap().session.state;
         let next = if state == SessionState::Starting {
             SessionState::Failed
@@ -126,10 +196,11 @@ fn reap_scope(manager: &ScopeManager, unit: &str) {
 }
 
 fn supervise(
-    entry: &Entry,
+    entry: &Arc<Entry>,
     launch: &Launch,
     manager: &ScopeManager,
     commands: &Receiver<Command>,
+    input: &mut PendingInput,
 ) -> Result<()> {
     require_user_manager(manager)?;
     let unit = scope_unit(entry);
@@ -181,7 +252,6 @@ fn supervise(
     let mut stopping: Option<Instant> = None;
     let mut output = [0; 8192];
     let mut eof = false;
-    let mut input = None::<(Vec<u8>, usize)>;
     loop {
         let readable = if eof {
             false
@@ -189,8 +259,9 @@ fn supervise(
             drain(entry, &mut reader, &mut output, &mut eof)?
         };
         if let Some(exit) = child.try_wait().context("Check PTY child status")? {
+            input.fail("Terminal exited before input delivery");
             // The child may have written its final bytes between the read and wait calls.
-            for _ in 0..8 {
+            for _ in 0..64 {
                 if !drain(entry, &mut reader, &mut output, &mut eof)? {
                     break;
                 }
@@ -203,25 +274,24 @@ fn supervise(
             force_stop(child.as_mut(), manager, &unit)?;
             stopping = Some(Instant::now() + Duration::from_secs(2));
         }
-        if let Some((bytes, written)) = &mut input {
-            match writer.write(&bytes[*written..]) {
-                Ok(count) => {
-                    *written += count;
-                    if *written == bytes.len() {
-                        input = None;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => input = None,
-                Err(error) => return Err(error).context("Write terminal input"),
+        if eof {
+            input.fail("Terminal closed before input delivery");
+        } else if let Err(error) = input.flush(&mut writer) {
+            if error.raw_os_error() == Some(libc::EIO) {
+                input.fail("Terminal closed before input delivery");
+            } else {
+                input.fail("Write terminal input failed");
+                return Err(error).context("Write terminal input");
             }
         }
 
         let wait = if readable {
             Duration::ZERO
-        } else {
+        } else if input.frames.is_empty() {
             Duration::from_millis(12)
+        } else {
+            // Retry pending writes promptly so large pastes are not paced at one write per timeout.
+            Duration::from_millis(1)
         };
         let command = match commands.recv_timeout(wait) {
             Ok(command) => command,
@@ -238,17 +308,16 @@ fn supervise(
                 if result.is_ok() {
                     entry.transition(SessionState::Terminating, |_| {})?;
                     stopping = Some(Instant::now() + Duration::from_millis(800));
+                    input.fail("Terminal is closing");
                 }
                 result
             }
             _ if stopping.is_some() => Err(anyhow::anyhow!("Terminal is closing")),
-            Operation::Input(_) if input.is_some() => {
-                Err(anyhow::anyhow!("Terminal input is busy"))
-            }
+            Operation::Input(_) if eof => Err(anyhow::anyhow!("Terminal input is closed")),
             Operation::Input(bytes) => {
                 entry.state.lock().unwrap().session.last_activity = super::now();
-                input = Some((bytes, 0));
-                Ok(())
+                input.enqueue(bytes, command.result);
+                continue;
             }
             Operation::Resize(cols, rows) => pair.master.resize(size(cols, rows)),
         };
@@ -300,7 +369,7 @@ fn force_stop(
 }
 
 fn finish(
-    entry: &Entry,
+    entry: &Arc<Entry>,
     manager: &ScopeManager,
     unit: &str,
     exit: ExitStatus,
@@ -317,4 +386,120 @@ fn finish(
         session.exit_signal = exit.signal().map(str::to_owned);
         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LimitedWriter {
+        remaining: usize,
+        output: Vec<u8>,
+    }
+
+    impl Write for LimitedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = bytes.len().min(self.remaining);
+            if count == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.output.extend_from_slice(&bytes[..count]);
+            self.remaining -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_writes_defer_acknowledgement_and_preserve_order() {
+        let mut input = PendingInput::default();
+        let mut writer = LimitedWriter {
+            remaining: 2,
+            output: Vec::new(),
+        };
+        let (first, mut first_result) = oneshot::channel();
+        input.enqueue(b"first".to_vec(), first);
+        input.flush(&mut writer).unwrap();
+        assert_eq!(writer.output, b"fi");
+        assert!(matches!(
+            first_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let (second, mut second_result) = oneshot::channel();
+        input.enqueue(b"second".to_vec(), second);
+        writer.remaining = 4;
+        input.flush(&mut writer).unwrap();
+        first_result.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            second_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(writer.output, b"firsts");
+
+        writer.remaining = 5;
+        input.flush(&mut writer).unwrap();
+        second_result.try_recv().unwrap().unwrap();
+        assert_eq!(writer.output, b"firstsecond");
+    }
+
+    #[test]
+    fn closing_reports_partial_and_undelivered_frames() {
+        let mut input = PendingInput::default();
+        let (first, mut first_result) = oneshot::channel();
+        let (second, mut second_result) = oneshot::channel();
+        input.enqueue(b"first".to_vec(), first);
+        input.enqueue(b"second".to_vec(), second);
+        input
+            .flush(&mut LimitedWriter {
+                remaining: 2,
+                output: Vec::new(),
+            })
+            .unwrap();
+        input.fail("Terminal is closing");
+
+        let first_error = first_result.try_recv().unwrap().unwrap_err();
+        let second_error = second_result.try_recv().unwrap().unwrap_err();
+        assert!(first_error.to_string().contains("wrote 2 of 5 bytes"));
+        assert!(second_error.to_string().contains("wrote 0 of 6 bytes"));
+    }
+
+    #[test]
+    fn deferred_input_is_bounded() {
+        let mut input = PendingInput::default();
+        for _ in 0..4 {
+            let (result, mut ack) = oneshot::channel();
+            input.enqueue(vec![0; 64 * 1024], result);
+            assert!(matches!(
+                ack.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let (overflow, mut ack) = oneshot::channel();
+        input.enqueue(vec![0], overflow);
+        let error = ack.try_recv().unwrap().unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        assert_eq!(input.frames.len(), 4);
+    }
+
+    #[test]
+    fn frame_count_limit_rejects_excess_frames_as_busy() {
+        let mut input = PendingInput::default();
+        for _ in 0..INPUT_FRAME_LIMIT {
+            let (result, mut ack) = oneshot::channel();
+            input.enqueue(vec![b'x'], result);
+            assert!(matches!(
+                ack.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let (overflow, mut ack) = oneshot::channel();
+        input.enqueue(vec![b'y'], overflow);
+        let error = ack.try_recv().unwrap().unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        assert_eq!(input.frames.len(), INPUT_FRAME_LIMIT);
+    }
 }
