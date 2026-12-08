@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | Independent review requires repair: **Outcome:** Repair. Untrusted MPRIS metadata is fully decoded, and the artist array is cloned and converted before the 64-artist limit applies ([media.rs](/home/thinkpadx13gen6/.local/state/devdeck/development/ta[redacted]/verified/crates/app-core/src/media.rs:297)). A player can impose large |
+| TASK-017 | Now playing | TASK-011 | BLOCKED | Codex | The required regression needs an input bound before converting an untrusted `xesam:artist` array. The current code converts the entire `OwnedVariant` to `Vec<String>` first, and the available checkout does not include zvariant s API source needed to safely inspect the array without that conversion. I preserved the existing diff  |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
