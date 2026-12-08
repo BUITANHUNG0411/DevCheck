@@ -287,6 +287,20 @@ class SchedulerTest(unittest.TestCase):
                 h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
             codex.assert_not_called()
 
+    def test_confirmed_opencode_quota_skips_unstartable_worker(self):
+        with patch.dict("os.environ", {"DEVDECK_OPENCODE_QUOTA_CONFIRMED": "1"}), \
+             patch.object(h, "_agy_available", return_value=True), \
+             patch.object(h, "_opencode_available", return_value=True), \
+             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "quota"}')), \
+             patch.object(h, "exec_opencode") as opencode, \
+             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "done"}, {"provider": "codex"})) as codex, \
+             patch.object(h, "probe_agy", return_value=False):
+            _, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA,
+                                            self.root / "r", "unit", ("safe/",))
+        opencode.assert_not_called()
+        self.assertEqual(facts["fallback_from"], "agy,opencode-confirmed-quota")
+        self.assertEqual(codex.call_args.kwargs, {"model": "gpt-6-luna", "effort": "medium"})
+
     def test_opencode_balance_error_is_classified_before_truncation(self):
         provider = json.dumps({"code": "insufficient_balance", "message": "x" * 400})
         event = json.dumps({"type": "error", "error": {"data": {"message": provider}}}).encode()

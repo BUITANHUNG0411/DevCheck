@@ -537,6 +537,13 @@ def exec_with_fallback(repo, prompt, mode, schema, output, unit, scopes=(), tool
     global _CODEX_COOLDOWN_UNTIL, _AGY_COOLDOWN_UNTIL, _AGY_COOLDOWN_REASON
 
     def after_agy_quota():
+        confirmed_quota = (_AGY_COOLDOWN_REASON == "quota"
+                           and os.environ.get("DEVDECK_OPENCODE_QUOTA_CONFIRMED") == "1")
+        if confirmed_quota:
+            report, facts = exec_codex(repo, prompt, mode, schema, output, unit, scopes, tools,
+                                       timeout, model="gpt-6-luna", effort="medium")
+            facts["fallback_from"] = "agy,opencode-confirmed-quota"
+            return report, facts
         try:
             return exec_opencode(repo, prompt, mode, schema, output, unit, scopes, tools, timeout)
         except ValueError as error:

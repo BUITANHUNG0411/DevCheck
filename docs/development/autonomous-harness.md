@@ -36,6 +36,8 @@ Codex (`-m gpt-6-sol -c 'model_reasoning_effort="xhigh"'`) is Tech Lead and inde
 
 If AGY and OpenCode both report quota exhaustion, the scoped implementation invocation uses Codex `gpt-6-luna` with `medium` reasoning. The independent read-only review still uses the Tech Lead's `gpt-6-sol` with `xhigh` reasoning. Generic provider errors do not activate this fallback.
 
+When an independent synthetic OpenCode probe has already returned `insufficient_balance` but the large task checkout makes OpenCode fail before its API response, the coordinator service may set `DEVDECK_OPENCODE_QUOTA_CONFIRMED=1` for that run. This skips OpenCode only after AGY itself reports quota. Remove the flag when OpenCode balance is restored.
+
 OpenCode runs on four visible CPU cores so its runtime stays within the managed worker process limit. If review is unavailable or its transport fails, the verified candidate remains queued for review without spending another implementation attempt. The coordinator leaves the integration branch at the candidate's recorded base while review is pending.
 
 Codex remains the preferred independent reviewer. If Codex reports quota/auth failure during review, OpenCode may review read-only in a fresh invocation that does not continue any worker session. Generic provider errors do not trigger reviewer fallback. If neither reviewer is available, preserve the candidate and wait; the outage must not mark the task `BLOCKED` or consume another implementation attempt. Provider exhaustion blocks only when no authorized coding path remains; repeated code failures may block only after `ATTEMPTS` is exhausted.
