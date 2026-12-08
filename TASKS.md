@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | OpenCode did not produce a completed report: {"exit": 1, "provider": "opencode", "stdout_sha256": "b34f777ea257894eb49a311a6fa00bcc0d1624a7ed4ecd8bd1902b483264325f", "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "detail": "{\"type\":\"step_finish\",\"timestamp\":1796696636733,\"sessionID\": |
+| TASK-017 | Now playing | TASK-011 | TODO | Codex | OpenCode did not produce a completed report: {"exit": 1, "provider": "opencode", "stdout_sha256": "3b6a2e16235c8bd0008110092ae89862cf8478121738a0bb7cdf61d9ed5b1e9e", "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "detail": "{\"type\":\"step_start\",\"timestamp\":1796696643126,\"sessionID\":\ |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
