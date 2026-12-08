@@ -57,7 +57,8 @@ The owner reviews the entire master plan, not each individual task. The plan mus
 
 After explicit approval, record:
 
-- Approved plan path and SHA-256: `docs/MASTER_PLAN.md`, `84d0f3bb648f162926c63f95881fdc4c5d6c40746344d600f6738a819ef4d06c`.
+- Approved plan path and SHA-256: `docs/MASTER_PLAN.md`, `40e6fef7dced06651f0cecf31ff7dcba87519b8fda5c2026fa2009403003a561`.
+- Plan amendment 2026-12-08 (owner decision Q, docs/development/executive-review/EXECUTIVE_DECISION_Q.md): TASK-009 narrowed to durable records and crash recovery; TASK-030 added for shutdown, ownership and process collection; TASK-024 depends on TASK-030. Previous digest 84d0f3bb648f162926c63f95881fdc4c5d6c40746344d600f6738a819ef4d06c.
 - Approval evidence: Product Owner, 2026-12-07, “Implement the plan.” The immediately preceding revision includes the development harness.
 - Authorized actions: Local development, approved registry dependency retrieval, reviewed local commits and branches, isolated checkouts, transient user runner, and authorized bounded provider checks and delegation under the approved plan.
 - Restrictions: No unauthorized host configuration, escalation, credentials, cost, destructive Git, signing, push, publication, or data transfer.
@@ -129,6 +130,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-007 | Owned processes | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-007-3-f78c956f; integrated 2547b35fcf53; cargo fmt/clippy/test passed (10 tests) |
 | TASK-008 | Terminal I/O | TASK-007 | DONE | Codex | Candidate checks and fresh review passed; evidence task-008-1-28c1446b; integrated 7d8f06949567; cargo fmt/clippy/test passed (26 tests); Vite/Playwright passed (6 tests) |
 | TASK-009 | Persistence and recovery | TASK-007, TASK-008 | BLOCKED | Codex | supervisor candidate rejected: Independent review requires repair: [BLOCKING/high owner TASK-009 basis A8] The cancellation regression test reopens the database before the writer can release its lease. In `dropped_launch_resolves_and_later_shutdown_succeeds`, `drop(app)` only signals the actor. The immediate `App::open` attempts |
+| TASK-030 | Shutdown and ownership | TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-011 | Application shell | TASK-006 | DONE | Codex | Candidate checks and fresh review passed; evidence task-011-4-0703c1f6; integrated 067987cac643; Vite/Playwright passed (5 tests) |
 | TASK-012 | Terminal Workspace | TASK-010, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
@@ -143,7 +145,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-021 | Orchestration service | TASK-020 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-022 | Worker review and integration | TASK-020, TASK-021 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-023 | Provider integration | TASK-018, TASK-022 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-024 | Cross-layer verification | TASK-012, TASK-014, TASK-015, TASK-016, TASK-017, TASK-023 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-024 | Cross-layer verification | TASK-012, TASK-014, TASK-015, TASK-016, TASK-017, TASK-023, TASK-030 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-025 | Debugging and stabilization | TASK-024 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-026 | RPM build | TASK-006, TASK-010 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-027 | Clean Fedora release verification | TASK-025, TASK-026 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |

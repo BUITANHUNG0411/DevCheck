@@ -58,7 +58,8 @@ Existing IDs stay stable. All new implementation rows begin `TODO`. Codex is acc
 | **TASK-006** | HARNESS-004 | Restore CSS, pin toolchains, reconcile compiler floors, establish locked builds and CI, and record fresh build and test results. |
 | **TASK-007** | HARNESS-004 | Own process scopes, join, reap and cancel paths. Verify regular, forced, foreground-job, and unavailable-manager cases. |
 | **TASK-008** | 007 | Own PTY I/O. Verify deferred writes, UTF-8 splits, large paste, resize, independent PTYs, and buffer eviction. |
-| **TASK-009** | 007, 008 | Own session migration, durability and recovery. Verify legacy and fresh databases, injected write failure, invalid rows, crash recovery, and fresh restart IDs. |
+| **TASK-009** | 007, 008 | Own session migration, durable records and crash recovery. Verify legacy and fresh databases, injected write failure, invalid rows, crash recovery, and fresh restart IDs. Shutdown ordering, instance ownership and process-collection guarantees belong to TASK-030. |
+| **TASK-030** | 009 | Own shutdown durability, instance ownership and process collection. Verify the five-second deadline with pending launches and locked SQLite, cancelled launches, ownership-lease release, bounded lifecycle writes under pressure, and child collection on every post-spawn failure path. |
 | **TASK-010** | 006, 009 | Own desktop host and IPC. Verify actual Fedora WebView calls, binary framing, capability enforcement, and native shutdown with active work. |
 | **TASK-011** | 006 | Own navigation, dashboard, settings, and UI system. Verify keyboard, focus, layout, theme, and status behavior in browser tests. |
 | **TASK-012** | 010, 011 | Own Terminal Workspace. Verify two-pane geometry, shared session selection, closing panes without killing sessions, search, clipboard, and native restart. |
@@ -73,7 +74,7 @@ Existing IDs stay stable. All new implementation rows begin `TODO`. Codex is acc
 | **TASK-021** | 020 | Own the shipped task scheduler. Verify dependency validation, two-worker limit, retries, recovery, cancellation, and readiness after integration. |
 | **TASK-022** | 020, 021 | Own the shipped diff review and apply. Verify allowed paths, clean base, explicit approval, conflict handling, and no partial application. |
 | **TASK-023** | 018, 022 | Run authorized live Codex and AGY smoke checks with synthetic data. Record provider evidence independently of development delegation and fixture runs. If a shipped provider remains unverified, keep that gate blocked. |
-| **TASK-024** | 012, 014, 015, 016, 017, 023 | Verify complete desktop journeys, calibrated session and worker load, keyboard accessibility, trust boundaries, and recovery. |
+| **TASK-024** | 012, 014, 015, 016, 017, 023, 030 | Verify complete desktop journeys, calibrated session and worker load, keyboard accessibility, trust boundaries, and recovery. |
 | **TASK-025** | 024 | Reproduce failures, add regressions, and rerun affected gates. Review dependencies, permission boundaries, data handling, and process leaks. Close release-blocking issues. |
 | **TASK-026** | 006, 010 | Build the RPM candidate, verify metadata, icon, desktop entry, dependencies, and checksum. |
 | **TASK-027** | 025, 026 | Rebuild and verify clean install, launch, upgrade with seeded data, removal, preservation of user data, and process cleanup on Fedora. |

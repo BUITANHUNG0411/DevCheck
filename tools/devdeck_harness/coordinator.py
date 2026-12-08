@@ -486,6 +486,7 @@ SCOPES = dict(zip(range(6, 30), (
     PRODUCT + (".github/workflows/",), PRODUCT, NATIVE + ("tools/devdeck_verify/",), ("docs/development/", "tools/devdeck_verify/"),
     ("docs/", "README.md", "tools/devdeck_verify/"), ("docs/release/", "tools/devdeck_verify/"),
 )))
+SCOPES[30] = SCOPES[9]  # TASK-030 split from TASK-009 (plan amendment Q)
 
 SCHEMA = {
     "type": "object", "properties": {
@@ -662,12 +663,16 @@ def write_register(root, db):
         git(root, "commit", "-m", "docs: checkpoint DevDeck task outcomes")
 
 
-def task_prompt(task, base, scopes, previous):
+def task_prompt(task, base, scopes, previous, acceptance=None):
+    frozen = (f"Frozen acceptance list for {task.id} (verbatim; the independent review blocks only on "
+              f"these items, a named regression or security): <<<ACCEPTANCE\n{acceptance}\nACCEPTANCE>>> "
+              if acceptance else "")
     return (
         f"Implement only {task.id} ({task.title}) at revision {base}. Read AGENTS.md, TASKS.md, "
         f"the matching requirements in docs/MASTER_PLAN.md, and existing implementation before editing. "
         f"Observable acceptance: {task.detail} Allowed write scope: {', '.join(scopes)}. "
         f"Previous coordinator finding: {previous[:1800] or 'none'}. "
+        + frozen +
         "Make the smallest complete change. Add meaningful regression tests where behavior changes. "
         "Never weaken tests or gate checks. Do not stage, commit, push, use credentials, contact servers, "
         "or change the host. Leave the completed diff in this checkout, including new files. "
@@ -849,7 +854,12 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, fo
             break
     except (OSError, subprocess.SubprocessError) as error:
         raise WorkerStartupFailure(f"Checkout preparation failed: {error}") from error
-    prompt = task_prompt(task, base, scopes, row["evidence"])
+    try:
+        acceptance = acceptance_at(root, task.id, base)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # Never dispatch a worker without its frozen list when one is committed.
+        raise WorkerStartupFailure(f"Acceptance file unusable: {error}") from error
+    prompt = task_prompt(task, base, scopes, row["evidence"], acceptance[0] if acceptance else None)
     toolchain = None
     if worker_tools:
         try:

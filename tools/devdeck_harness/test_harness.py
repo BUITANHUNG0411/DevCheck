@@ -24,6 +24,10 @@ class SchedulerTest(unittest.TestCase):
         self.db = h.open_journal(self.root / "journal.db")
         self.addCleanup(self.db.close)
         h.seed(self.db, self.graph)
+        # The scheduler fixture is not a Git checkout and has no frozen acceptance file.
+        no_acceptance = patch.object(h, "acceptance_at", return_value=None)
+        no_acceptance.start()
+        self.addCleanup(no_acceptance.stop)
 
     def test_failed_dependency_does_not_block_independent_work(self):
         self.assertEqual(h.ready(self.db, self.graph), ["TASK-001", "TASK-003"])
@@ -1203,6 +1207,69 @@ class AcceptanceDriveTest(SupervisorFixture):
         self.assertEqual(self.run_drive(provider), "STOPPED")
         provider.assert_not_called()
         self.assertEqual(h.state(self.db, "TASK-001")["status"], "REVIEW_WAIT")
+
+
+class PlanAmendmentQTest(unittest.TestCase):
+    def test_amended_plan_and_register_load(self):
+        graph, digest = h.load_graph(Path(__file__).resolve().parents[2])
+        plan = (Path(__file__).resolve().parents[2] / "docs/MASTER_PLAN.md").read_bytes()
+        self.assertEqual(digest, hashlib.sha256(plan).hexdigest())
+        self.assertEqual(graph["TASK-030"].deps, ("TASK-009",))
+        self.assertIn("TASK-030", graph["TASK-024"].deps)
+        self.assertEqual(graph["TASK-010"].deps, ("TASK-006", "TASK-009"))
+        self.assertIn("Shutdown ordering", graph["TASK-009"].detail)
+
+    def test_task_030_reuses_task_009_scope_and_rust_gates(self):
+        self.assertEqual(h.task_scope("TASK-030"), h.task_scope("TASK-009"))
+        self.assertIn(30, gates.RUST)
+        self.assertNotIn(30, gates.FRONTEND)
+        calls = []
+        with patch.object(gates, "run_host_check", side_effect=lambda *a, **k: calls.append(a[1][-1])
+                          or "test result: ok. 6 passed"), patch.object(gates, "rust_toolchain", return_value=None):
+            self.assertIn("cargo fmt/clippy/test passed", gates.verify(Path("/x"), Path("/x"), "TASK-030"))
+        self.assertTrue(any("cargo clippy" in c for c in calls))
+
+    def test_worker_prompt_includes_acceptance_only_when_given(self):
+        task = h.Task("TASK-030", (), "t", "TODO", "Shutdown.")
+        plain = h.task_prompt(task, "a" * 40, ("crates/",), "")
+        self.assertNotIn("ACCEPTANCE", plain)
+        frozen = h.task_prompt(task, "a" * 40, ("crates/",), "", ACCEPTANCE)
+        self.assertIn(ACCEPTANCE, frozen)
+        self.assertEqual(frozen.replace(frozen[frozen.index("Frozen acceptance"):frozen.index("ACCEPTANCE>>> ") + 14], ""),
+                         plain)
+
+
+class WorkerAcceptanceDriveTest(SupervisorFixture):
+    def test_edit_worker_receives_committed_acceptance(self):
+        path = self.repo / h.ACCEPTANCE_DIR / "TASK-001.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(ACCEPTANCE)
+        h.git(self.repo, "add", "--", str(path.relative_to(self.repo)))
+        h.git(self.repo, "commit", "-q", "-m", "acceptance")
+        seen = {}
+
+        def provider(checkout, prompt, mode, *_ , **__):
+            if mode == "edit":
+                seen["prompt"] = prompt
+                (checkout / "allowed/value.txt").write_text("new\n")
+                return {"decision": "implemented", "summary": "done"}, {}
+            return {"decision": "accept", "summary": "ok", "findings": []}, {}
+
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        self.assertIn(ACCEPTANCE, seen["prompt"])
+
+    def test_unusable_acceptance_blocks_worker_startup_without_charge(self):
+        path = self.repo / h.ACCEPTANCE_DIR / "TASK-001.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("# no items\n")
+        h.git(self.repo, "add", "--", str(path.relative_to(self.repo)))
+        h.git(self.repo, "commit", "-q", "-m", "acceptance")
+        provider = Mock(side_effect=AssertionError("no worker without its frozen list"))
+        self.run_drive(provider)
+        provider.assert_not_called()
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 0))
+        self.assertIn("Acceptance file unusable", row["evidence"])
 
 
 class WorkerToolchainTest(unittest.TestCase):
