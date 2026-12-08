@@ -2,6 +2,13 @@
 
 **Status:** open. The owner deferred this decision to the Executive Supervisor on 2026-12-08. No implementation has been dispatched since. The runner is stopped, and TASK-009 and TASK-017 are both BLOCKED at 6/6.
 
+## References
+
+- Snapshot branch `devdeck/executive-review`: base `devdeck/runner` @ `ad8e876`, plus the export commit `7397be3` and the policy commit `92b5fd5`. The latest commit on the branch carries these references.
+- Runner integration branch `devdeck/runner` @ `ad8e876`; supervisor development branch `devdeck/implementation` @ `5f0309a`.
+- TASK-009 candidates: `task-009/attempt6-runner-reviewed.patch` (reviewed candidate `15e002e` on base `9a3700e`) and `task-009/supervisor-host-verified.patch`.
+- TASK-017 candidates: `task-017/supervisor-host-verified.patch` and `task-017/attempt5-runner-reviewed.patch` (candidate `3f48ab3` on base `5575ec4`).
+
 ## Question as shown to the owner
 
 > TASK-009 used both new attempts in 6 minutes and is BLOCKED at 6/6. Codex did not keep my host-verified patch: attempt 5 rewrote part of it and broke one of the new tests. Attempt 6 fixed that, and review then found 3 new gaps. (1) Saving a launch's rejection can overwrite a rename that was acknowledged at the same moment. (2) If the caller abandons a launch during the SQLite write, every later shutdown fails. (3) A gap in access to recovered history; the text is truncated, but it likely refers to the IPC/`history_page` work already deferred to TASK-010. Each round is 1 implement + 1 review, and the attempt budget runs out faster than the findings converge. Granting more attempts without a different strategy looks wasteful. Which strategy?
