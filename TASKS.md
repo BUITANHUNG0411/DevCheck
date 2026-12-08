@@ -138,7 +138,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | Independent check exit 1 (cargo fmt --all -- --check; cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; cargo test --locked -): Diff in /home/thinkpadx13gen6/.local/state/devdeck/development/ta[redacted]/verified/crates/app-core/src/media.rs:281: / Diff in /home/thinkpadx13gen6/.local/state/devdeck/developme |
+| TASK-017 | Now playing | TASK-011 | BLOCKED | Codex | supervisor candidate rejected: Independent review requires repair: [BLOCKING/high owner TASK-017 basis A5] `crates/app-core/src/media.rs:395` deserializes the entire `Metadata` reply into a `HashMap<String, OwnedVariant>` before applying any field or array limits. The 64-element cap at line 427 runs after the complete artist arr |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
