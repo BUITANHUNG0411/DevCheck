@@ -1,6 +1,6 @@
 # Current decision request — TASK-009 stop-loss under decision P
 
-**Status:** open (2026-12-08 ~22:10 UTC+7). The previous request (P/Q/R) was decided as P (`EXECUTIVE_DECISION_P.md`) and is preserved in this file's Git history.
+**Status:** decided: Q (2026-12-08) — see `EXECUTIVE_DECISION_Q.md`. Opened 2026-12-08 ~22:10 UTC+7. The previous request (P/Q/R) was decided as P (`EXECUTIVE_DECISION_P.md`) and is preserved in this file's Git history.
 
 ## What happened under decision P
 - Harness H1 landed on `devdeck/runner` (`72b819c`, independently reviewed by Codex read-only at high effort, one repair round, 83 harness tests; registered as HARNESS-004, journal event 733). The frozen list is `docs/development/acceptance/TASK-009.md` (v1, sha256 `6ef8ade6ef0f75e7d966913a1028ae6b761188b54cce5b42f515f8a23297eb2e`, commit `016da73`). The backlog is `docs/development/BACKLOG.md`.
