@@ -1,8 +1,8 @@
-# Autonomous development harness
+# Autonomous development runner
 
-The approved release graph and acceptance criteria live in [MASTER_PLAN.md](../MASTER_PLAN.md). The [task register](../../TASKS.md) is the durable project record. The runner keeps attempt and integration state in a private SQLite journal outside the repository. Each change is applied by the coordinator and verified independently of the provider's report.
+The approved release graph and acceptance criteria live in [MASTER_PLAN.md](../MASTER_PLAN.md). The [task register](../../TASKS.md) is the durable project record. The runner keeps attempt and integration state in a private SQLite journal outside the repository. Each change is applied by the runner and verified independently of the provider's report.
 
-## Bootstrap verification
+## Verification
 
 Run from the repository root.
 
@@ -11,59 +11,52 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/devdeck_harness
 PYTHONDONTWRITEBYTECODE=1 python3 -m tools.devdeck_harness.canary
 ```
 
-The second command uses an already authorized Codex session with synthetic files. It exercises restricted read access, a failed deterministic check followed by repair, fresh review, task dependencies, and resumption after interruption at an integration boundary. Before product work, also run the AGY canary below; the harness register and AGY sandbox must both be verified.
+The canary uses an authorized Codex session with synthetic files. It exercises restricted read access, a failed deterministic check followed by repair, fresh review, task dependencies, and resumption after interruption at an integration boundary.
 
 ## Start and inspect
 
-Start a transient Fedora user service once. Use the same private state directory on restart. The service does not require a chat or terminal to stay open.
+Start a transient Fedora user service. Use the same private state directory on restart. The service does not need a chat or terminal to stay open. Put the pinned toolchain's real `bin` directory first on `PATH`; the rustup shim in `~/.cargo/bin` defeats toolchain detection.
 
 ```sh
 repo="$(git rev-parse --show-toplevel)"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/devdeck/development"
+channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
+toolchain="$HOME/.rustup/toolchains/$channel-x86_64-unknown-linux-gnu/bin"
 systemd-run --user --unit=devdeck-development --working-directory="$repo" \
   --property=Restart=on-failure --property=RestartSec=5s \
   --property=RestartPreventExitStatus=2 \
-  --setenv=PYTHONDONTWRITEBYTECODE=1 --setenv="PATH=$PATH" \
-  /usr/bin/python3 -m tools.devdeck_harness.coordinator run --repo "$repo" --state "$state"
+  --setenv=PYTHONDONTWRITEBYTECODE=1 --setenv="PATH=$toolchain:$HOME/.local/bin:/usr/bin" \
+  /usr/bin/python3 -m tools.devdeck_harness.coordinator resume --repo "$repo" --state "$state"
 PYTHONDONTWRITEBYTECODE=1 python3 -m tools.devdeck_harness.coordinator status --repo "$repo" --state "$state"
 ```
 
-Use `stop` with the same options to request a pause at a task boundary. Use `resume` as the service command to clear that marker. The run also checks its approved-plan and coordinator digests before selecting work. Transient user services stop when the user manager exits. Starting the same service again on a live runner recovers from the saved state. This workflow does not enable lingering or install a boot service.
+`stop` requests a pause at a task boundary; `resume` clears that marker and runs. `requeue TASK-… [TASK-…]` moves BLOCKED tasks back to TODO in one locked transaction: it validates every ID first, refuses tasks at the attempt limit, never resets attempts, and records the retained candidate and patch in the event log. Requeue only with evidence of a changed prerequisite or corrected candidate. The run checks its approved-plan and coordinator digests before selecting work; a mismatch exits with status 2.
 
-## Evidence and boundaries
+## Providers
 
-Codex (`-m gpt-6-sol -c 'model_reasoning_effort="xhigh"'`) is Tech Lead and independent reviewer (`mode == "review"`). Antigravity (`agy` 1.5.25) is the primary coding worker (`mode == "edit"`). Each attempt runs from `attempt/work` with `--output-format json --json-schema <schema> --model gemini-4-hydrogen-xhigh --mode accept-edits --sandbox -p <prompt>`. OpenCode 1.19.6 is the fallback coding worker when AGY reports quota/rate/usage limit or a network outage. Its work continues in the same checkout, preserving any partial changes. After each OpenCode run, a minimal AGY probe decides whether the next implementation returns to AGY or stays on OpenCode.
+Codex is the only provider the runner executes (`ROLE_ALLOWLIST` in `coordinator.py`):
 
-If AGY and OpenCode both report quota exhaustion, the scoped implementation invocation uses Codex `gpt-6-luna` with `medium` reasoning. The independent read-only review still uses the Tech Lead's `gpt-6-sol` with `xhigh` reasoning. Generic provider errors do not activate this fallback.
+- `edit` — `gpt-6-luna`, medium. The worker runs in the attempt checkout under systemd with the run directory and integration repository read-only and write access only to the task's approved paths (the parent directory for single-file targets, to allow atomic edits). The changed-path check rejects anything outside scope.
+- `review` — `gpt-6.2-sol`, medium, in a fresh invocation on a read-only verified clone. It never continues the coding session.
 
-For a confirmed dual-quota outage, set `DEVDECK_IMPLEMENTER=codex`, `DEVDECK_AGY_QUOTA_CONFIRMED=1`, and `DEVDECK_OPENCODE_QUOTA_CONFIRMED=1` on the managed coordinator service. This selects the same scoped Codex Luna editor directly, without repeated provider probes. The coordinator lock, isolated checkout, fixed gates, fresh review, and guarded integration still apply. Remove the flags after provider availability changes; the direct selector refuses to run unless both quota confirmations are present. It is a recovery route through the existing coordinator, not a new approval to run arbitrary Codex edits.
+Failures are classified from Codex's final result:
 
-When an independent synthetic OpenCode probe has already returned `insufficient_balance` but the large task checkout makes OpenCode fail before its API response, the coordinator service may set `DEVDECK_OPENCODE_QUOTA_CONFIRMED=1` for that run. This skips OpenCode only after AGY itself reports quota. Remove the flag when OpenCode balance is restored.
+- Quota, authentication or a missing binary during `edit`: the runner saves the partial patch, returns the task to TODO without charging an attempt and stops. The supervisor confirms the cause and, for confirmed quota exhaustion, completes the work with the fallback worker outside the runner (`AGENTS.md` §13).
+- The same during `review`: the verified candidate stays in review wait and the runner stops. A missing reviewer never marks a task DONE.
+- Any other failure before a completed report (network, schema, sandbox, timeout): the task is BLOCKED with its partial patch saved and the attempt refunded; independent ready tasks continue.
 
-OpenCode runs on four visible CPU cores so its runtime stays within the managed worker process limit. If review is unavailable or its transport fails, the verified candidate remains queued for review without spending another implementation attempt. The coordinator leaves the integration branch at the candidate's recorded base while review is pending.
+The runner never switches provider on its own and never grants write access based on output text.
 
-Codex edit workers use the parent directory for atomic edits to approved single files; the exact changed-path check still rejects edits outside the task scope. A sandbox startup failure before any provider event blocks the task without consuming its implementation budget.
+## Attempts and recovery
 
-On an interrupted edit or a provider failure before a completed report, the coordinator validates changed paths, saves a reusable patch beside the isolated checkout, retains the checkout, and does not charge an implementation attempt. Once a completed implementation report is recorded, the attempt counts even if verification is later interrupted. If patch inspection fails, the task stops for inspection while independent ready tasks can continue. Three identical implementation failures pause the task for a different recovery strategy, even before the maximum six attempts. The failure comparison includes the patch digest. `DEVDECK_NO_PROGRESS_SECONDS` defaults to 3600 seconds and is evaluated only after an attempt ends; an unchanged patch older than that deadline requires a materially different recovery strategy. Active productive work is not killed by this timer.
+On an interrupted edit or a provider failure before a completed report, the runner validates changed paths, saves a reusable patch beside the isolated checkout and does not charge an attempt. Once a completed implementation report is recorded, the attempt counts even if verification is later interrupted. If patch inspection fails, the task stops for inspection while independent ready tasks continue. Three identical implementation failures pause the task for a different recovery strategy before the six-attempt maximum; the comparison includes the patch digest. `DEVDECK_NO_PROGRESS_SECONDS` (default 3600) is evaluated after an attempt ends; an unchanged patch older than the deadline requires a materially different strategy.
 
-Codex remains the preferred independent reviewer. If Codex reports quota/auth failure during review, OpenCode may review read-only in a fresh invocation that does not continue any worker session. Generic provider errors do not trigger reviewer fallback. If neither reviewer is available, preserve the candidate and wait; the outage must not mark the task `BLOCKED` or consume another implementation attempt. Provider exhaustion blocks only when no authorized coding path remains; repeated identical code failures or an expired no-progress deadline can pause a task before the six-attempt maximum.
+Attempts use isolated Git checkouts. Gates run named checks with no credentials in a Bubblewrap sandbox using a read-only candidate and offline build caches. A failed host check names the command and exit code, keeps the matching diagnostics (including rustfmt `Diff in` lines) and saves the full raw output under `~/.local/state/devdeck/host-gates/failed-*.log`. The reviewed commit is fast-forwarded only from its recorded base; a changed integration checkout prevents automatic integration. A task without its verified prerequisites stays blocked, and the scheduler continues with independent tasks. A blocker in native packaging or provider checks cannot produce a release-ready verdict.
 
-The owner set the implementation attempt limit to six on 2026-12-08. The TASK-008 worker may also edit the terminal IPC frame and its desktop regression tests. The worker only receives its allowed paths and acceptance criteria. Attempts use isolated Git checkouts. The coordinator runs named checks with no credentials in a Bubblewrap sandbox using a read-only candidate and offline build caches. It stores hashes and structured checks instead of raw provider output. The reviewed commit is fast-forwarded only from its recorded base. A changed integration checkout prevents automatic integration.
+## Environment
 
-A task that lacks its verified prerequisites stays blocked. The scheduler continues with independent tasks. A blocker in native packaging or provider checks cannot result in a release-ready verdict.
+Before charging an attempt, the runner probes the user manager and runs the relevant Node/npm or Cargo/rustc version commands in the offline build sandbox; browser tasks also launch the locked Chromium. The Rust host gate uses the personal Cargo registry cache and temporary build space under the private user state directory, avoiding the quota-limited `/tmp`. The real PTY scope tests need a delegated cgroup v2 hierarchy and an isolated systemd user manager. Keep the host session bus outside candidate sandboxes.
 
-## TASK-019 development AGY canary
+## Coordinator upgrades (HARNESS-004)
 
-The original TASK-019 gate recorded the Codex-only policy at `dd4fe81c24cc478811c8f0b25d5141a7572c9af0`. Its offline verifier checks that historical dispatch rule. The live synthetic check below covers the current development adapter.
-
-On 2026-12-08 the managed AGY 1.5.25 worker read a random value from fixture `AGENTS.md` and wrote exactly that value and a newline to `allowed/result.txt`. The coordinator parsed its structured completion report. The fixture inventory and protected sentinel matched after the run. A separate native edit of a protected file returned a read-only filesystem error and left its content intact. A shell request produced a denied action and an empty response despite CLI status `SUCCESS`. The worker prompt therefore directs AGY to its native file tools. If AGY still ends a turn with only a tool denial, the coordinator pauses at that attempt for inspection.
-
-The worker service starts in the attempt checkout. Systemd mounts the run directory and integration repository read-only and grants write access to the assigned directories and existing single-file targets. A filesystem check in that configuration wrote the allowed file and received `EROFS` at protected checkout, attempt and run paths. A three-second runtime limit interrupted a live AGY invocation, and the user manager collected the unit and its cgroup.
-
-## Environment failures and runner upgrades
-
-The editor uses system utilities and hands off build and test verification to the coordinator for every task. Before charging an attempt, the coordinator probes the user manager and runs the relevant Node/npm or Cargo/rustc version commands in the offline build sandbox. Browser tasks also launch the locked Chromium there. The gate mounts the resolved Node installation, locked modules, and available Playwright binaries read-only. Browser processes share the existing service memory and CPU limits.
-
-On a blocked task, inspect the latest journal event, candidate diff, tool symlinks, service status and relevant sandbox checks automatically. Preserve candidates and counts. Requeue a task only with evidence of a changed prerequisite or corrected candidate. The real PTY scope tests require a delegated cgroup v2 hierarchy and an isolated systemd user manager. Keep the host session bus outside candidate sandboxes.
-
-The Rust host gate uses the complete personal Cargo registry cache and temporary build space under the private user state directory, avoiding the quota-limited `/tmp` filesystem. Before registering a reviewed coordinator upgrade, stop at a task boundary, verify the harness tests and Git revision, take the journal lock, back up SQLite using its backup API, and check the registered plan and previous coordinator hashes. Compare-and-swap only the coordinator digest, append a HARNESS-004 event with both hashes and verify completed task records are identical. Resume the same managed unit and check for a new task event. A digest mismatch exits with status 2 for inspection.
+Before registering a reviewed coordinator change: stop at a task boundary, verify the harness tests and the committed revision, take the journal lock, back up SQLite with its backup API, and check the registered plan and previous coordinator hashes. Compare-and-swap only the coordinator digest, append a HARNESS-004 event with both hashes and verify completed task records are unchanged. Resume the managed unit and check for a new task event.
