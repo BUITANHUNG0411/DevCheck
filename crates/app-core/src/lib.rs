@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use devdeck_persistence::Store;
 use devdeck_terminal::{Engine, Launch, Session};
-use std::{fs::{File, OpenOptions}, path::Path, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+    time::Duration,
+};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 pub struct App {
@@ -20,7 +24,9 @@ impl App {
             .create(true)
             .truncate(false)
             .open(data.join("instance.lock"))?;
-        ownership.try_lock().context("DevDeck already owns this data directory")?;
+        ownership
+            .try_lock()
+            .context("DevDeck already owns this data directory")?;
         let store = Store::open(&data.join("devdeck.sqlite")).await?;
         let (engine, mut changes) = Engine::new(store.recover().await?);
         let db = store.clone();
@@ -31,7 +37,12 @@ impl App {
                 }
             }
         });
-        Ok(Self { engine, store, updates: Mutex::new(Some(updates)), _ownership: ownership })
+        Ok(Self {
+            engine,
+            store,
+            updates: Mutex::new(Some(updates)),
+            _ownership: ownership,
+        })
     }
 
     pub fn engine(&self) -> &Engine {
@@ -52,19 +63,30 @@ impl App {
 
     pub async fn shutdown(&self) -> Result<()> {
         let mut lifecycle = self.updates.lock().await;
-        for session in self.engine.list().into_iter().filter(|session| !session.state.finished()) {
+        for session in self
+            .engine
+            .list()
+            .into_iter()
+            .filter(|session| !session.state.finished())
+        {
             if let Err(error) = self.engine.stop(&session.id).await {
                 tracing::warn!(%error, id = %session.id, "Close terminal during shutdown");
             }
         }
         let settled = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if self.engine.list().iter().all(|session| session.state.finished()) {
+                if self
+                    .engine
+                    .list()
+                    .iter()
+                    .all(|session| session.state.finished())
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await;
+        })
+        .await;
         if let Some(task) = lifecycle.take() {
             task.abort();
             let _ = task.await;

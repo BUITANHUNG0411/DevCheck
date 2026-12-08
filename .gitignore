@@ -3,3 +3,14 @@
 /apps/desktop/dist/
 /apps/desktop/src-tauri/gen/
 *.log
+node_modules/
+# Secrets and local data never belong in Git (AGENTS.md §17)
+.env
+.env.*
+!.env.example
+*.pem
+id_rsa*
+id_ed25519*
+*.sqlite
+*.sqlite-*
+*.db

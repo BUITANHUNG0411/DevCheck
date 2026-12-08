@@ -1,0 +1,1773 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0c9fb8a..c03a4e0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -65,6 +65,17 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
++[[package]]
++name = "async-trait"
++version = "0.1.92"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
+ [[package]]
+ name = "atk"
+ version = "0.19.0"
+@@ -666,9 +677,11 @@ dependencies = [
+  "anyhow",
+  "devdeck-persistence",
+  "devdeck-terminal",
++ "serde",
+  "tempfile",
+  "tokio",
+  "tracing",
++ "zbus",
+ ]
+ 
+ [[package]]
+@@ -891,6 +904,12 @@ version = "1.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
+ 
++[[package]]
++name = "endi"
++version = "1.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
++
+ [[package]]
+ name = "equivalent"
+ version = "1.0.3"
+@@ -2568,6 +2587,16 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+ 
++[[package]]
++name = "ordered-stream"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
++dependencies = [
++ "futures-core",
++ "pin-project-lite",
++]
++
+ [[package]]
+ name = "pango"
+ version = "0.22.9"
+@@ -3404,6 +3433,16 @@ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ 
++[[package]]
++name = "signal-hook-registry"
++version = "1.4.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
++dependencies = [
++ "errno",
++ "libc",
++]
++
+ [[package]]
+ name = "signature"
+ version = "2.2.0"
+@@ -4234,8 +4273,10 @@ dependencies = [
+  "libc",
+  "mio",
+  "pin-project-lite",
++ "signal-hook-registry",
+  "socket2",
+  "tokio-macros",
++ "tracing",
+  "windows-sys 0.61.2",
+ ]
+ 
+@@ -4471,6 +4512,17 @@ version = "1.20.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+ 
++[[package]]
++name = "uds_windows"
++version = "1.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
++dependencies = [
++ "memoffset",
++ "tempfile",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "unicode-bidi"
+ version = "0.3.18"
+@@ -5277,6 +5329,69 @@ dependencies = [
+  "synstructure",
+ ]
+ 
++[[package]]
++name = "zbus"
++version = "6.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1e0ea2f1a9da0558d47969ca08a4bb5397aa0a2d1e700e599c72f2064b2c0abe"
++dependencies = [
++ "async-trait",
++ "bitflags 2.13.2",
++ "endi",
++ "futures-core",
++ "hex",
++ "libc",
++ "ordered-stream",
++ "rustix",
++ "serde",
++ "serde_repr",
++ "socket2",
++ "tokio",
++ "tracing",
++ "uds_windows",
++ "uuid",
++ "windows-sys 0.61.2",
++ "winnow",
++ "zbus_macros",
++ "zbus_utils",
++ "zcheapstr",
++ "zruntime",
++]
++
++[[package]]
++name = "zbus_macros"
++version = "6.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++ "zbus_utils",
++]
++
++[[package]]
++name = "zbus_utils"
++version = "6.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "serde",
++ "syn 3.0.10",
++ "winnow",
++]
++
++[[package]]
++name = "zcheapstr"
++version = "1.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
++dependencies = [
++ "serde",
++]
++
+ [[package]]
+ name = "zerocopy"
+ version = "0.8.66"
+@@ -5368,3 +5483,17 @@ name = "zmij"
+ version = "1.0.23"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
++
++[[package]]
++name = "zruntime"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ac67096b97c00742108c4674db6bb6178adb78c4b66a506b0e4a7a9593aa5d9e"
++dependencies = [
++ "futures-core",
++ "futures-io",
++ "rustix",
++ "socket2",
++ "tracing",
++ "windows-sys 0.61.2",
++]
+diff --git a/apps/desktop/src-tauri/src/main.rs b/apps/desktop/src-tauri/src/main.rs
+index 5123735..fbadcec 100644
+--- a/apps/desktop/src-tauri/src/main.rs
++++ b/apps/desktop/src-tauri/src/main.rs
+@@ -17,6 +17,11 @@ fn terminal_list(app: State<'_, App>) -> Vec<Session> {
+     app.engine().list()
+ }
+ 
++#[tauri::command]
++fn media_now_playing(app: State<'_, App>) -> devdeck_core::media::NowPlaying {
++    app.now_playing()
++}
++
+ #[tauri::command]
+ async fn terminal_create(
+     app: State<'_, App>,
+@@ -107,7 +112,8 @@ fn main() {
+             terminal_stop,
+             terminal_input,
+             terminal_resize,
+-            terminal_read
++            terminal_read,
++            media_now_playing
+         ])
+         .build(tauri::generate_context!());
+     let application = match application {
+diff --git a/apps/desktop/src/main.tsx b/apps/desktop/src/main.tsx
+index b320b4f..45df7c8 100644
+--- a/apps/desktop/src/main.tsx
++++ b/apps/desktop/src/main.tsx
+@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
+ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+ import { desktop, errorMessage, finished, terminalApi, type Session } from './terminal-api';
+ import { TerminalView } from './TerminalView';
+-import { Appearance, Dashboard, destinations, UnavailableView, useTheme, type Destination } from './shell';
++import { Appearance, Dashboard, destinations, NowPlayingBody, UnavailableView, useNowPlaying, useTheme, type Destination } from './shell';
+ import './styles.css';
+ 
+ type Dialog = 'create' | 'rename' | 'stop';
+@@ -14,6 +14,7 @@ function App() {
+   const headingRef = useRef<HTMLHeadingElement>(null);
+   const focusHeading = useRef(false);
+   const theme = useTheme();
++  const media = useNowPlaying();
+   const terminalPage = page === 'Overview' || page === 'Terminal';
+   const [listStatus, setListStatus] = useState<ListStatus>({ kind: desktop ? 'loading' : 'unavailable' });
+   const [sessions, setSessions] = useState<Session[]>([]);
+@@ -176,7 +177,7 @@ function App() {
+           <h1 id="page-heading" ref={headingRef} tabIndex={-1}>{page}</h1>
+           {terminalPage && <button className="primary" disabled={!desktop || busy} onClick={() => startDialog('create')}><Plus size={18} /> New terminal</button>}
+         </section>
+-        {page === 'Overview' && <Dashboard terminals={terminalStatus} />}
++        {page === 'Overview' && <Dashboard terminals={terminalStatus} nowPlaying={<NowPlayingBody {...media} />} />}
+         {page === 'Terminal' && <div className="panel">{terminalStatus}</div>}
+         {page === 'Settings' && <Appearance {...theme} />}
+         {(page === 'Projects' || page === 'Focus' || page === 'Agents') && <UnavailableView page={page} />}
+diff --git a/apps/desktop/src/shell.tsx b/apps/desktop/src/shell.tsx
+index bbf2732..f77663e 100644
+--- a/apps/desktop/src/shell.tsx
++++ b/apps/desktop/src/shell.tsx
+@@ -1,5 +1,6 @@
+ import { Bot, Clock3, Folder, LayoutDashboard, Music2, Settings, TerminalSquare } from 'lucide-react';
+ import { useEffect, useState, type ReactNode } from 'react';
++import { desktop, errorMessage, mediaApi, type NowPlaying } from './terminal-api';
+ 
+ export const destinations = {
+   Overview: LayoutDashboard,
+@@ -98,7 +99,52 @@ function DashboardCard({ title, icon: Icon, children }: {
+   </section>;
+ }
+ 
+-export function Dashboard({ terminals }: { terminals: ReactNode }) {
++export function useNowPlaying(): { status: NowPlaying | null; error: string } {
++  const [status, setStatus] = useState<NowPlaying | null>(desktop ? null : { kind: 'unavailable' });
++  const [error, setError] = useState('');
++  useEffect(() => {
++    if (!desktop) return;
++    let cancelled = false;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    async function poll() {
++      try {
++        const next = await mediaApi.nowPlaying();
++        if (cancelled) return;
++        setStatus(next);
++        setError('');
++      } catch (failure) {
++        if (cancelled) return;
++        setError(errorMessage(failure) || 'Unable to read playback state.');
++      }
++      if (!cancelled) timer = setTimeout(() => void poll(), 2000);
++    }
++    void poll();
++    return () => {
++      cancelled = true;
++      if (timer !== undefined) clearTimeout(timer);
++    };
++  }, []);
++  return { status, error };
++}
++
++export function NowPlayingBody({ status, error }: { status: NowPlaying | null; error: string }) {
++  if (error) return <div role="status">
++    <p className="state-label failed">Error</p>
++    <p className="muted">{error}</p>
++  </div>;
++  if (!status) return <div role="status"><p className="state-label loading">Loading playback state…</p></div>;
++  if (status.kind === 'unavailable') return <div role="status">
++    <p className="state-label unavailable">Unavailable</p>
++    <p className="muted">Requires a desktop media connection.</p>
++  </div>;
++  if (!status.track) return <div role="status"><p className="state-label empty">No active player</p></div>;
++  return <div role="status">
++    <p><strong>{status.track.title || 'Untitled'}</strong></p>
++    <p className="muted">{status.track.artist || 'Unknown artist'} · {status.track.player || 'Unknown player'} · {status.track.state}</p>
++  </div>;
++}
++
++export function Dashboard({ terminals, nowPlaying }: { terminals: ReactNode; nowPlaying: ReactNode }) {
+   return <div className="dashboard">
+     <DashboardCard title="Active terminals" icon={TerminalSquare}>{terminals}</DashboardCard>
+     <DashboardCard title="Recent projects" icon={Folder}>
+@@ -109,9 +155,6 @@ export function Dashboard({ terminals }: { terminals: ReactNode }) {
+       <p className="state-label unavailable">Unavailable</p>
+       <p className="muted">Requires focus tracking.</p>
+     </DashboardCard>
+-    <DashboardCard title="Now playing" icon={Music2}>
+-      <p className="state-label unavailable">Unavailable</p>
+-      <p className="muted">Requires a desktop media connection.</p>
+-    </DashboardCard>
++    <DashboardCard title="Now playing" icon={Music2}>{nowPlaying}</DashboardCard>
+   </div>;
+ }
+diff --git a/apps/desktop/src/terminal-api.ts b/apps/desktop/src/terminal-api.ts
+index a484887..699978e 100644
+--- a/apps/desktop/src/terminal-api.ts
++++ b/apps/desktop/src/terminal-api.ts
+@@ -39,4 +39,14 @@ export const terminalApi = {
+   },
+ };
+ 
++export type NowPlaying =
++  | { kind: 'unavailable' }
++  | { kind: 'ready'; track: { player: string; title: string; artist: string; state: 'playing' | 'paused' | 'stopped' } | null };
++
++export const mediaApi = {
++  nowPlaying: () => desktop
++    ? invoke<NowPlaying>('media_now_playing')
++    : Promise.resolve<NowPlaying>({ kind: 'unavailable' }),
++};
++
+ export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+diff --git a/apps/desktop/tests/media.spec.ts b/apps/desktop/tests/media.spec.ts
+new file mode 100644
+index 0000000..f55fa0e
+--- /dev/null
++++ b/apps/desktop/tests/media.spec.ts
+@@ -0,0 +1,140 @@
++import { expect, test as base, type Page } from '@playwright/test';
++import { build } from 'vite';
++import type { NowPlaying } from '../src/terminal-api';
++
++type MediaMock = NowPlaying | { error: string };
++
++const appUrl = 'http://devdeck.test/';
++const test = base.extend<{}, { assets: Map<string, { body: string; contentType: string }> }>({
++  assets: [async ({}, use) => {
++    const result = await build({ configLoader: 'runner', build: { write: false } });
++    const assets = new Map<string, { body: string; contentType: string }>();
++    for (const bundle of Array.isArray(result) ? result : [result]) {
++      if (!('output' in bundle)) continue;
++      for (const file of bundle.output) {
++        const contentType = file.type === 'chunk' ? 'text/javascript'
++          : file.fileName.endsWith('.css') ? 'text/css' : 'text/html';
++        assets.set('/' + file.fileName, {
++          contentType,
++          body: file.type === 'chunk' ? file.code : String(file.source),
++        });
++      }
++    }
++    await use(assets);
++  }, { scope: 'worker' }],
++});
++
++test.beforeEach(async ({ page, assets }) => {
++  await page.route('**/*', async route => {
++    const url = new URL(route.request().url());
++    const asset = assets.get(url.pathname === '/' ? '/index.html' : url.pathname);
++    if (url.origin === new URL(appUrl).origin && asset) await route.fulfill(asset);
++    else await route.abort();
++  });
++});
++
++async function installMediaMock(page: Page) {
++  await page.addInitScript(() => {
++    const state: { current: MediaMock | null } = { current: null };
++    const readReply = (): MediaMock | null => state.current;
++    let releaseFirst: (() => void) | null = null;
++    const firstMedia = new Promise<void>(resolve => { releaseFirst = resolve; });
++    window.addEventListener('devdeck-test-media', event => {
++      state.current = (event as CustomEvent<MediaMock>).detail;
++      if (releaseFirst) {
++        releaseFirst();
++        releaseFirst = null;
++      }
++    });
++    Object.assign(window, {
++      isTauri: true,
++      __TAURI_INTERNALS__: {
++        invoke: async (command: string) => {
++          if (command === 'terminal_list') return [];
++          if (command !== 'media_now_playing') throw new Error('Unexpected command: ' + command);
++          if (readReply() === null) await firstMedia;
++          const reply = readReply();
++          if (reply === null) throw new Error('Missing mocked media response');
++          if ('error' in reply) throw new Error(reply.error);
++          return reply;
++        },
++      },
++    });
++  });
++}
++
++const setMedia = (page: Page, next: MediaMock) =>
++  page.evaluate((detail: MediaMock) =>
++    window.dispatchEvent(new CustomEvent('devdeck-test-media', { detail })), next);
++
++test('now playing progresses from loading to track metadata, fallbacks, and empty state', async ({ page }) => {
++  await installMediaMock(page);
++  await page.goto(appUrl);
++  const card = page.getByRole('region', { name: 'Now playing' });
++  const status = card.getByRole('status');
++  await expect(status).toHaveText(/Loading playback state/);
++
++  await setMedia(page, {
++    kind: 'ready',
++    track: { player: 'spotify', title: 'Track One', artist: 'Artist A', state: 'playing' },
++  });
++  await expect(status).toContainText('Track One');
++  await expect(status).toContainText('Artist A · spotify · playing');
++
++  await setMedia(page, {
++    kind: 'ready',
++    track: { player: '', title: '', artist: '', state: 'paused' },
++  });
++  await expect(status).toContainText('Untitled', { timeout: 6000 });
++  await expect(status).toContainText('Unknown artist · Unknown player · paused');
++
++  await setMedia(page, { kind: 'ready', track: null });
++  await expect(status).toHaveText(/No active player/, { timeout: 6000 });
++});
++
++test('now playing handles unavailable bus, IPC error, and recovery', async ({ page }) => {
++  await installMediaMock(page);
++  await page.goto(appUrl);
++  const card = page.getByRole('region', { name: 'Now playing' });
++  const status = card.getByRole('status');
++
++  await setMedia(page, { kind: 'unavailable' });
++  await expect(status.getByText('Unavailable', { exact: true })).toBeVisible();
++  await expect(status).toContainText('Requires a desktop media connection.');
++
++  await setMedia(page, { error: 'MPRIS bridge offline' });
++  await expect(status).toHaveText(/Error.*MPRIS bridge offline/, { timeout: 6000 });
++
++  await setMedia(page, {
++    kind: 'ready',
++    track: { player: 'firefox.instance_1_105', title: 'Recovered Song', artist: 'Band', state: 'stopped' },
++  });
++  await expect(status).toContainText('Recovered Song', { timeout: 6000 });
++  await expect(status).toContainText('Band · firefox.instance_1_105 · stopped');
++
++  const navigation = page.getByRole('navigation', { name: 'Workspace' });
++  await navigation.getByRole('button', { name: 'Settings' }).click();
++  await setMedia(page, {
++    kind: 'ready',
++    track: { player: 'vlc', title: 'Next Track', artist: 'Solo', state: 'playing' },
++  });
++  await navigation.getByRole('button', { name: 'Overview' }).click();
++  await expect(page.getByRole('region', { name: 'Now playing' }).getByRole('status')).toContainText('Next Track', { timeout: 6000 });
++});
++
++test('now playing wraps long metadata and escapes HTML-like text in narrow viewports', async ({ page }) => {
++  await installMediaMock(page);
++  await page.setViewportSize({ width: 360, height: 740 });
++  await page.goto(appUrl);
++  const card = page.getByRole('region', { name: 'Now playing' });
++  const status = card.getByRole('status');
++
++  const hostileTitle = '<img src=x onerror=alert(1)> ' + 'W'.repeat(170);
++  await setMedia(page, {
++    kind: 'ready',
++    track: { player: 'custom-player', title: hostileTitle, artist: 'A'.repeat(200), state: 'playing' },
++  });
++  await expect(status).toContainText('<img src=x onerror=alert(1)>');
++  await expect(card.locator('img')).toHaveCount(0);
++  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
++});
+diff --git a/apps/desktop/tests/shell.spec.ts b/apps/desktop/tests/shell.spec.ts
+index 9e8fcec..364332e 100644
+--- a/apps/desktop/tests/shell.spec.ts
++++ b/apps/desktop/tests/shell.spec.ts
+@@ -128,6 +128,7 @@ test('terminal status progresses from loading to empty, error, and recovery', as
+       __TAURI_INTERNALS__: {
+         invoke: async (command: string, args: unknown) => {
+           if (command === 'terminal_resize') return;
++          if (command === 'media_now_playing') return { kind: 'ready', track: null };
+           if (command === 'terminal_read') {
+             // Frame: u64 LE offset, finished flag, then bytes. Output is served once at offset 0.
+             const requested = (args as { offset: number }).offset;
+diff --git a/crates/app-core/Cargo.toml b/crates/app-core/Cargo.toml
+index 18fe73c..4cdedc1 100644
+--- a/crates/app-core/Cargo.toml
++++ b/crates/app-core/Cargo.toml
+@@ -8,8 +8,10 @@ rust-version.workspace = true
+ anyhow.workspace = true
+ devdeck-persistence = { path = "../persistence" }
+ devdeck-terminal = { path = "../terminal-engine" }
++serde.workspace = true
+ tokio.workspace = true
+ tracing.workspace = true
++zbus = "6"
+ 
+ [dev-dependencies]
+ tempfile = "3"
+diff --git a/crates/app-core/examples/mpris_probe.rs b/crates/app-core/examples/mpris_probe.rs
+new file mode 100644
+index 0000000..96d9f34
+--- /dev/null
++++ b/crates/app-core/examples/mpris_probe.rs
+@@ -0,0 +1,48 @@
++use devdeck_core::media::{Monitor, NowPlaying, Track};
++use std::{env, time::Duration};
++use tokio::time::Instant;
++
++const DEFAULT_TIMEOUT_SECS: u64 = 120;
++
++#[tokio::main]
++async fn main() -> Result<(), Box<dyn std::error::Error>> {
++    let timeout_secs = env::args()
++        .nth(1)
++        .map(|value| value.parse::<u64>())
++        .transpose()?
++        .unwrap_or(DEFAULT_TIMEOUT_SECS);
++    let monitor = Monitor::start();
++    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
++    let mut last = None;
++    let mut first_track: Option<Track> = None;
++
++    loop {
++        let current = monitor.current();
++        if last.as_ref() != Some(&current) {
++            println!("{current:?}");
++            last = Some(current.clone());
++        }
++        if let NowPlaying::Ready { track: Some(track) } = current {
++            match &first_track {
++                None => {
++                    eprintln!("Real-player check: track observed; waiting for a player update.");
++                    first_track = Some(track);
++                }
++                Some(first) if first != &track => {
++                    eprintln!("Real-player check passed: a subsequent track snapshot changed.");
++                    return Ok(());
++                }
++                Some(_) => {}
++            }
++        }
++        if Instant::now() >= deadline {
++            let reason = if first_track.is_some() {
++                "no subsequent track snapshot change was observed"
++            } else {
++                "no real player track was observed"
++            };
++            return Err(format!("Timed out after {timeout_secs}s: {reason}").into());
++        }
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++}
+diff --git a/crates/app-core/src/lib.rs b/crates/app-core/src/lib.rs
+index a078ba3..3aa4eb9 100644
+--- a/crates/app-core/src/lib.rs
++++ b/crates/app-core/src/lib.rs
+@@ -1,3 +1,5 @@
++pub mod media;
++
+ use anyhow::{Context, Result, ensure};
+ use devdeck_persistence::Store;
+ use devdeck_terminal::{Engine, Launch, Session};
+@@ -12,11 +14,18 @@ pub struct App {
+     engine: Engine,
+     store: Store,
+     updates: Mutex<Option<JoinHandle<()>>>,
++    media: media::Monitor,
+     _ownership: File,
+ }
+ 
+ impl App {
+     pub async fn open(data: &Path) -> Result<Self> {
++        Self::open_with_media(data, media::Monitor::start()).await
++    }
++
++    /// Opens with a caller-supplied media monitor, such as one bound to a private bus.
++    #[doc(hidden)]
++    pub async fn open_with_media(data: &Path, media: media::Monitor) -> Result<Self> {
+         std::fs::create_dir_all(data).context("Create DevDeck data directory")?;
+         let ownership = OpenOptions::new()
+             .read(true)
+@@ -41,6 +50,7 @@ impl App {
+             engine,
+             store,
+             updates: Mutex::new(Some(updates)),
++            media,
+             _ownership: ownership,
+         })
+     }
+@@ -49,6 +59,10 @@ impl App {
+         &self.engine
+     }
+ 
++    pub fn now_playing(&self) -> media::NowPlaying {
++        self.media.current()
++    }
++
+     pub async fn launch(&self, name: &str, launch: Launch) -> Result<Session> {
+         let lifecycle = self.updates.lock().await;
+         ensure!(lifecycle.is_some(), "DevDeck is shutting down");
+@@ -63,6 +77,7 @@ impl App {
+ 
+     pub async fn shutdown(&self) -> Result<()> {
+         let mut lifecycle = self.updates.lock().await;
++        self.media.stop();
+         for session in self
+             .engine
+             .list()
+diff --git a/crates/app-core/src/media.rs b/crates/app-core/src/media.rs
+new file mode 100644
+index 0000000..424c4f7
+--- /dev/null
++++ b/crates/app-core/src/media.rs
+@@ -0,0 +1,640 @@
++//! Read-only MPRIS now-playing monitor.
++//!
++//! The monitor reads `PlaybackStatus` and `Metadata` from every
++//! `org.mpris.MediaPlayer2.*` name on the session bus, selects one player
++//! (playing players first, then bus name order), and publishes a sanitized
++//! snapshot. It never sends playback commands. An absent or failing bus is
++//! reported as unavailable and retried with bounded backoff.
++
++use anyhow::Context;
++use serde::Serialize;
++use std::{
++    collections::HashMap,
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
++use tokio::{
++    sync::watch,
++    task::{JoinHandle, JoinSet},
++    time::timeout,
++};
++use zbus::{Connection, OwnedVariant, Proxy, Variant, fdo::DBusProxy};
++
++const PREFIX: &str = "org.mpris.MediaPlayer2.";
++const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
++const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
++const MAX_TEXT_CHARS: usize = 200;
++// Bound CPU spent scanning hostile strings even when they contain only
++// characters that sanitization removes.
++const MAX_TEXT_INPUT_CHARS: usize = 4_096;
++const MAX_ARTISTS_PROCESSED: usize = 64;
++const MAX_CONCURRENT_PLAYER_READS: usize = 8;
++const POLL_INTERVAL: Duration = Duration::from_secs(2);
++const MIN_RETRY: Duration = Duration::from_secs(2);
++const MAX_RETRY: Duration = Duration::from_secs(60);
++const BUS_TIMEOUT: Duration = Duration::from_secs(5);
++const PLAYER_TIMEOUT: Duration = Duration::from_secs(2);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub enum PlaybackState {
++    Playing,
++    Paused,
++    Stopped,
++}
++
++impl PlaybackState {
++    /// Parses the MPRIS `PlaybackStatus` string. Unknown values are not playable.
++    pub fn parse(value: &str) -> Option<Self> {
++        match value {
++            "Playing" => Some(Self::Playing),
++            "Paused" => Some(Self::Paused),
++            "Stopped" => Some(Self::Stopped),
++            _ => None,
++        }
++    }
++}
++
++/// One MPRIS player that was readable during the last poll.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct PlayerSnapshot {
++    pub bus_name: String,
++    pub title: String,
++    pub artist: String,
++    pub state: PlaybackState,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Track {
++    pub player: String,
++    pub title: String,
++    pub artist: String,
++    pub state: PlaybackState,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase", tag = "kind")]
++pub enum NowPlaying {
++    /// The session bus could not be read.
++    #[default]
++    Unavailable,
++    /// The bus is readable. `track` is `None` when no player exposes state.
++    Ready { track: Option<Track> },
++}
++
++/// Removes control, bidirectional-override, and invisible format characters,
++/// collapses whitespace, and bounds the length in characters.
++pub fn sanitize_text(value: &str) -> String {
++    let mut out = String::new();
++    let mut count = 0;
++    let mut pending_space = false;
++    for c in value.chars().take(MAX_TEXT_INPUT_CHARS) {
++        if c.is_whitespace() {
++            if count > 0 {
++                pending_space = true;
++            }
++            continue;
++        }
++        if c.is_control() || is_ignored_format(c) {
++            continue;
++        }
++        if pending_space {
++            if count + 1 >= MAX_TEXT_CHARS {
++                break;
++            }
++            out.push(' ');
++            count += 1;
++            pending_space = false;
++        }
++        if count == MAX_TEXT_CHARS {
++            break;
++        }
++        out.push(c);
++        count += 1;
++    }
++    out
++}
++
++fn is_ignored_format(c: char) -> bool {
++    is_bidi_control(c) || matches!(c, '\u{200B}' | '\u{FEFF}')
++}
++
++fn is_bidi_control(c: char) -> bool {
++    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
++        || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}')
++}
++
++/// Returns the short player name from an MPRIS bus name.
++pub fn player_label(bus_name: &str) -> String {
++    let suffix = bus_name.strip_prefix(PREFIX).unwrap_or(bus_name);
++    sanitize_text(suffix)
++}
++
++/// Chooses the player to show: playing players first, then paused and
++/// stopped, with ties broken by ascending bus name.
++pub fn select(players: &[PlayerSnapshot]) -> Option<&PlayerSnapshot> {
++    players.iter().min_by(|a, b| {
++        rank(a.state)
++            .cmp(&rank(b.state))
++            .then_with(|| a.bus_name.cmp(&b.bus_name))
++    })
++}
++
++fn rank(state: PlaybackState) -> u8 {
++    match state {
++        PlaybackState::Playing => 0,
++        PlaybackState::Paused => 1,
++        PlaybackState::Stopped => 2,
++    }
++}
++
++/// Builds the public snapshot from the readable players.
++pub fn summarize(players: &[PlayerSnapshot]) -> NowPlaying {
++    let track = select(players).map(|player| Track {
++        player: player_label(&player.bus_name),
++        title: sanitize_text(&player.title),
++        artist: sanitize_text(&player.artist),
++        state: player.state,
++    });
++    NowPlaying::Ready { track }
++}
++
++/// Doubles the retry delay after each failure, bounded by `MAX_RETRY`.
++pub fn next_retry(current: Option<Duration>) -> Duration {
++    match current {
++        None => MIN_RETRY,
++        Some(delay) => (delay * 2).min(MAX_RETRY),
++    }
++}
++
++/// Owns the background poller. Dropping the monitor stops polling.
++pub struct Monitor {
++    snapshot: watch::Receiver<NowPlaying>,
++    failed_connections: Arc<AtomicUsize>,
++    task: JoinHandle<()>,
++}
++
++impl Monitor {
++    /// Starts polling the session bus. Must run inside a Tokio runtime.
++    pub fn start() -> Self {
++        Self::spawn(None)
++    }
++
++    /// Starts polling the bus at an explicit D-Bus address instead of the
++    /// session bus, without reading or changing the process environment.
++    pub fn start_at(address: &str) -> Self {
++        Self::spawn(Some(address.to_owned()))
++    }
++
++    fn spawn(address: Option<String>) -> Self {
++        let (sender, snapshot) = watch::channel(NowPlaying::default());
++        let failed_connections = Arc::new(AtomicUsize::new(0));
++        let task = tokio::spawn(poll(sender, address, Arc::clone(&failed_connections)));
++        Self {
++            snapshot,
++            failed_connections,
++            task,
++        }
++    }
++
++    /// Number of bus connection attempts that have failed so far.
++    pub fn failed_connections(&self) -> usize {
++        self.failed_connections.load(Ordering::Acquire)
++    }
++
++    pub fn current(&self) -> NowPlaying {
++        self.snapshot.borrow().clone()
++    }
++
++    /// Stops background polling. Dropping the monitor also stops polling.
++    pub fn stop(&self) {
++        self.task.abort();
++    }
++}
++
++impl Drop for Monitor {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
++async fn poll(
++    sender: watch::Sender<NowPlaying>,
++    address: Option<String>,
++    failed_connections: Arc<AtomicUsize>,
++) {
++    let mut connection: Option<Connection> = None;
++    let mut retry: Option<Duration> = None;
++    loop {
++        let (snapshot, delay) = match connection.take() {
++            Some(conn) => match read_players(&conn).await {
++                Ok(players) => {
++                    connection = Some(conn);
++                    retry = None;
++                    (summarize(&players), POLL_INTERVAL)
++                }
++                Err(error) => {
++                    // Drop the connection so the next cycle reconnects.
++                    tracing::warn!(%error, "Read MPRIS players");
++                    let delay = next_retry(retry);
++                    retry = Some(delay);
++                    (NowPlaying::Unavailable, delay)
++                }
++            },
++            None => match connect(address.as_deref()).await {
++                Ok(conn) => {
++                    connection = Some(conn);
++                    continue;
++                }
++                Err(error) => {
++                    tracing::debug!(%error, "Connect to session bus for MPRIS");
++                    failed_connections.fetch_add(1, Ordering::AcqRel);
++                    let delay = next_retry(retry);
++                    retry = Some(delay);
++                    (NowPlaying::Unavailable, delay)
++                }
++            },
++        };
++        if sender.send(snapshot).is_err() {
++            return;
++        }
++        tokio::time::sleep(delay).await;
++    }
++}
++
++async fn connect(address: Option<&str>) -> anyhow::Result<Connection> {
++    let connection = async {
++        match address {
++            Some(address) => zbus::connection::Builder::address(address).build().await,
++            None => Connection::session().await,
++        }
++    };
++    let Ok(result) = timeout(BUS_TIMEOUT, connection).await else {
++        anyhow::bail!("Timed out connecting to session bus");
++    };
++    result.context("Connect to session bus")
++}
++
++async fn list_mpris_names(conn: &Connection) -> zbus::Result<Vec<String>> {
++    let names = DBusProxy::new(conn).await?.list_names().await?;
++    Ok(sorted_mpris_names(
++        names.into_iter().map(|name| name.to_string()),
++    ))
++}
++
++fn sorted_mpris_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
++    let mut players: Vec<_> = names
++        .into_iter()
++        .filter(|name| {
++            name.strip_prefix(PREFIX)
++                .is_some_and(|suffix| !suffix.is_empty())
++        })
++        .collect();
++    players.sort();
++    players
++}
++
++async fn read_players(conn: &Connection) -> anyhow::Result<Vec<PlayerSnapshot>> {
++    let Ok(listed) = timeout(BUS_TIMEOUT, list_mpris_names(conn)).await else {
++        anyhow::bail!("Timed out listing session bus names");
++    };
++    let names = listed.context("List session bus names")?;
++    let mut reads = JoinSet::new();
++    let mut players = Vec::new();
++    for batch in names.chunks(MAX_CONCURRENT_PLAYER_READS) {
++        for bus_name in batch {
++            let conn = conn.clone();
++            let bus_name = bus_name.clone();
++            reads.spawn(async move {
++                let result = timeout(PLAYER_TIMEOUT, read_player(&conn, &bus_name)).await;
++                (bus_name, result)
++            });
++        }
++        while let Some(joined) = reads.join_next().await {
++            match joined {
++                Ok((_, Ok(Some(player)))) => players.push(player),
++                Ok((_, Ok(None))) => {}
++                Ok((bus_name, Err(_))) => {
++                    tracing::debug!(%bus_name, "Timed out reading MPRIS player");
++                }
++                Err(error) => {
++                    tracing::debug!(%error, "MPRIS player read task ended");
++                }
++            }
++        }
++    }
++    Ok(players)
++}
++
++async fn read_player(conn: &Connection, bus_name: &str) -> Option<PlayerSnapshot> {
++    let proxy = Proxy::new(conn, bus_name, OBJECT_PATH, PLAYER_INTERFACE)
++        .await
++        .ok()?;
++    // A player can disappear between listing and reading; skip it.
++    let status = proxy.get_property::<String>("PlaybackStatus").await.ok()?;
++    let state = PlaybackState::parse(&status)?;
++    // A failed property read means the player disappeared or is unreadable;
++    // only missing fields within a successfully read map use empty fallbacks.
++    let metadata: HashMap<String, OwnedVariant> = proxy.get_property("Metadata").await.ok()?;
++    let (title, artist) = metadata_text(&metadata);
++    Some(PlayerSnapshot {
++        bus_name: bus_name.to_owned(),
++        title,
++        artist,
++        state,
++    })
++}
++
++fn metadata_text(metadata: &HashMap<String, OwnedVariant>) -> (String, String) {
++    let title = metadata
++        .get("xesam:title")
++        .and_then(|value| match &**value {
++            // Borrow the untrusted string; sanitize_text bounds how much is read.
++            Variant::Str(title) => Some(sanitize_text(title)),
++            _ => None,
++        })
++        .unwrap_or_default();
++    let artist = metadata.get("xesam:artist").map(artist_text);
++    (title, artist.unwrap_or_default())
++}
++
++/// Borrows at most `MAX_ARTISTS_PROCESSED` string elements from an untrusted
++/// `xesam:artist` value without cloning or converting the whole array.
++fn artist_names(value: &OwnedVariant) -> impl Iterator<Item = &str> {
++    let elements: &[Variant<'static>] = match &**value {
++        Variant::Array(array) => array.inner(),
++        _ => &[],
++    };
++    elements
++        .iter()
++        .take(MAX_ARTISTS_PROCESSED)
++        .filter_map(|element| match element {
++            Variant::Str(name) => Some(&**name),
++            _ => None,
++        })
++}
++
++fn artist_text(value: &OwnedVariant) -> String {
++    if let Variant::Str(name) = &**value {
++        return sanitize_text(name);
++    }
++    let mut joined = String::new();
++    for name in artist_names(value) {
++        let clean = sanitize_text(name);
++        if clean.is_empty() {
++            continue;
++        }
++        if !joined.is_empty() {
++            joined.push_str(", ");
++        }
++        joined.push_str(&clean);
++        if joined.chars().count() >= MAX_TEXT_CHARS {
++            break;
++        }
++    }
++    sanitize_text(&joined)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn player(bus: &str, state: PlaybackState) -> PlayerSnapshot {
++        PlayerSnapshot {
++            bus_name: format!("{PREFIX}{bus}"),
++            title: format!("{bus} title"),
++            artist: "artist".into(),
++            state,
++        }
++    }
++
++    #[test]
++    fn prefers_playing_over_paused_and_breaks_ties_by_bus_name() {
++        let players = [
++            player("zeta", PlaybackState::Playing),
++            player("alpha", PlaybackState::Paused),
++            player("beta", PlaybackState::Playing),
++        ];
++        assert_eq!(select(&players).unwrap().bus_name, format!("{PREFIX}beta"));
++        let paused = [
++            player("zeta", PlaybackState::Paused),
++            player("alpha", PlaybackState::Paused),
++        ];
++        assert_eq!(select(&paused).unwrap().bus_name, format!("{PREFIX}alpha"));
++        assert!(select(&[]).is_none());
++    }
++
++    #[test]
++    fn mpris_name_listing_does_not_exclude_late_alphabetical_players() {
++        let names = (0..64)
++            .map(|index| format!("{PREFIX}player-{index:02}"))
++            .chain([format!("{PREFIX}zz-last"), "org.example.Other".into()]);
++        let listed = sorted_mpris_names(names);
++        assert_eq!(listed.len(), 65);
++        assert!(
++            listed
++                .iter()
++                .any(|name| name == &format!("{PREFIX}zz-last"))
++        );
++    }
++
++    #[test]
++    fn disappearing_player_is_absent_from_the_summary() {
++        let before = summarize(&[player("one", PlaybackState::Playing)]);
++        let after = summarize(&[]);
++        assert!(matches!(before, NowPlaying::Ready { track: Some(_) }));
++        assert_eq!(after, NowPlaying::Ready { track: None });
++    }
++
++    #[test]
++    fn sanitizes_control_bidi_whitespace_and_length() {
++        assert_eq!(sanitize_text("a\u{0007}b\u{202E}c\n\td"), "abc d");
++        assert_eq!(sanitize_text("  Song \t\r\n Name  "), "Song Name");
++        assert_eq!(sanitize_text("x\u{202E}\u{2066}y"), "xy");
++        assert_eq!(sanitize_text("Line1\nLine2"), "Line1 Line2");
++        let long = "é".repeat(500);
++        assert_eq!(sanitize_text(&long).chars().count(), MAX_TEXT_CHARS);
++    }
++
++    #[test]
++    fn summarize_preserves_player_with_empty_metadata() {
++        let mut bare = player("elisa", PlaybackState::Paused);
++        bare.title.clear();
++        bare.artist.clear();
++        let NowPlaying::Ready { track: Some(track) } = summarize(&[bare]) else {
++            panic!("expected a track");
++        };
++        assert_eq!(track.player, "elisa");
++        assert_eq!(track.title, "");
++        assert_eq!(track.artist, "");
++        assert_eq!(track.state, PlaybackState::Paused);
++    }
++
++    #[test]
++    fn summary_sanitizes_metadata_and_labels_player() {
++        let mut hostile = player("vlc", PlaybackState::Playing);
++        hostile.title = "Bad\u{1b}[2J\u{202E}Title\n".into();
++        hostile.artist = "Artist\u{0}".into();
++        let NowPlaying::Ready { track: Some(track) } = summarize(&[hostile]) else {
++            panic!("expected a track");
++        };
++        assert_eq!(track.player, "vlc");
++        assert_eq!(track.title, "Bad[2JTitle");
++        assert_eq!(track.artist, "Artist");
++        assert_eq!(track.state, PlaybackState::Playing);
++    }
++
++    #[test]
++    fn prefers_paused_over_stopped_and_breaks_stopped_ties() {
++        let players = [
++            player("zeta", PlaybackState::Stopped),
++            player("alpha", PlaybackState::Stopped),
++            player("beta", PlaybackState::Paused),
++        ];
++        assert_eq!(select(&players).unwrap().bus_name, format!("{PREFIX}beta"));
++        let stopped = [
++            player("zeta", PlaybackState::Stopped),
++            player("alpha", PlaybackState::Stopped),
++        ];
++        let expected = format!("{PREFIX}alpha");
++        assert_eq!(select(&stopped).unwrap().bus_name, expected);
++    }
++
++    #[test]
++    fn player_label_strips_prefix_and_sanitizes_suffix() {
++        let raw = format!("{PREFIX}bad\u{202E}\nplayer");
++        assert_eq!(player_label(&raw), "bad player");
++        let firefox = format!("{PREFIX}firefox.instance_1_105");
++        assert_eq!(player_label(&firefox), "firefox.instance_1_105");
++    }
++
++    #[test]
++    fn sanitizes_bidi_marks_invisible_chars_and_trimmed_truncation() {
++        let clean = sanitize_text("a\u{061C}\u{200E}\u{200F}\u{200B}\u{FEFF}b");
++        assert_eq!(clean, "ab");
++        let boundary = format!("{} tail", "a".repeat(MAX_TEXT_CHARS - 1));
++        assert_eq!(sanitize_text(&boundary), "a".repeat(MAX_TEXT_CHARS - 1));
++    }
++
++    fn str_var(value: &str) -> OwnedVariant {
++        let variant = zbus::Variant::from(value.to_owned());
++        OwnedVariant::try_from(variant).unwrap()
++    }
++
++    fn list_var(values: &[&str]) -> OwnedVariant {
++        let items: Vec<String> = values.iter().map(|s| (*s).to_owned()).collect();
++        let variant = zbus::Variant::from(items);
++        OwnedVariant::try_from(variant).unwrap()
++    }
++
++    #[test]
++    fn metadata_text_filters_empty_artists_and_accepts_scalar_artist() {
++        let mut map = HashMap::new();
++        let title = str_var("  Song\u{200E}\nTitle  ");
++        map.insert("xesam:title".to_owned(), title);
++        let artists = list_var(&["", "  \u{202E}", "Alpha", "Beta\n"]);
++        map.insert("xesam:artist".to_owned(), artists);
++        let expected = ("Song Title".to_owned(), "Alpha, Beta".to_owned());
++        assert_eq!(metadata_text(&map), expected);
++
++        let mut empty_artists = HashMap::new();
++        empty_artists.insert("xesam:artist".to_owned(), list_var(&["", "  "]));
++        let empty = (String::new(), String::new());
++        assert_eq!(metadata_text(&empty_artists), empty);
++
++        let mut scalar = HashMap::new();
++        scalar.insert("xesam:artist".to_owned(), str_var("Solo\tArtist"));
++        scalar.insert("xesam:title".to_owned(), list_var(&["not-a-scalar"]));
++        let expected = (String::new(), "Solo Artist".to_owned());
++        assert_eq!(metadata_text(&scalar), expected);
++        assert_eq!(metadata_text(&HashMap::new()), empty);
++    }
++
++    #[test]
++    fn bounds_oversized_text_and_artist_arrays() {
++        let huge = "word \u{200B}".repeat(5_000);
++        let sanitized = sanitize_text(&huge);
++        assert!(sanitized.chars().count() <= MAX_TEXT_CHARS);
++        assert!(!sanitized.ends_with(' '));
++
++        let head = "a".repeat(MAX_TEXT_CHARS - 2);
++        let mut trailing = HashMap::new();
++        trailing.insert("xesam:artist".to_owned(), list_var(&[&head, "tail"]));
++        let (_, artist) = metadata_text(&trailing);
++        assert_eq!(artist, format!("{head},"));
++
++        let many = vec!["1234567"; 100];
++        let mut bounded = HashMap::new();
++        bounded.insert("xesam:artist".to_owned(), list_var(&many));
++        let (_, artist) = metadata_text(&bounded);
++        assert_eq!(artist.chars().count(), MAX_TEXT_CHARS);
++        assert!(artist.ends_with(", 12"));
++    }
++
++    #[test]
++    fn large_blank_artist_list_has_bounded_processing_and_output() {
++        let mut blanks = vec![String::new(); 100_000];
++        blanks.push("must not be visited".into());
++        let value = OwnedVariant::try_from(zbus::Variant::from(blanks)).unwrap();
++        // The artist walker deliberately stops after MAX_ARTISTS_PROCESSED;
++        // a valid value after that boundary is not visited or emitted.
++        let (_, artist) = metadata_text(&HashMap::from([("xesam:artist".into(), value)]));
++        assert!(artist.is_empty());
++        // Conversion cost is bounded: the walker borrows at most MAX_ARTISTS_PROCESSED elements.
++        let large = OwnedVariant::try_from(zbus::Variant::from(vec!["artist"; 100_000])).unwrap();
++        assert_eq!(artist_names(&large).count(), MAX_ARTISTS_PROCESSED);
++        let numbers = OwnedVariant::try_from(zbus::Variant::from(vec![7_u32; 10])).unwrap();
++        assert_eq!(artist_names(&numbers).count(), 0);
++        assert!(artist_text(&numbers).is_empty());
++
++        let hostile = "\u{200B}".repeat(MAX_TEXT_INPUT_CHARS * 2);
++        assert!(sanitize_text(&hostile).is_empty());
++    }
++
++    #[test]
++    fn parses_only_known_playback_states() {
++        assert_eq!(
++            PlaybackState::parse("Playing"),
++            Some(PlaybackState::Playing)
++        );
++        assert_eq!(PlaybackState::parse("Paused"), Some(PlaybackState::Paused));
++        assert_eq!(
++            PlaybackState::parse("Stopped"),
++            Some(PlaybackState::Stopped)
++        );
++        assert_eq!(PlaybackState::parse("Seeking"), None);
++    }
++
++    #[test]
++    fn backoff_starts_small_and_is_bounded() {
++        let mut delay = None;
++        let mut seen = Vec::new();
++        for _ in 0..8 {
++            let next = next_retry(delay);
++            seen.push(next);
++            delay = Some(next);
++        }
++        assert_eq!(seen[0], MIN_RETRY);
++        assert_eq!(seen[1], MIN_RETRY * 2);
++        assert!(seen.iter().all(|d| *d <= MAX_RETRY));
++        assert_eq!(*seen.last().unwrap(), MAX_RETRY);
++    }
++
++    #[tokio::test]
++    async fn absent_bus_reports_unavailable_without_panicking() {
++        let monitor = Monitor::start_at("unix:path=/nonexistent/devdeck-test-bus");
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while monitor.failed_connections() == 0 {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("the monitor should attempt and fail a connection");
++        assert_eq!(monitor.current(), NowPlaying::Unavailable);
++        assert!(!monitor.task.is_finished());
++    }
++}
+diff --git a/crates/app-core/tests/media_bus.rs b/crates/app-core/tests/media_bus.rs
+new file mode 100644
+index 0000000..307dfc5
+--- /dev/null
++++ b/crates/app-core/tests/media_bus.rs
+@@ -0,0 +1,428 @@
++//! Bus-level MPRIS scenarios against a private `dbus-daemon` and fake players.
++//!
++//! The test never touches the host session bus: it starts its own daemon on a
++//! temporary socket, binds the monitor to that explicit address, and serves fake
++//! `org.mpris.MediaPlayer2.*` players. It requires `dbus-daemon` on PATH.
++
++use devdeck_core::App;
++use devdeck_core::media::{self, Monitor, NowPlaying};
++use std::{
++    collections::HashMap,
++    os::unix::net::UnixStream,
++    path::{Path, PathBuf},
++    process::{Child, Command, Stdio},
++    sync::{Arc, Mutex},
++    time::{Duration, Instant},
++};
++use zbus::{OwnedObjectPath, OwnedVariant, Variant, connection::Builder, interface};
++
++const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
++const WAIT: Duration = Duration::from_secs(90);
++
++#[derive(Clone)]
++enum ArtistField {
++    Missing,
++    Scalar(String),
++    List(Vec<String>),
++}
++
++#[derive(Clone)]
++struct PlayerData {
++    status: String,
++    metadata_read_fails: bool,
++    title: Option<String>,
++    artist: ArtistField,
++    album: Option<String>,
++    length_us: Option<i64>,
++    track_id: Option<String>,
++}
++
++struct FakePlayer {
++    data: Arc<Mutex<PlayerData>>,
++}
++
++impl FakePlayer {
++    fn new(status: &str, title: &str, artist: &[&str]) -> (Self, Arc<Mutex<PlayerData>>) {
++        let data = Arc::new(Mutex::new(PlayerData {
++            status: status.to_owned(),
++            metadata_read_fails: false,
++            title: Some(title.to_owned()),
++            artist: ArtistField::List(artist.iter().map(|s| (*s).to_owned()).collect()),
++            album: None,
++            length_us: None,
++            track_id: None,
++        }));
++        (
++            Self {
++                data: Arc::clone(&data),
++            },
++            data,
++        )
++    }
++}
++
++#[interface(name = "org.mpris.MediaPlayer2.Player")]
++impl FakePlayer {
++    #[zbus(property)]
++    fn playback_status(&self) -> String {
++        self.data.lock().unwrap().status.clone()
++    }
++
++    #[zbus(property)]
++    fn metadata(&self) -> zbus::fdo::Result<HashMap<String, OwnedVariant>> {
++        let data = self.data.lock().unwrap();
++        if data.metadata_read_fails {
++            return Err(zbus::fdo::Error::Failed(
++                "player disappeared while reading metadata".into(),
++            ));
++        }
++        let mut map = HashMap::new();
++        if let Some(title) = &data.title {
++            map.insert(
++                "xesam:title".to_owned(),
++                OwnedVariant::try_from(Variant::from(title.clone())).unwrap(),
++            );
++        }
++        match &data.artist {
++            ArtistField::Missing => {}
++            ArtistField::Scalar(artist) => {
++                map.insert(
++                    "xesam:artist".to_owned(),
++                    OwnedVariant::try_from(Variant::from(artist.clone())).unwrap(),
++                );
++            }
++            ArtistField::List(artists) => {
++                map.insert(
++                    "xesam:artist".to_owned(),
++                    OwnedVariant::try_from(Variant::from(artists.clone())).unwrap(),
++                );
++            }
++        }
++        if let Some(album) = &data.album {
++            map.insert(
++                "xesam:album".to_owned(),
++                OwnedVariant::try_from(Variant::from(album.clone())).unwrap(),
++            );
++        }
++        if let Some(length_us) = data.length_us {
++            map.insert(
++                "mpris:length".to_owned(),
++                OwnedVariant::try_from(Variant::from(length_us)).unwrap(),
++            );
++        }
++        if let Some(track_id) = &data.track_id {
++            let path = OwnedObjectPath::try_from(track_id.as_str()).unwrap();
++            map.insert(
++                "mpris:trackid".to_owned(),
++                OwnedVariant::try_from(Variant::from(path)).unwrap(),
++            );
++        }
++        Ok(map)
++    }
++}
++
++struct PrivateBus {
++    address: String,
++    socket: PathBuf,
++    child: Option<Child>,
++}
++
++impl PrivateBus {
++    fn pending(dir: &Path) -> Self {
++        let socket = dir.join("bus");
++        let address = format!("unix:path={}", socket.display());
++        Self {
++            address,
++            socket,
++            child: None,
++        }
++    }
++
++    fn wait_for_socket(&mut self) {
++        let deadline = Instant::now() + Duration::from_secs(10);
++        loop {
++            let exited = self
++                .child
++                .as_mut()
++                .and_then(|c| c.try_wait().ok().flatten());
++            if let Some(status) = exited {
++                panic!("private dbus-daemon exited early with {status}");
++            }
++            if self.socket.exists() && UnixStream::connect(&self.socket).is_ok() {
++                return;
++            }
++            assert!(
++                Instant::now() < deadline,
++                "private bus socket never appeared"
++            );
++            std::thread::sleep(Duration::from_millis(20));
++        }
++    }
++
++    fn stop(&mut self) {
++        if let Some(mut child) = self.child.take() {
++            let _ = child.kill();
++            let _ = child.wait();
++        }
++        let _ = std::fs::remove_file(&self.socket);
++    }
++
++    fn restart(&mut self) {
++        let child = Command::new("dbus-daemon")
++            .args(["--session", "--nofork", "--nopidfile", "--address"])
++            .arg(&self.address)
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .spawn()
++            .expect("restart private dbus-daemon");
++        self.child = Some(child);
++        self.wait_for_socket();
++    }
++}
++
++impl Drop for PrivateBus {
++    fn drop(&mut self) {
++        self.stop();
++    }
++}
++
++async fn serve_player(address: &str, bus_name: &str, player: FakePlayer) -> zbus::Connection {
++    Builder::address(address)
++        .name(bus_name)
++        .serve_at(OBJECT_PATH, player)
++        .build()
++        .await
++        .expect("connect fake player")
++}
++
++async fn serve_name_only(address: &str, bus_name: &str) -> zbus::Connection {
++    Builder::address(address)
++        .name(bus_name)
++        .build()
++        .await
++        .expect("connect bare bus name")
++}
++
++/// Polls `read` until `predicate` holds or `WAIT` elapses.
++async fn wait_until(
++    what: &str,
++    read: impl Fn() -> NowPlaying,
++    predicate: impl Fn(&NowPlaying) -> bool,
++) {
++    let deadline = Instant::now() + WAIT;
++    loop {
++        let current = read();
++        if predicate(&current) {
++            return;
++        }
++        assert!(
++            Instant::now() < deadline,
++            "timed out waiting for {what}; last snapshot: {current:?}"
++        );
++        tokio::time::sleep(Duration::from_millis(250)).await;
++    }
++}
++
++async fn wait_for(monitor: &Monitor, what: &str, predicate: impl Fn(&NowPlaying) -> bool) {
++    wait_until(what, || monitor.current(), predicate).await;
++}
++
++async fn wait_for_app(app: &App, what: &str, predicate: impl Fn(&NowPlaying) -> bool) {
++    wait_until(what, || app.now_playing(), predicate).await;
++}
++
++fn track_of(snapshot: &NowPlaying) -> Option<&media::Track> {
++    match snapshot {
++        NowPlaying::Ready { track } => track.as_ref(),
++        NowPlaying::Unavailable => None,
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn mpris_monitor_selects_reconnects_and_reports_absent_bus() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut bus = PrivateBus::pending(dir.path());
++
++    // Startup absent bus: a real connection attempt fails and reports
++    // unavailable, then the monitor connects once the bus starts.
++    let monitor = Monitor::start_at(&bus.address);
++    let deadline = Instant::now() + WAIT;
++    while monitor.failed_connections() == 0 {
++        assert!(
++            Instant::now() < deadline,
++            "no failed connection attempt observed"
++        );
++        tokio::time::sleep(Duration::from_millis(10)).await;
++    }
++    assert_eq!(monitor.current(), NowPlaying::Unavailable);
++
++    bus.restart();
++    wait_for(&monitor, "ready bus with no players", |s| {
++        matches!(s, NowPlaying::Ready { track: None })
++    })
++    .await;
++
++    // Broken or invalid players must not block healthy ones.
++    let _broken = serve_name_only(&bus.address, "org.mpris.MediaPlayer2.broken").await;
++    let (invalid, _) = FakePlayer::new("Seeking", "Ignored", &[]);
++    let _invalid = serve_player(&bus.address, "org.mpris.MediaPlayer2.invalid", invalid).await;
++
++    // Stopped player is shown when nothing is playing or paused, and loses to paused.
++    let (gamma, _) = FakePlayer::new("Stopped", "Stopped song", &["Stopped Artist"]);
++    let stopped = serve_player(&bus.address, "org.mpris.MediaPlayer2.gamma", gamma).await;
++    wait_for(&monitor, "stopped gamma selected", |s| {
++        track_of(s).is_some_and(|t| t.player == "gamma" && t.state == media::PlaybackState::Stopped)
++    })
++    .await;
++
++    let (alpha, _) = FakePlayer::new("Paused", "Paused song", &["", "Alpha Artist"]);
++    let paused = serve_player(&bus.address, "org.mpris.MediaPlayer2.alpha", alpha).await;
++    wait_for(&monitor, "paused alpha over stopped gamma", |s| {
++        track_of(s).is_some_and(|t| t.player == "alpha" && t.state == media::PlaybackState::Paused)
++    })
++    .await;
++    let paused_track = track_of(&monitor.current()).unwrap().clone();
++    assert_eq!(paused_track.artist, "Alpha Artist");
++
++    // A player can vanish after PlaybackStatus succeeds but before Metadata
++    // is read. It must not displace a readable fallback with empty metadata.
++    let (vanishing_player, vanishing_data) =
++        FakePlayer::new("Playing", "Should not publish", &["Vanishing Artist"]);
++    let _vanishing = serve_player(
++        &bus.address,
++        "org.mpris.MediaPlayer2.vanishing",
++        vanishing_player,
++    )
++    .await;
++    wait_for(&monitor, "vanishing player selected", |s| {
++        track_of(s).is_some_and(|t| t.player == "vanishing")
++    })
++    .await;
++    vanishing_data.lock().unwrap().metadata_read_fails = true;
++    wait_for(
++        &monitor,
++        "healthy fallback after metadata read failure",
++        |s| track_of(s).is_some_and(|t| t.player == "alpha" && t.title == "Paused song"),
++    )
++    .await;
++
++    // Multiple playing sources: beta beats zeta by bus name, and beats paused alpha.
++    let (zeta_player, zeta_data) = FakePlayer::new("Playing", "Zeta song", &["Zeta Artist"]);
++    {
++        let mut zeta = zeta_data.lock().unwrap();
++        zeta.album = Some("Night Drive".into());
++        zeta.length_us = Some(215_000_000);
++        zeta.track_id = Some("/org/mpris/MediaPlayer2/track/1".into());
++    }
++    let p_zeta = serve_player(&bus.address, "org.mpris.MediaPlayer2.zeta", zeta_player).await;
++    let (beta_player, beta_data) = FakePlayer::new(
++        "Playing",
++        "Hostile\u{202E}\u{1b}[2J Title\n",
++        &["Beta\u{7} Artist", "", "Second"],
++    );
++    let p_beta = serve_player(&bus.address, "org.mpris.MediaPlayer2.beta", beta_player).await;
++
++    wait_for(&monitor, "playing beta selected", |s| {
++        track_of(s).is_some_and(|t| t.player == "beta" && t.state == media::PlaybackState::Playing)
++    })
++    .await;
++    let track = track_of(&monitor.current()).cloned().unwrap();
++    assert_eq!(track.title, "Hostile[2J Title");
++    assert_eq!(track.artist, "Beta Artist, Second");
++
++    // Live state transition and metadata update on existing player connections.
++    beta_data.lock().unwrap().status = "Paused".into();
++    wait_for(&monitor, "playing zeta after beta pauses", |s| {
++        track_of(s).is_some_and(|t| t.player == "zeta" && t.title == "Zeta song")
++    })
++    .await;
++
++    {
++        let mut zeta = zeta_data.lock().unwrap();
++        zeta.title = Some("Zeta\tUpdated".into());
++        zeta.artist = ArtistField::List(vec!["New Artist".into()]);
++    }
++    wait_for(&monitor, "zeta metadata updated", |s| {
++        track_of(s).is_some_and(|t| {
++            t.player == "zeta" && t.title == "Zeta Updated" && t.artist == "New Artist"
++        })
++    })
++    .await;
++
++    // Disappearing players: dropping zeta leaves paused alpha and beta (alpha wins), then none.
++    drop(p_zeta);
++    wait_for(
++        &monitor,
++        "paused alpha over paused beta after zeta disappears",
++        |s| {
++            track_of(s)
++                .is_some_and(|t| t.player == "alpha" && t.state == media::PlaybackState::Paused)
++        },
++    )
++    .await;
++
++    drop(p_beta);
++    drop(paused);
++    drop(stopped);
++    wait_for(&monitor, "no active players after all disappear", |s| {
++        matches!(s, NowPlaying::Ready { track: None })
++    })
++    .await;
++
++    // Absent bus: stopping the daemon must surface as unavailable.
++    bus.stop();
++    wait_for(&monitor, "unavailable after the bus stops", |s| {
++        *s == NowPlaying::Unavailable
++    })
++    .await;
++
++    // Reconnect: restarting the daemon at the same address restores the
++    // snapshot without restarting the monitor.
++    bus.restart();
++    let (alpha_again, alpha_again_data) = FakePlayer::new("Playing", "Back again", &["", "  "]);
++    let _alpha = serve_player(&bus.address, "org.mpris.MediaPlayer2.alpha", alpha_again).await;
++    wait_for(&monitor, "reconnected alpha", |s| {
++        track_of(s).is_some_and(|t| t.player == "alpha" && t.title == "Back again")
++    })
++    .await;
++    let reconnected = track_of(&monitor.current()).unwrap().clone();
++    assert_eq!(reconnected.artist, "");
++
++    // Scalar artist and missing metadata fields over D-Bus.
++    {
++        let mut alpha = alpha_again_data.lock().unwrap();
++        alpha.title = None;
++        alpha.artist = ArtistField::Scalar("Solo\tArtist".into());
++    }
++    wait_for(&monitor, "scalar artist with missing title", |s| {
++        track_of(s)
++            .is_some_and(|t| t.player == "alpha" && t.title.is_empty() && t.artist == "Solo Artist")
++    })
++    .await;
++
++    {
++        let mut alpha = alpha_again_data.lock().unwrap();
++        alpha.artist = ArtistField::Missing;
++        alpha.title = Some("Back again".into());
++    }
++    wait_for(&monitor, "missing artist restores Back again", |s| {
++        track_of(s)
++            .is_some_and(|t| t.player == "alpha" && t.title == "Back again" && t.artist.is_empty())
++    })
++    .await;
++
++    // App integration: App::open exposes the same MPRIS snapshot through now_playing().
++    let app_dir = tempfile::tempdir().unwrap();
++    let app = App::open_with_media(app_dir.path(), Monitor::start_at(&bus.address))
++        .await
++        .unwrap();
++    wait_for_app(&app, "app reads reconnected alpha", |s| {
++        track_of(s).is_some_and(|t| t.player == "alpha" && t.title == "Back again")
++    })
++    .await;
++    app.shutdown().await.unwrap();
++    drop(app);
++
++    monitor.stop();
++    drop(monitor);
++}
+diff --git a/docs/development/application-shell.md b/docs/development/application-shell.md
+index db7a810..96b2959 100644
+--- a/docs/development/application-shell.md
++++ b/docs/development/application-shell.md
+@@ -2,7 +2,7 @@
+ 
+ TASK-011 adds Overview, Terminal, Projects, Focus, Agents, and Settings. Overview and Terminal share the existing session list and terminal view. Navigating away hides the active terminal while preserving its selection and output. Tab and Enter operate shell navigation. The skip link and view changes focus the destination heading. Ctrl+F6 returns focus from xterm input to the terminal toolbar.
+ 
+-Settings stores the selected appearance in WebView local storage as `devdeck.theme`. System follows the OS color scheme. The terminal console uses its own dark palette and follows the OS reduced-motion preference for cursor blinking. The Overview uses terminal list results for its live count and distinguishes loading, an empty list, and list errors. Browser preview shows the terminal service as unavailable. Projects, Focus, Agents, and Now playing show unavailable states until their integrations are implemented.
++Settings stores the selected appearance in WebView local storage as `devdeck.theme`. System follows the OS color scheme. The terminal console uses its own dark palette and follows the OS reduced-motion preference for cursor blinking. The Overview uses terminal list results for its live count and distinguishes loading, an empty list, and list errors. Browser preview shows the terminal service as unavailable. Projects, Focus, and Agents show unavailable states until their integrations are implemented. Now playing reads MPRIS through the Rust backend (see [now-playing.md](now-playing.md)) and shows unavailable in browser preview.
+ 
+ ## Verification
+ 
+diff --git a/docs/development/mpris.md b/docs/development/mpris.md
+new file mode 100644
+index 0000000..29a0b31
+--- /dev/null
++++ b/docs/development/mpris.md
+@@ -0,0 +1,28 @@
++# Now playing (MPRIS)
++
++TASK-017 adds a read-only MPRIS monitor in `crates/app-core/src/media.rs`, exposed to the desktop as the `media_now_playing` command.
++
++- Scans all sorted non-empty `org.mpris.MediaPlayer2.*` names on the session bus and reads `PlaybackStatus` and `Metadata` (`xesam:title`, `xesam:artist`) through a `JoinSet`, with at most eight active player reads. It sends no playback commands.
++- Uses bounded timeouts (`BUS_TIMEOUT` 5 s for connecting and listing names, `PLAYER_TIMEOUT` 2 s per player) so an unresponsive player does not block healthy players or hang polling.
++- Selects one player: Playing before Paused before Stopped, ties broken by ascending bus name.
++- Bounds metadata processing: each string scans at most 4,096 input characters and emits at most 200 characters; artist arrays inspect at most 64 elements. Control, bidirectional-override/mark (`\u{061C}`, `\u{200E}`, `\u{200F}`, `\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`), and zero-width invisible format (`\u{200B}`, `\u{FEFF}`) characters are removed; whitespace is collapsed. Artist values are sanitized and filtered before joining with `", "` (bounded by the 200-character output limit, with a scalar string fallback), and the player label is taken from the bus name suffix.
++- Absent or failing session bus: reported as `unavailable`. Reconnects use backoff from 2 s, doubling to a 60 s cap. A poll every 2 s runs while the bus is readable.
++- Browser preview reports `unavailable` without calling Tauri.
++
++Not persisted; no metadata is written to SQLite.
++
++## Verification
++
++- `cargo test -p devdeck-core media`: selection across Playing/Paused/Stopped and bus-name ties, inclusion of players after the former 64-name cutoff, disappearing players, empty metadata preservation, control/bidi/invisible-format sanitization, trimmed and oversized text/artist bounding, player label stripping/sanitization, per-artist filtering and scalar fallback, playback-state parsing, backoff bounds, and the absent-bus path (14 unit tests).
++- `cargo test -p devdeck-core --test media_bus`: starts a private `dbus-daemon` on a temporary socket (never the host bus) and serves fake MPRIS players. Covers startup with an absent bus followed by automatic connection, isolation from broken/invalid-status players, failed metadata reads after valid playback status falling back to a healthy source, `Stopped` < `Paused` < `Playing` priority, bus-name tie breaking, mixed metadata variants (`xesam:album`, `mpris:length`, `mpris:trackid`), hostile metadata sanitization, empty-artist filtering, scalar `xesam:artist` and missing metadata fields, live playback-status and metadata updates, disappearing players, stopped bus reporting `unavailable`, reconnect after bus restart, and `App::open` + `App::now_playing()` + `App::shutdown()` integration.
++- `cargo run -p devdeck-core --example mpris_probe`: standalone read-only probe against the active session bus. Start a player and begin playback before running it, then change tracks (or playback state) after its first track snapshot. It prints changed snapshots and exits successfully only after observing a distinct later track snapshot; it fails after 120 seconds by default. Pass a number of seconds to set a different timeout. The probe does not control the player.
++- Real-player/native acceptance must be recorded on a Fedora desktop runner: capture the probe output showing the initial track and subsequent changed snapshot, and the native desktop build or smoke-test result. Fake-player tests do not substitute for this check.
++- `apps/desktop/tests/media.spec.ts`: Playwright browser tests covering loading, active track metadata, empty/`Untitled`/`Unknown artist`/`Unknown player` fallbacks, unavailable bus, IPC error and recovery, polling continuity across navigation, narrow-viewport wrapping, and literal text rendering.
++
++Fake-player note: D-Bus strings cannot contain NUL bytes. A player that sends one drops its own connection, so the fixture omits NUL; control and bidi characters are still exercised and sanitized.
++
++## Fedora real-player check (2026-12-08)
++
++On the Fedora desktop session, Elisa exposed `org.mpris.MediaPlayer2.elisa` on the user bus. It opened two synthetic four-second WAV files named `devdeck-test-1.wav` and `devdeck-test-2.wav`. `busctl --user get-property` reported `Playing` and the first file's `xesam:title`. The read-only `cargo run -p devdeck-core --locked --offline --example mpris_probe -- 90` reported an initial `Ready` snapshot for the first file. After `busctl --user call org.mpris.MediaPlayer2.elisa /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next`, it reported a distinct `Ready` snapshot for the second file, printed `Real-player check passed: a subsequent track snapshot changed.`, and exited zero. The player supplied real MPRIS messages; the audio files contained synthetic samples.
++
++`cargo check -p devdeck-desktop --locked --offline --jobs 2` also exited zero on the same Fedora desktop. This is a native build check, not a manual WebView smoke test.
+diff --git a/docs/development/now-playing.md b/docs/development/now-playing.md
+new file mode 100644
+index 0000000..01b9dc7
+--- /dev/null
++++ b/docs/development/now-playing.md
+@@ -0,0 +1,8 @@
++# Now playing UI and IPC notes
++
++TASK-017 exposes read-only MPRIS playback state from `crates/app-core/src/media.rs` to the Overview dashboard. See [the MPRIS integration notes](mpris.md) for backend selection, sanitization, reconnect backoff, and verification details.
++
++- **Tauri command**: `media_now_playing` in `apps/desktop/src-tauri/src/main.rs` returns the latest `devdeck_core::media::NowPlaying` snapshot without blocking on D-Bus I/O.
++- **Frontend IPC**: `mediaApi.nowPlaying()` in `apps/desktop/src/terminal-api.ts` invokes `media_now_playing` in Tauri and returns `{ kind: 'unavailable' }` in browser previews.
++- **Dashboard card**: `useNowPlaying` and `NowPlayingBody` in `apps/desktop/src/shell.tsx` poll every 2 s, clean up the timer on unmount, render distinct loading, unavailable, empty (`No active player`), error, and track states, and fall back to `Untitled`, `Unknown artist`, and `Unknown player` for empty sanitized fields.
++- **Tests**: covered by `apps/desktop/tests/media.spec.ts`, `crates/app-core/src/media.rs` (13 unit tests), `crates/app-core/tests/media_bus.rs`, and `crates/app-core/examples/mpris_probe.rs`.

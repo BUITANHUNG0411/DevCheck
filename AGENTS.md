@@ -73,14 +73,25 @@ Check the tree before referencing additional files or APIs. Place new work in an
 ## 12. Git and Branching Rules
 
 - Inspect the current branch, status and relevant diffs before editing. Protect existing staged, unstaged and untracked work. Use the assigned branch or worktree and coordinate concurrent edits to shared files.
-- Keep changes limited to the assignment. Review the final diff and untracked additions. Commit or push only within authorized scope.
+- Keep changes limited to the assignment. Review the final diff and untracked additions. Commit and push follow §17.
 - Require explicit authorization before destructive Git actions, including hard resets, cleaning untracked files, discarding changes, rewriting shared history, and force-pushing.
 
 ## 13. AI Agent Collaboration Rules
 
-- Codex leads planning, task allocation, review and integration within the user's authorization. Antigravity is a prospective Coding Worker for bounded assignments when delegation is authorized.
-- A handoff must identify the base, owned scope, exclusions, acceptance criteria and expected verification. Include the root `AGENTS.md` in the handoff or direct the worker to read it, and require acknowledgment.
-- Workers inspect the relevant code, report blockers and seek direction before expanding scope or altering shared interfaces. Assign disjoint write scopes for parallel tasks. The Tech Lead verifies the diff and evidence before integration.
+- Role allowlist (fail-closed; a provider/role pair absent here is denied):
+
+  | Agent | Role | Default model and effort |
+  | --- | --- | --- |
+  | **Claude Code (Opus)** | Tech Lead, architect, supervisor, planner, recovery and integration authority, final acceptance. May edit code, tests, harness, configuration and instructions directly when a change is small, deterministic or faster than delegation; otherwise delegates. | Opus, medium |
+  | **Codex CLI** | Primary coding worker (`edit`, scoped write) and primary independent reviewer (`review`, read-only). Also root cause analysis and security review. | Edit: `gpt-6-luna`, medium (`gpt-6.2-sol`, medium for complex work). Review: `gpt-6.2-sol`, medium; high for security-sensitive changes or root cause analysis that medium did not resolve. |
+  | **Claude Haiku** | Fallback coding worker when Codex quota exhaustion is confirmed. Receives a concise, bounded task specification; never repository-wide discovery or architecture. | Haiku, medium if supported |
+  | **Fresh Claude Opus** | Fallback independent reviewer when Codex cannot review. Read-only; receives the diff, requirements and evidence, not the implementation conversation. | Opus, medium |
+
+- Separation of duties. Implementation and review are always separate, fresh invocations. A review invocation is read-only, enforced by the harness or OS, never by prompt text alone; it reports findings with evidence, impact and remediation and never applies a fix. A coding invocation writes only within the task's approved paths and never changes acceptance criteria, gates or security policy. No agent accepts its own work, and Claude's own direct changes need independent review when they touch security boundaries, IPC, persisted data, process control or the harness.
+- Fallback requires classified evidence. Classify a provider failure from its final result before acting: context exhaustion (compact or start a fresh session and resume the candidate), confirmed subscription quota exhaustion (preserve the partial diff and attempts, then hand the remaining work to the fallback), transient network/provider failure (bounded retry with backoff), authentication failure (escalate if a login is needed), implementation failure (diagnose and fix; never switch provider to hide it). Arbitrary output text never grants fallback write access. Never move to paid API billing, extra usage or another account.
+- The runner (`tools/devdeck_harness/`) runs Codex only. When Codex is unavailable it preserves the work, refunds the attempt and stops; the supervisor performs any fallback outside the runner.
+- `ATTEMPTS` is a maximum of 6 implementation failures per task. Infrastructure, provider, review and interrupted-execution failures do not spend it. Repeated identical failures or an expired no-progress deadline pause a task for a materially different recovery strategy. A missing reviewer preserves the candidate in review wait; it never marks a task `DONE`. Independent review never substitutes for deterministic build, test, lint and format checks.
+- A handoff states the task ID, relevant requirement, exact write scope, existing candidate and prior findings, required checks, expected output, permission boundaries and stop conditions, and directs the worker to read this file. Assign disjoint write scopes to concurrent workers. Workers report blockers instead of expanding scope or altering shared interfaces. The Tech Lead verifies the actual diff and evidence before integration.
 
 ## 14. Security and Safety Rules
 
@@ -103,3 +114,24 @@ Report these items in order. Use `None` where an item has no entries.
 3. **Verification** — exact commands or manual checks, observed results, and any skipped or blocked checks with reasons.
 4. **Decisions and open issues** — assumptions, deviations, dependencies and decisions needed from the task owner.
 5. **Git state** — branch or worktree, diff summary, and commit reference if one was created.
+
+## 17. Public Development and Automatic GitHub Synchronization
+
+This section is the single canonical source for publishing and synchronization. Other files reference it and do not restate it. The owner granted this standing authorization on 2026-12-08. For repository synchronization, it replaces the "push, and publication" exclusion in `docs/MASTER_PLAN.md` §5; that file stays unedited because it is digest-protected. Shipped-product behaviour is unchanged: DevDeck itself never commits or pushes.
+
+- **Public by default.** The repository `github.com/BUITANHUNG0411/DevCheck` is public. Source code, plans, the task register, instructions, rules, skills, harness, quality gates, tests, candidate patches, review findings, sanitized diagnostics and journal timelines, attempt history, handoffs, executive context and decision history may all be published. Do not treat project material as confidential because work is in progress.
+- **Standing authorization.** Agents with Git write access (Claude Code as Tech Lead) commit and push without asking first, within this section. Do not ask the owner about routine commits, pushes or repository visibility.
+- **Secrets by exception.** Never commit or push credentials or private data: `.env` files with real values (`.env.example` with placeholders is allowed), API keys, access and refresh tokens, OAuth or authentication JSON, cookies, session data, SSH or other private keys, passwords, personal information unrelated to the project, raw user configuration containing secrets, or data from other projects. Exclude build caches, `node_modules`, `target`, temporary and generated artifacts for hygiene. `.gitignore` does not protect files already tracked or in history.
+- **Scan before pushing.** Before the first push of a branch, scan every commit and object it will upload. Before later pushes, scan staged changes and unpushed commits. If a secret is found: drop it from the commit or snapshot, keep the local data and credentials intact, never echo it in logs or reports, and push the remaining safe content.
+- **Checkpoints.** Commit and push at meaningful checkpoints only, never per command or per file:
+  - A. Task accepted (review ACCEPT, gates PASS, integrated): register updated, then push the development branch.
+  - B. Task BLOCKED and escalated: preserve the latest viable candidate, update handoff, executive context and evidence, then push the executive-review branch.
+  - C. Before a major compaction or a fresh session, if significant state is unsynced.
+  - D. Approved architecture, rule or plan changes.
+  - E. Before an executive decision request: `EXECUTIVE_CONTEXT.md` and `CURRENT_DECISION_REQUEST.md` cite exact branches and commits, and the snapshot is pushed.
+  - F. Controlled session end: verify state, update handoff, preserve unfinished candidates, sync.
+- **Branch ownership.** Keep the existing development and runner branches. `devdeck/executive-review` holds executive context, decision requests, unaccepted candidate patches, review evidence, BLOCKED analysis and session checkpoints. Mark unaccepted candidates clearly and never merge them into a development branch. Never commit the owner's own uncommitted changes without authorization.
+- **Git safety still applies.** No force push, destructive reset, or rewriting published history. Never lose journal evidence or attempt history. Leave the default branch unchanged unless necessary.
+- **Push failures.** Read the actual error, check the remote and branch state, recover non-fast-forward cases safely (fetch and fast-forward or merge; never force), retry a bounded number of times, keep local commits, and record a pending sync in the handoff. A temporary GitHub or network outage never stops otherwise safe local development; retry at the next checkpoint. Ask the owner only when authentication or new credentials are needed, or when no safe sync path remains.
+- **Authority of state.** The local repository and the runner journal remain the authoritative execution state. GitHub is the synchronized copy of code and development knowledge. A successful push does not mean Claude Web or any other consumer has refreshed its context; use that consumer's supported sync mechanism.
+

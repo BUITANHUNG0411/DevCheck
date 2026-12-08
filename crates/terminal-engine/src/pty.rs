@@ -1,27 +1,212 @@
-use super::{Command, Entry, Launch, Operation, SessionState};
-use anyhow::{Context, Result, bail};
+use super::{Command, Entry, Launch, Operation, ScopeManager, SessionState};
+use anyhow::{Context, Result, bail, ensure};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    process::{Command as Process, Stdio},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 
-pub(super) fn run(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) {
-    if let Err(error) = supervise(entry, launch, commands) {
+const INPUT_LIMIT: usize = 256 * 1024;
+const INPUT_FRAME_LIMIT: usize = 64;
+
+struct InputFrame {
+    bytes: Vec<u8>,
+    written: usize,
+    result: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Default)]
+struct PendingInput {
+    frames: VecDeque<InputFrame>,
+    bytes: usize,
+}
+
+impl PendingInput {
+    fn enqueue(&mut self, bytes: Vec<u8>, result: oneshot::Sender<Result<()>>) {
+        if self.bytes + bytes.len() > INPUT_LIMIT || self.frames.len() == INPUT_FRAME_LIMIT {
+            let error = anyhow::anyhow!("Terminal input is busy; 0 bytes written");
+            let _ = result.send(Err(error));
+            return;
+        }
+        self.bytes += bytes.len();
+        self.frames.push_back(InputFrame {
+            bytes,
+            written: 0,
+            result,
+        });
+    }
+
+    fn flush(&mut self, writer: &mut impl Write) -> io::Result<()> {
+        while let Some(frame) = self.frames.front_mut() {
+            if frame.written < frame.bytes.len() {
+                match writer.write(&frame.bytes[frame.written..]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(count) => frame.written += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+            if frame.written == frame.bytes.len() {
+                let frame = self.frames.pop_front().unwrap();
+                self.bytes -= frame.bytes.len();
+                let _ = frame.result.send(Ok(()));
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, reason: &str) {
+        for frame in self.frames.drain(..) {
+            let _ = frame.result.send(Err(anyhow::anyhow!(
+                "{reason}; wrote {} of {} bytes to the PTY",
+                frame.written,
+                frame.bytes.len()
+            )));
+        }
+        self.bytes = 0;
+    }
+}
+
+pub(super) fn run(
+    entry: &Arc<Entry>,
+    launch: &Launch,
+    manager: &ScopeManager,
+    commands: &Receiver<Command>,
+) {
+    let mut input = PendingInput::default();
+    let result = supervise(entry, launch, manager, commands, &mut input);
+    input.fail("Terminal closed before input delivery");
+    if let Err(error) = result {
         let state = entry.state.lock().unwrap().session.state;
         let next = if state == SessionState::Starting {
             SessionState::Failed
         } else {
             SessionState::Lost
         };
+        let unit = scope_unit(entry);
+        reap_scope(manager, &unit);
         tracing::warn!(?next, "Terminal supervisor failed");
         let _ = entry.transition(next, |session| session.error = Some(error.to_string()));
     }
 }
 
-fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Result<()> {
-    let pair = native_pty_system().openpty(size(80, 24)).context("Open PTY")?;
+/// Name of the transient systemd user scope that owns this session's process tree.
+fn scope_unit(entry: &Entry) -> String {
+    format!("devdeck-{}.scope", entry.state.lock().unwrap().session.id)
+}
+
+/// Refuses to launch unless the systemd user manager is reachable, so no process runs uncontained.
+fn require_user_manager(manager: &ScopeManager) -> Result<()> {
+    let output = Process::new(&manager.ctl)
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Start systemd user manager check; refusing to launch uncontained")?;
+    ensure_success(
+        output,
+        "systemd user manager is unavailable; refusing to launch uncontained",
+    )
+}
+
+fn ensure_success(output: std::process::Output, context: &str) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    bail!("{context}: {}", detail.trim())
+}
+
+/// Waits until systemd reports the session scope active, proving scope assignment before use.
+fn wait_for_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let active = Process::new(&manager.ctl)
+            .args(["--user", "is-active", "--quiet", unit])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("Check terminal scope")?
+            .success();
+        if active {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "systemd did not activate the terminal scope {unit}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sends a signal to every process in the session scope through systemd.
+/// A scope that is not loaded holds no processes, so there is nothing to signal.
+fn scope_kill(manager: &ScopeManager, unit: &str, signal: &str) -> Result<()> {
+    let output = Process::new(&manager.ctl)
+        .args([
+            "--user",
+            "kill",
+            "--kill-whom=all",
+            "--signal",
+            signal,
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Signal terminal scope")?;
+    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not loaded") {
+        return Ok(());
+    }
+    ensure_success(output, "Signal terminal scope")
+}
+
+/// Stops the scope and waits for systemd to remove it, so descendants cannot outlive the session.
+fn reap_scope(manager: &ScopeManager, unit: &str) {
+    let _ = Process::new(&manager.ctl)
+        .args([
+            "--user",
+            "kill",
+            "--kill-whom=all",
+            "--signal",
+            "SIGKILL",
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Process::new(&manager.ctl)
+        .args(["--user", "stop", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn supervise(
+    entry: &Arc<Entry>,
+    launch: &Launch,
+    manager: &ScopeManager,
+    commands: &Receiver<Command>,
+    input: &mut PendingInput,
+) -> Result<()> {
+    require_user_manager(manager)?;
+    let unit = scope_unit(entry);
+    let pair = native_pty_system()
+        .openpty(size(80, 24))
+        .context("Open PTY")?;
     let fd = pair.master.as_raw_fd().context("Get PTY descriptor")?;
     // The PTY master owns this fd for the duration of the supervisor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -30,81 +215,109 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
     }
     let mut reader = pair.master.try_clone_reader().context("Open PTY reader")?;
     let mut writer = pair.master.take_writer().context("Open PTY writer")?;
-    let mut builder = CommandBuilder::new(&launch.executable);
+    // systemd-run stays in the foreground as the PTY's job, so the scope keeps the controlling terminal.
+    let mut builder = CommandBuilder::new(&manager.run);
     builder.cwd(&launch.cwd);
+    builder.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        &format!("--unit={}", unit.trim_end_matches(".scope")),
+        "--",
+    ]);
+    builder.arg(&launch.executable);
     builder.args(&launch.args);
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
-    let mut child = pair.slave.spawn_command(builder).context("Launch terminal executable")?;
+    let mut child = pair
+        .slave
+        .spawn_command(builder)
+        .context("Launch terminal executable")?;
     drop(pair.slave);
     let pid = child.process_id();
-    let group = pair.master.process_group_leader().filter(|group| *group > 0);
+    if let Err(error) = wait_for_scope(manager, &unit) {
+        let _ = child.kill();
+        return Err(error);
+    }
+    let group = pair
+        .master
+        .process_group_leader()
+        .filter(|group| *group > 0);
     entry.transition(SessionState::Running, |session| {
         session.pid = pid;
         session.process_group = group;
     })?;
 
-    let mut stopping = None;
+    let mut stopping: Option<Instant> = None;
     let mut output = [0; 8192];
     let mut eof = false;
-    let mut input = None::<(Vec<u8>, usize)>;
     loop {
-        let readable = if eof { false } else { drain(entry, &mut reader, &mut output, &mut eof)? };
+        let readable = if eof {
+            false
+        } else {
+            drain(entry, &mut reader, &mut output, &mut eof)?
+        };
         if let Some(exit) = child.try_wait().context("Check PTY child status")? {
+            input.fail("Terminal exited before input delivery");
             // The child may have written its final bytes between the read and wait calls.
-            for _ in 0..8 {
+            for _ in 0..64 {
                 if !drain(entry, &mut reader, &mut output, &mut eof)? {
                     break;
                 }
             }
-            return finish(entry, exit, stopping.is_some());
+            return finish(entry, manager, &unit, exit, stopping.is_some());
         }
-        if let Some(deadline) = stopping {
-            if Instant::now() >= deadline {
-                force_stop(child.as_mut())?;
-                stopping = Some(Instant::now() + Duration::from_secs(2));
-            }
+        if let Some(deadline) = stopping
+            && Instant::now() >= deadline
+        {
+            force_stop(child.as_mut(), manager, &unit)?;
+            stopping = Some(Instant::now() + Duration::from_secs(2));
         }
-        if let Some((bytes, written)) = &mut input {
-            match writer.write(&bytes[*written..]) {
-                Ok(count) => {
-                    *written += count;
-                    if *written == bytes.len() {
-                        input = None;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => input = None,
-                Err(error) => return Err(error).context("Write terminal input"),
+        if eof {
+            input.fail("Terminal closed before input delivery");
+        } else if let Err(error) = input.flush(&mut writer) {
+            if error.raw_os_error() == Some(libc::EIO) {
+                input.fail("Terminal closed before input delivery");
+            } else {
+                input.fail("Write terminal input failed");
+                return Err(error).context("Write terminal input");
             }
         }
 
-        let wait = if readable { Duration::ZERO } else { Duration::from_millis(12) };
+        let wait = if readable {
+            Duration::ZERO
+        } else if input.frames.is_empty() {
+            Duration::from_millis(12)
+        } else {
+            // Retry pending writes promptly so large pastes are not paced at one write per timeout.
+            Duration::from_millis(1)
+        };
         let command = match commands.recv_timeout(wait) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                force_stop(child.as_mut())?;
-                return finish(entry, child.wait()?, stopping.is_some());
+                force_stop(child.as_mut(), manager, &unit)?;
+                return finish(entry, manager, &unit, child.wait()?, stopping.is_some());
             }
         };
         let result = match command.operation {
             Operation::Stop if stopping.is_some() => Ok(()),
             Operation::Stop => {
-                let result = hangup(pid);
+                let result = scope_kill(manager, &unit, "SIGHUP");
                 if result.is_ok() {
                     entry.transition(SessionState::Terminating, |_| {})?;
                     stopping = Some(Instant::now() + Duration::from_millis(800));
+                    input.fail("Terminal is closing");
                 }
                 result
             }
             _ if stopping.is_some() => Err(anyhow::anyhow!("Terminal is closing")),
-            Operation::Input(_) if input.is_some() => Err(anyhow::anyhow!("Terminal input is busy")),
+            Operation::Input(_) if eof => Err(anyhow::anyhow!("Terminal input is closed")),
             Operation::Input(bytes) => {
                 entry.state.lock().unwrap().session.last_activity = super::now();
-                input = Some((bytes, 0));
-                Ok(())
+                input.enqueue(bytes, command.result);
+                continue;
             }
             Operation::Resize(cols, rows) => pair.master.resize(size(cols, rows)),
         };
@@ -113,38 +326,40 @@ fn supervise(entry: &Entry, launch: &Launch, commands: &Receiver<Command>) -> Re
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
-    PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
 }
 
 fn drain(entry: &Entry, reader: &mut impl Read, output: &mut [u8], eof: &mut bool) -> Result<bool> {
     for _ in 0..8 {
         match reader.read(output) {
-            Ok(0) => { *eof = true; return Ok(false); }
+            Ok(0) => {
+                *eof = true;
+                return Ok(false);
+            }
             Ok(count) => entry.append(&output[..count]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => { *eof = true; return Ok(false); }
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                *eof = true;
+                return Ok(false);
+            }
             Err(error) => return Err(error).context("Read PTY output"),
         }
     }
     Ok(true)
 }
 
-fn hangup(pid: Option<u32>) -> Result<()> {
-    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0) else {
-        bail!("The terminal child has no usable process ID");
-    };
-    // The supervisor still owns this unreaped child. An unreaped PID cannot be reused.
-    if unsafe { libc::kill(pid, libc::SIGHUP) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error).context("Send hangup to terminal");
-        }
-    }
-    Ok(())
-}
-
-fn force_stop(child: &mut (dyn Child + Send + Sync)) -> Result<()> {
+fn force_stop(
+    child: &mut (dyn Child + Send + Sync),
+    manager: &ScopeManager,
+    unit: &str,
+) -> Result<()> {
+    scope_kill(manager, unit, "SIGKILL")?;
     if let Err(error) = child.kill()
         && error.raw_os_error() != Some(libc::ESRCH)
     {
@@ -153,10 +368,138 @@ fn force_stop(child: &mut (dyn Child + Send + Sync)) -> Result<()> {
     Ok(())
 }
 
-fn finish(entry: &Entry, exit: ExitStatus, stopped: bool) -> Result<()> {
-    let next = if stopped { SessionState::Terminated } else { SessionState::Exited };
+fn finish(
+    entry: &Arc<Entry>,
+    manager: &ScopeManager,
+    unit: &str,
+    exit: ExitStatus,
+    stopped: bool,
+) -> Result<()> {
+    // Reap before publishing the final state so no scope descendant survives a finished session.
+    reap_scope(manager, unit);
+    let next = if stopped {
+        SessionState::Terminated
+    } else {
+        SessionState::Exited
+    };
     entry.transition(next, |session| {
         session.exit_signal = exit.signal().map(str::to_owned);
         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LimitedWriter {
+        remaining: usize,
+        output: Vec<u8>,
+    }
+
+    impl Write for LimitedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = bytes.len().min(self.remaining);
+            if count == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.output.extend_from_slice(&bytes[..count]);
+            self.remaining -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_writes_defer_acknowledgement_and_preserve_order() {
+        let mut input = PendingInput::default();
+        let mut writer = LimitedWriter {
+            remaining: 2,
+            output: Vec::new(),
+        };
+        let (first, mut first_result) = oneshot::channel();
+        input.enqueue(b"first".to_vec(), first);
+        input.flush(&mut writer).unwrap();
+        assert_eq!(writer.output, b"fi");
+        assert!(matches!(
+            first_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let (second, mut second_result) = oneshot::channel();
+        input.enqueue(b"second".to_vec(), second);
+        writer.remaining = 4;
+        input.flush(&mut writer).unwrap();
+        first_result.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            second_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(writer.output, b"firsts");
+
+        writer.remaining = 5;
+        input.flush(&mut writer).unwrap();
+        second_result.try_recv().unwrap().unwrap();
+        assert_eq!(writer.output, b"firstsecond");
+    }
+
+    #[test]
+    fn closing_reports_partial_and_undelivered_frames() {
+        let mut input = PendingInput::default();
+        let (first, mut first_result) = oneshot::channel();
+        let (second, mut second_result) = oneshot::channel();
+        input.enqueue(b"first".to_vec(), first);
+        input.enqueue(b"second".to_vec(), second);
+        input
+            .flush(&mut LimitedWriter {
+                remaining: 2,
+                output: Vec::new(),
+            })
+            .unwrap();
+        input.fail("Terminal is closing");
+
+        let first_error = first_result.try_recv().unwrap().unwrap_err();
+        let second_error = second_result.try_recv().unwrap().unwrap_err();
+        assert!(first_error.to_string().contains("wrote 2 of 5 bytes"));
+        assert!(second_error.to_string().contains("wrote 0 of 6 bytes"));
+    }
+
+    #[test]
+    fn deferred_input_is_bounded() {
+        let mut input = PendingInput::default();
+        for _ in 0..4 {
+            let (result, mut ack) = oneshot::channel();
+            input.enqueue(vec![0; 64 * 1024], result);
+            assert!(matches!(
+                ack.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let (overflow, mut ack) = oneshot::channel();
+        input.enqueue(vec![0], overflow);
+        let error = ack.try_recv().unwrap().unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        assert_eq!(input.frames.len(), 4);
+    }
+
+    #[test]
+    fn frame_count_limit_rejects_excess_frames_as_busy() {
+        let mut input = PendingInput::default();
+        for _ in 0..INPUT_FRAME_LIMIT {
+            let (result, mut ack) = oneshot::channel();
+            input.enqueue(vec![b'x'], result);
+            assert!(matches!(
+                ack.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let (overflow, mut ack) = oneshot::channel();
+        input.enqueue(vec![b'y'], overflow);
+        let error = ack.try_recv().unwrap().unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        assert_eq!(input.frames.len(), INPUT_FRAME_LIMIT);
+    }
 }

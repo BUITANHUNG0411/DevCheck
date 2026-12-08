@@ -7,10 +7,16 @@ async fn persists_a_real_exit_and_prevents_dual_ownership() {
     let app = App::open(root.path()).await.unwrap();
     assert!(App::open(root.path()).await.is_err());
     let session = app
-        .launch("saved", Launch::shell(root.path().to_owned(), "/bin/sh".into()))
+        .launch(
+            "saved",
+            Launch::shell(root.path().to_owned(), "/bin/sh".into()),
+        )
         .await
         .unwrap();
-    app.engine().input(&session.id, b"exit 12\n".to_vec()).await.unwrap();
+    app.engine()
+        .input(&session.id, b"exit 12\n".to_vec())
+        .await
+        .unwrap();
     let mut offset = 0;
     loop {
         let chunk = app.engine().read(&session.id, offset).await.unwrap();

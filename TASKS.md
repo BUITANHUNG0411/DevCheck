@@ -112,7 +112,7 @@ Record the blocker, evidence, attempted remedies, exact requested decision/actio
 
 ## 8. Durable task register
 
-During Phase A, replace the placeholder below with the complete ordered task graph. Keep the register current. Use child task files for detailed plans if the register becomes large. Preserve stable IDs and the history of completed/blocked work. Status values: TODO, READY, IN_PROGRESS, DELEGATED, IN_REVIEW, BLOCKED, DONE. A checkbox may supplement status but is not a substitute for evidence.
+During Phase A, replace the placeholder below with the complete ordered task graph. Keep the register current. Use child task files for detailed plans if the register becomes large. Preserve stable IDs and the history of completed/blocked work. Status values: TODO, READY, IN_PROGRESS, DELEGATED, REVIEW_WAIT, IN_REVIEW, BLOCKED, DONE. A checkbox may supplement status but is not a substitute for evidence.
 
 | ID | Task | Depends on | Status | Owner | Evidence / next action |
 |---|---|---|---|---|---|
@@ -120,25 +120,25 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-002 | Foundation audit | TASK-001 | DONE (reported) | Codex | docs/audit/FOUNDATION_AUDIT.md |
 | TASK-003 | Master research and planning | TASK-002 | DONE | Codex | Preserved the approved plan and verified the 29-row graph |
 | TASK-004 | Master plan approval | TASK-003 | DONE | Owner | Approval and SHA-256 recorded above |
-| TASK-005 | Governance and Git | TASK-004 | READY | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-001 | Durable scheduler | TASK-005 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-002 | Codex execution and verification | HARNESS-001 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-003 | Authenticated recovery canary | HARNESS-002 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| HARNESS-004 | Harness launch | HARNESS-003 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-006 | Build baseline and CI | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-007 | Owned processes | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-008 | Terminal I/O | TASK-007 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-009 | Persistence and recovery | TASK-007, TASK-008 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-005 | Governance and Git | TASK-004 | DONE | Codex | Exact plan digest checked; 29 authorized task rows; baseline 28de6bd; local devdeck/implementation branch |
+| HARNESS-001 | Durable scheduler | TASK-005 | DONE | Codex | Five scheduler, checkpoint, graph and boundary tests passed |
+| HARNESS-002 | Codex execution and verification | HARNESS-001 | DONE | Codex | Authenticated Codex, structured evidence, failed check repaired, independent review passed |
+| HARNESS-003 | Authenticated recovery canary | HARNESS-002 | DONE | Codex | Synthetic two-task chain recovered after coordinator exit between integration and final verification |
+| HARNESS-004 | Harness launch | HARNESS-003 | DONE | Codex | Verified frontend sandbox repair and six harness tests; upgraded runner SHA-256 bffccf697d2ee9f0af63397c3f27637800cb37d496b140e9d6ff1eaca235bcfd |
+| TASK-006 | Build baseline and CI | HARNESS-004 | DONE | Codex | Native Fedora checks and independent review passed for identical changes from 6fafce4; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests); integrated 70c0a78c2d6a; cargo fmt/clippy/test passed (6 tests); Vite/Playwright passed (1 tests) |
+| TASK-007 | Owned processes | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-007-3-f78c956f; integrated 2547b35fcf53; cargo fmt/clippy/test passed (10 tests) |
+| TASK-008 | Terminal I/O | TASK-007 | DONE | Codex | Candidate checks and fresh review passed; evidence task-008-1-28c1446b; integrated 7d8f06949567; cargo fmt/clippy/test passed (26 tests); Vite/Playwright passed (6 tests) |
+| TASK-009 | Persistence and recovery | TASK-007, TASK-008 | BLOCKED | Codex | Independent review requires repair: **1. Outcome**   TASK-009 needs repair. The candidate includes coverage for legacy and fresh databases, invalid rows, injected write failures, recovery on reopen, and fresh restart IDs. The review found three gaps in durability and access to recovered history.  **2. Changes**   Reviewed all ni |
 | TASK-010 | Native adapter and IPC | TASK-006, TASK-009 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-011 | Application shell | TASK-006 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-011 | Application shell | TASK-006 | DONE | Codex | Candidate checks and fresh review passed; evidence task-011-4-0703c1f6; integrated 067987cac643; Vite/Playwright passed (5 tests) |
 | TASK-012 | Terminal Workspace | TASK-010, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-013 | Project registration | TASK-009, TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-017 | Now playing | TASK-011 | BLOCKED | Codex | Independent check exit 1 (cargo fmt --all -- --check; cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; cargo test --locked -): Diff in /home/thinkpadx13gen6/.local/state/devdeck/development/ta[redacted]/verified/crates/app-core/src/media.rs:281: / Diff in /home/thinkpadx13gen6/.local/state/devdeck/developme |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-019 | Development AGY canary | HARNESS-004 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
+| TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-021 | Orchestration service | TASK-020 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-022 | Worker review and integration | TASK-020, TASK-021 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
@@ -186,4 +186,4 @@ Produce a final release report in the AGENTS.md reporting format, with requireme
 
 ## 10. Immediate next action
 
-Complete TASK-005 and verify HARNESS-001 through HARNESS-004 before application changes. Continue automatically with the highest-priority ready task.
+Verify HARNESS-001 through HARNESS-004 before application changes. Continue automatically with the highest-priority ready task.

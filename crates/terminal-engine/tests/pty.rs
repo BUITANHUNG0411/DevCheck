@@ -13,11 +13,17 @@ async fn two_real_ptys_have_independent_input_and_geometry() {
     engine.resize(&first.id, 99, 37).await.unwrap();
     engine.resize(&second.id, 60, 21).await.unwrap();
     engine
-        .input(&first.id, b"test -t 0 && test -t 1 && stty size; exit 7\n".to_vec())
+        .input(
+            &first.id,
+            b"test -t 0 && test -t 1 && stty size; exit 7\n".to_vec(),
+        )
         .await
         .unwrap();
     engine
-        .input(&second.id, b"test -t 0 && test -t 1 && stty size; exit 0\n".to_vec())
+        .input(
+            &second.id,
+            b"test -t 0 && test -t 1 && stty size; exit 0\n".to_vec(),
+        )
         .await
         .unwrap();
 
@@ -27,19 +33,28 @@ async fn two_real_ptys_have_independent_input_and_geometry() {
     assert!(!first_output.contains("21 60"));
     assert!(second_output.contains("21 60"));
     assert_eq!(engine.session(&first.id).unwrap().exit_code, Some(7));
-    assert_eq!(engine.session(&second.id).unwrap().state, SessionState::Exited);
+    assert_eq!(
+        engine.session(&second.id).unwrap().state,
+        SessionState::Exited
+    );
 }
 
 #[tokio::test]
 async fn closing_a_managed_shell_records_termination() {
     let (engine, _) = Engine::new(vec![]);
     let session = engine
-        .register("close", Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into()))
+        .register(
+            "close",
+            Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into()),
+        )
         .unwrap();
     engine.start(&session.id).unwrap();
     engine.stop(&session.id).await.unwrap();
     finished_output(&engine, &session.id).await;
-    assert_eq!(engine.session(&session.id).unwrap().state, SessionState::Terminated);
+    assert_eq!(
+        engine.session(&session.id).unwrap().state,
+        SessionState::Terminated
+    );
     assert!(engine.input(&session.id, b"x".to_vec()).await.is_err());
 }
 

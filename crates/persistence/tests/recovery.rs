@@ -6,7 +6,10 @@ async fn interrupted_rows_are_marked_lost_after_reopening() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("test.sqlite");
     let store = Store::open(&path).await.unwrap();
-    let mut interrupted = Session::new("interrupted", Launch::shell(root.path().into(), "/bin/sh".into()));
+    let mut interrupted = Session::new(
+        "interrupted",
+        Launch::shell(root.path().into(), "/bin/sh".into()),
+    );
     interrupted.state = SessionState::Running;
     interrupted.pid = Some(1234);
     store.save(&interrupted).await.unwrap();

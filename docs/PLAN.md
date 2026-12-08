@@ -63,6 +63,7 @@ Static inspection found that the React entry point imports `./styles.css`, which
 | Proposed | Retain the current layout, verify the existing terminal foundation first, then add narrowly scoped milestones after approval. Codex coordinates future work and Antigravity is a candidate Coding Worker. |
 | Open | First product milestone and release scope, the dedicated workspace experience, supported Fedora versions and packaging, CI and release checks, data retention and export, and provider discovery and execution permission policy. |
 | Open | Desktop media integration, future agent orchestration contracts and authority, and the Antigravity client and version to use for future worker tasks. |
+| Established | Harness retry policy: the owner set `ATTEMPTS` to 6 on 2026-12-08, superseding the approved master plan's earlier three-attempt limit. |
 
 ## Recommended milestones
 
