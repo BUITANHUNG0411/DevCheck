@@ -3,7 +3,7 @@
 Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git status` and `systemctl --user status devdeck-development` before acting. Evidence beats this note.
 
 ## Layout
-- Main worktree `DevCheck` on `devdeck/implementation` @ `802c42c`: holds the owner's uncommitted `apps/desktop/src-tauri/Cargo.toml` edit. Never commit or revert it.
+- Main worktree `DevCheck` on `devdeck/implementation` @ `5f0309a`: holds the owner's uncommitted `apps/desktop/src-tauri/Cargo.toml` edit. Never commit or revert it.
 - Runner worktree `../DevCheck-runner` on `devdeck/runner` @ `ad8e876`. Service `devdeck-development` is **stopped** (ended BLOCKED, no ready task). Do not restart until the strategy decision is made.
 - Executive export worktree `../DevCheck-executive-review` on branch `devdeck/executive-review` (base `ad8e876`); export in `docs/development/executive-review/`. The repo is public by policy (`AGENTS.md` §17); branches are pushed to `origin`.
 - Journal and attempts: `~/.local/state/devdeck/development/`. Supervisor scratch: `~/.local/state/devdeck/claude-wp/`.
