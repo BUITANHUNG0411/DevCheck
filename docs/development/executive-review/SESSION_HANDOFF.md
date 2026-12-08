@@ -10,7 +10,13 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
-## State
+## Update 2026-12-08 ~21:00 (supervises everything below)
+- `devdeck/runner` @ `f726746` (pushed): harness C+D (`5f1b65c`, `cc3bfe9`), coordinator digest registered (HARNESS-004 event; journal backups `journal-before-*-20261208T201537.db`). Service `devdeck-development` is **stopped** (ended BLOCKED).
+- TASK-009: executive +2 grant used (backup + event row). B′ attempts 5 and 6 both rejected by review; **BLOCKED 6/6, parked**. Candidates, ledger and review export in `task-009/` (`bprime-attempt{5,6}-supervisor.patch`, `FINDINGS_LEDGER.md`, `BPRIME_REVIEWS.md`). B′ scratch worktree: `claude-wp/t009-b/work` (all gates PASS on attempt 6).
+- TASK-017: not started under the decision (§4 requires TASK-009 integrated first).
+- Pending: decision in `CURRENT_DECISION_REQUEST.md`; Part A cleanup and B1–B3 from the second prompt; the "Claude tech lead / Codex code" prompt (start in a fresh session after the decision).
+
+## State (earlier, ~19:40)
 - TASK-009 BLOCKED 6/6 after two owner grants. Latest reviewed candidate `task-009-6-091e63cd` (gates PASS, 47 tests; review = repair: rename/rejection race, cancelled launch blocks shutdown, history >50 not reachable from desktop). Host-verified patch `task-009-supervisor-20261208T184609` (worktree `claude-wp/t009-r7/work`).
 - TASK-017 BLOCKED 6/6 after one grant. Host-verified salvage `task-017-supervisor-20261208T184609` (attempt 6 + rustfmt; 42 tests; unreviewed; removed the 64-name scan bound, which the review asked to keep bounded). Worktree `claude-wp/t017-r8/work`. Conflicts with TASK-009 in `crates/app-core/src/lib.rs`.
 - Open decision: `docs/development/executive-review/CURRENT_DECISION_REQUEST.md` (strategy B/C/D/E/F). The owner deferred it to the Executive Supervisor.
