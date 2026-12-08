@@ -1,4 +1,4 @@
-use devdeck_terminal::{Engine, Launch, ScopeManager, SessionState};
+use devdeck_terminal::{Engine, Launch, ScopeManager, Session, SessionState};
 use std::{path::PathBuf, process::Command};
 use tokio::time::{Duration, sleep, timeout};
 
@@ -24,7 +24,11 @@ async fn unavailable_user_manager_refuses_before_launch() {
     let (engine, _) = Engine::with_scope_manager(vec![], manager);
     let session = engine.register("refused", shell()).unwrap();
     engine.start(&session.id).unwrap();
+    timeout(Duration::from_secs(2), engine.wait_for_supervisors())
+        .await
+        .expect("failed launch leaked a supervisor");
     engine.join(&session.id).await.unwrap();
+    assert!(!engine.has_active_supervisors());
     let session = engine.session(&session.id).unwrap();
     assert_eq!(session.state, SessionState::Failed);
     assert!(session.pid.is_none());
@@ -85,7 +89,10 @@ async fn forced_stop_kills_descendants_in_scope() {
         .find_map(|line| line.trim().parse().ok())
         .expect("descendant pid was not printed");
     sleep(Duration::from_millis(100)).await;
-    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "descendant survived");
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "descendant survived"
+    );
 }
 
 #[tokio::test]
@@ -119,4 +126,69 @@ async fn wait_running(engine: &Engine, id: &str) {
     })
     .await
     .expect("session did not start");
+}
+
+#[tokio::test]
+async fn post_spawn_scope_failures_collect_the_direct_child() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // A standalone manager fixture controls only command outcomes. The PTY
+    // supervisor owns the real child handle in both cases.
+    for activation_fails in [false, true] {
+        let token = Session::new("fixture", shell()).id;
+        let dir = std::env::temp_dir().join(format!("devdeck-scope-test-{token}"));
+        fs::create_dir(&dir).unwrap();
+        let run = dir.join("run");
+        let ctl = dir.join("ctl");
+        fs::write(&run, "#!/bin/sh\necho $$ > child\nshift 6\nexec \"$@\"\n").unwrap();
+        let active = u8::from(activation_fails);
+        fs::write(
+            &ctl,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *is-active*) exit {active};; *SIGKILL*) exit 1;; esac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        for script in [&run, &ctl] {
+            fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (engine, _updates) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let mut launch = Launch::shell(dir.clone(), "/bin/sleep".into());
+        // A finite fixture also exits on its own when run against the old supervisor.
+        launch.args = vec!["8".into()];
+        let session = engine.register("scope failure", launch).unwrap();
+        engine.start(&session.id).unwrap();
+        let pid = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(pid) = fs::read_to_string(dir.join("child"))
+                    && let Ok(pid) = pid.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if !activation_fails {
+            wait_running(&engine, &session.id).await;
+            engine.request_shutdown();
+        }
+        timeout(Duration::from_secs(7), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let expected = if activation_fails {
+            SessionState::Failed
+        } else {
+            SessionState::Lost
+        };
+        assert_eq!(engine.session(&session.id).unwrap().state, expected);
+        assert_eq!(engine.unreaped_scopes(), 0);
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "{expected:?} child survived or was not collected"
+        );
+    }
 }

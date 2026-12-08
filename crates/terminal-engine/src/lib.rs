@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
@@ -14,6 +18,8 @@ const OUTPUT_LIMIT: usize = 512 * 1024;
 const CHUNK_SIZE: usize = 64 * 1024;
 const LIVE_LIMIT: usize = 32;
 const ENDED_OUTPUT_LIMIT: usize = 16;
+const LIFECYCLE_QUEUE_CAPACITY: usize = 128;
+const RENAME_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +124,9 @@ impl Session {
 
 struct State {
     session: Session,
+    persistence_error: Option<&'static str>,
+    /// A lifecycle write the full queue could not accept is waiting in [`Unqueued`].
+    retry_pending: bool,
     commands: Option<mpsc::SyncSender<Command>>,
     output: VecDeque<u8>,
     offset: u64,
@@ -126,9 +135,219 @@ struct State {
 struct Entry {
     state: Mutex<State>,
     changed: Notify,
-    updates: async_mpsc::UnboundedSender<Session>,
+    updates: async_mpsc::Sender<LifecycleUpdate>,
+    unqueued: Weak<Unqueued>,
     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+}
+
+/// One request in the engine's single bounded FIFO persistence queue.
+///
+/// The queue carries every write of session metadata: initial inserts, lifecycle
+/// changes, renames, launch outcomes and the final shutdown batch. Its single consumer
+/// processes requests one at a time and writes each session's *current* state when it
+/// takes the request ([`LifecycleUpdate::sessions`]), so an older snapshot can never land
+/// after a newer one.
+pub struct LifecycleUpdate {
+    target: Target,
+    ack: Option<oneshot::Sender<Result<()>>>,
+}
+
+enum Target {
+    /// The current state of one session; a rename carries its proposed name.
+    Session {
+        entry: Arc<Entry>,
+        rename: Option<String>,
+    },
+    /// The current state of every session that is past its initial insert. The batch
+    /// is submitted only before its own deadline.
+    All {
+        engine: Weak<EngineSessions>,
+        deadline: tokio::time::Instant,
+    },
+}
+
+impl LifecycleUpdate {
+    /// The metadata to write, read now from the engine's current state.
+    pub fn sessions(&self) -> Vec<Session> {
+        match &self.target {
+            Target::Session { entry, rename } => {
+                let mut session = entry.state.lock().unwrap().session.clone();
+                if let Some(name) = rename {
+                    session.name = name.clone();
+                }
+                vec![session]
+            }
+            Target::All { engine, .. } => engine
+                .upgrade()
+                .map(|sessions| {
+                    let entries: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
+                    entries
+                        .iter()
+                        .map(|entry| entry.state.lock().unwrap().session.clone())
+                        // Each launch's own task writes and resolves its Creating row.
+                        .filter(|session| session.state != SessionState::Creating)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The final batch's own submission deadline. Other requests follow the consumer's
+    /// drain deadline.
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        match &self.target {
+            Target::All { deadline, .. } => Some(*deadline),
+            Target::Session { .. } => None,
+        }
+    }
+
+    /// Records the durable outcome. A rename becomes visible only after its commit.
+    pub fn complete(self, result: Result<()>) {
+        let Self { target, ack } = self;
+        match (target, result) {
+            (Target::Session { entry, rename }, Ok(())) => {
+                let mut state = entry.state.lock().unwrap();
+                if let Some(name) = rename {
+                    state.session.name = name;
+                } else if state.persistence_error == Some(QUEUE_FULL) && !state.retry_pending {
+                    // The current state, including any write the full queue deferred,
+                    // is now durable.
+                    state.persistence_error = None;
+                }
+                drop(state);
+                if let Some(ack) = ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+            (Target::Session { entry, rename }, Err(error)) => {
+                let id = entry.state.lock().unwrap().session.id.clone();
+                // Writes awaited by a caller report to that caller; unobserved lifecycle
+                // writes and renames mark the session degraded.
+                if ack.is_none() || rename.is_some() {
+                    entry.state.lock().unwrap().persistence_error =
+                        Some("Terminal persistence is degraded: could not save a lifecycle change");
+                }
+                let message = format!("{error:#}");
+                if let Some(ack) = ack {
+                    let _ = ack.send(Err(error));
+                }
+                // Log after acknowledging so a blocked log sink cannot delay the caller.
+                tracing::error!(error = %message, id = %id, "Save terminal metadata");
+            }
+            (Target::All { .. }, result) => {
+                if let Some(ack) = ack {
+                    let _ = ack.send(result);
+                }
+            }
+        }
+    }
+
+    /// Fails a request that was never submitted, without logging.
+    pub fn cancel(self, reason: &'static str) {
+        if let Target::Session { entry, .. } = &self.target {
+            entry.state.lock().unwrap().persistence_error = Some(reason);
+        }
+        if let Some(ack) = self.ack {
+            let _ = ack.send(Err(anyhow::anyhow!(reason)));
+        }
+    }
+}
+
+type EngineSessions = Mutex<HashMap<String, Arc<Entry>>>;
+
+const QUEUE_FULL: &str = "Terminal persistence queue is full";
+
+/// At most one deferred write per session. Registrations retain their admission slots
+/// while a deferred write is queued, bounding this queue by LIVE_LIMIT.
+#[derive(Default)]
+struct Unqueued {
+    entries: Mutex<VecDeque<Arc<Entry>>>,
+    ready: Notify,
+}
+
+impl Unqueued {
+    fn take(&self) -> Option<LifecycleUpdate> {
+        let entry = self.entries.lock().unwrap().pop_front()?;
+        entry.state.lock().unwrap().retry_pending = false;
+        Some(LifecycleUpdate {
+            target: Target::Session {
+                entry,
+                rename: None,
+            },
+            ack: None,
+        })
+    }
+}
+
+/// The consumer side of the engine's persistence queue and bounded lifecycle retries.
+pub struct LifecycleQueue {
+    changes: async_mpsc::Receiver<LifecycleUpdate>,
+    unqueued: Arc<Unqueued>,
+}
+
+impl LifecycleQueue {
+    /// The next request; `None` once the queue is closed and fully drained.
+    pub async fn recv(&mut self) -> Option<LifecycleUpdate> {
+        loop {
+            // Give each deferred update a turn even when callers keep the FIFO full.
+            if let Some(update) = self.unqueued.take() {
+                return Some(update);
+            }
+            tokio::select! {
+                biased;
+                _ = self.unqueued.ready.notified() => {}
+                update = self.changes.recv() => {
+                    return match update {
+                        Some(update) => Some(update),
+                        None => self.unqueued.take(),
+                    };
+                }
+            }
+        }
+    }
+
+    /// [`LifecycleQueue::recv`] for callers outside an async runtime.
+    pub fn blocking_recv(&mut self) -> Option<LifecycleUpdate> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .ok()?
+            .block_on(self.recv())
+    }
+
+    pub fn try_recv(&mut self) -> Result<LifecycleUpdate, async_mpsc::error::TryRecvError> {
+        match self.changes.try_recv() {
+            Ok(update) => Ok(update),
+            Err(error) => self.unqueued.take().ok_or(error),
+        }
+    }
+
+    /// Requests waiting to be taken.
+    pub fn len(&self) -> usize {
+        self.changes.len() + self.unqueued.entries.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Stops accepting new requests; queued and deferred ones can still be taken.
+    pub fn close(&mut self) {
+        // Synchronize with producers deferring a write after try_send reported Full.
+        let _entries = self.unqueued.entries.lock().unwrap();
+        self.changes.close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.changes.is_closed()
+    }
+}
+
+fn queue_error(error: async_mpsc::error::TrySendError<LifecycleUpdate>) -> &'static str {
+    match error {
+        async_mpsc::error::TrySendError::Full(_) => QUEUE_FULL,
+        async_mpsc::error::TrySendError::Closed(_) => "Terminal persistence is unavailable",
+    }
 }
 
 impl Entry {
@@ -137,7 +356,7 @@ impl Entry {
         next: SessionState,
         update: impl FnOnce(&mut Session),
     ) -> Result<()> {
-        let (snapshot, track_ended) = {
+        let (id, track_ended, queue_failure) = {
             let mut state = self.state.lock().unwrap();
             ensure!(
                 state.session.state.allows(next),
@@ -150,11 +369,38 @@ impl Entry {
             if next.finished() {
                 state.commands = None;
             }
-            let snapshot = state.session.clone();
-            // Publish before releasing the session lock so a concurrent rename cannot
-            // enqueue newer metadata ahead of this lifecycle snapshot.
-            let _ = self.updates.send(snapshot.clone());
-            (snapshot, next.finished() && !state.output.is_empty())
+            // Queue snapshots in state-transition order. PTY ownership and exit
+            // bookkeeping must continue even when persistence cannot accept a write.
+            let update = LifecycleUpdate {
+                target: Target::Session {
+                    entry: Arc::clone(self),
+                    rename: None,
+                },
+                ack: None,
+            };
+            let queue_failure = self.updates.try_send(update).err().map(queue_error);
+            if let Some(message) = queue_failure {
+                state.persistence_error = Some(message);
+                // A full queue defers the write; the consumer retries it from the
+                // current state. A closed queue has no consumer left to retry it.
+                if message == QUEUE_FULL
+                    && !state.retry_pending
+                    && let Some(unqueued) = self.unqueued.upgrade()
+                {
+                    let mut entries = unqueued.entries.lock().unwrap();
+                    if !self.updates.is_closed() {
+                        state.retry_pending = true;
+                        debug_assert!(entries.len() < LIVE_LIMIT);
+                        entries.push_back(Arc::clone(self));
+                        unqueued.ready.notify_one();
+                    }
+                }
+            }
+            (
+                state.session.id.clone(),
+                next.finished() && !state.output.is_empty(),
+                queue_failure,
+            )
         };
         if track_ended {
             let evicted = {
@@ -173,9 +419,24 @@ impl Entry {
                 oldest.output = VecDeque::new();
             }
         }
-        tracing::debug!(id = %snapshot.id, ?next, "Terminal state changed");
+        if let Some(message) = queue_failure {
+            tracing::warn!(id = %id, %message, "Queue terminal lifecycle");
+        }
+        tracing::debug!(id = %id, ?next, "Terminal state changed");
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    fn session(&self, report_persistence: bool) -> Session {
+        let state = self.state.lock().unwrap();
+        let mut session = state.session.clone();
+        if report_persistence && let Some(message) = state.persistence_error {
+            session.error = Some(match session.error {
+                Some(error) => format!("{error}. {message}"),
+                None => message.into(),
+            });
+        }
+        session
     }
 
     fn append(&self, bytes: &[u8]) {
@@ -229,33 +490,57 @@ impl Default for ScopeManager {
     }
 }
 
+#[derive(Default)]
+struct Supervisors {
+    active: AtomicUsize,
+    unreaped: AtomicUsize,
+    finished: Notify,
+}
+
+struct SupervisorGuard(Arc<Supervisors>);
+
+impl Drop for SupervisorGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.finished.notify_waiters();
+        }
+    }
+}
+
 pub struct Engine {
-    sessions: Mutex<HashMap<String, Arc<Entry>>>,
-    updates: async_mpsc::UnboundedSender<Session>,
+    sessions: Arc<EngineSessions>,
+    updates: async_mpsc::Sender<LifecycleUpdate>,
+    unqueued: Arc<Unqueued>,
     manager: ScopeManager,
+    shutdown_requested: Arc<AtomicBool>,
+    supervisors: Arc<Supervisors>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
 }
 
 impl Engine {
-    pub fn new(history: Vec<Session>) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
+    pub fn new(history: Vec<Session>) -> (Self, LifecycleQueue) {
         Self::with_scope_manager(history, ScopeManager::default())
     }
 
     pub fn with_scope_manager(
         history: Vec<Session>,
         manager: ScopeManager,
-    ) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
-        let (updates, rx) = async_mpsc::unbounded_channel();
+    ) -> (Self, LifecycleQueue) {
+        let (updates, changes) = async_mpsc::channel(LIFECYCLE_QUEUE_CAPACITY);
+        let unqueued = Arc::<Unqueued>::default();
         let engine = Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::default(),
             updates,
+            unqueued: Arc::clone(&unqueued),
             manager,
+            shutdown_requested: Arc::default(),
+            supervisors: Arc::default(),
             ended_output: Arc::default(),
         };
         for session in history {
             engine.insert(&mut engine.sessions.lock().unwrap(), session);
         }
-        (engine, rx)
+        (engine, LifecycleQueue { changes, unqueued })
     }
 
     fn insert(&self, sessions: &mut HashMap<String, Arc<Entry>>, session: Session) {
@@ -264,12 +549,15 @@ impl Engine {
             Arc::new(Entry {
                 state: Mutex::new(State {
                     session,
+                    persistence_error: None,
+                    retry_pending: false,
                     commands: None,
                     output: VecDeque::new(),
                     offset: 0,
                 }),
                 changed: Notify::new(),
                 updates: self.updates.clone(),
+                unqueued: Arc::downgrade(&self.unqueued),
                 supervisor: Mutex::new(None),
                 ended_output: Arc::clone(&self.ended_output),
             }),
@@ -295,7 +583,10 @@ impl Engine {
         ensure!(
             sessions
                 .values()
-                .filter(|entry| !entry.state.lock().unwrap().session.state.finished())
+                .filter(|entry| {
+                    let state = entry.state.lock().unwrap();
+                    !state.session.state.finished() || state.retry_pending
+                })
                 .count()
                 < LIVE_LIMIT,
             "The limit is {LIVE_LIMIT} active terminals"
@@ -306,8 +597,12 @@ impl Engine {
     }
 
     pub fn fail_registration(&self, id: &str) -> Result<()> {
+        self.reject_registration(id, "Could not save the session before launch")
+    }
+
+    pub fn reject_registration(&self, id: &str, reason: &str) -> Result<()> {
         self.entry(id)?.transition(SessionState::Failed, |session| {
-            session.error = Some("Could not save the session before launch".into());
+            session.error = Some(reason.into());
         })
     }
 
@@ -322,10 +617,19 @@ impl Engine {
         };
         let worker = Arc::clone(&entry);
         let manager = self.manager.clone();
+        let shutdown_requested = Arc::clone(&self.shutdown_requested);
+        self.supervisors.active.fetch_add(1, Ordering::AcqRel);
+        // A failed thread spawn drops the closure and releases its reservation.
+        let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
         match std::thread::Builder::new()
             .name("devdeck-pty".into())
-            .spawn(move || pty::run(&worker, &launch, &manager, &rx))
-        {
+            .spawn(move || {
+                if !pty::run(&worker, &launch, &manager, &rx, &shutdown_requested) {
+                    // Record before the guard drops so supervisor waiters observe it.
+                    supervisor.0.unreaped.fetch_add(1, Ordering::AcqRel);
+                }
+                drop(supervisor);
+            }) {
             Ok(handle) => {
                 *entry.supervisor.lock().unwrap() = Some(handle);
                 Ok(())
@@ -334,7 +638,7 @@ impl Engine {
                 entry.transition(SessionState::Failed, |session| {
                     session.error = Some(error.to_string());
                 })?;
-                Err(error.into())
+                Err(error).context("Spawn terminal supervisor")
             }
         }
     }
@@ -353,32 +657,112 @@ impl Engine {
     }
 
     pub fn list(&self) -> Vec<Session> {
+        self.list_sessions(true)
+    }
+
+    /// Returns raw snapshots for the final database write at shutdown.
+    pub fn persistence_snapshots(&self) -> Vec<Session> {
+        self.list_sessions(false)
+    }
+
+    fn list_sessions(&self, report_persistence: bool) -> Vec<Session> {
         let mut sessions: Vec<_> = self
             .sessions
             .lock()
             .unwrap()
             .values()
-            .map(|entry| entry.state.lock().unwrap().session.clone())
+            .map(|entry| entry.session(report_persistence))
             .collect();
         sessions.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
         sessions
     }
 
     pub fn session(&self, id: &str) -> Result<Session> {
-        Ok(self.entry(id)?.state.lock().unwrap().session.clone())
+        Ok(self.entry(id)?.session(true))
     }
 
+    /// Queues a rename and returns without waiting for SQLite. The new name becomes
+    /// visible after it commits; a failed write marks the session degraded.
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        self.request_rename(id, name).map(drop)
+    }
+
+    /// Queues a rename and waits up to two seconds for its commit. An accepted rename
+    /// may still commit after a timeout.
+    pub async fn rename_committed(&self, id: &str, name: &str) -> Result<()> {
+        let result = self.request_rename(id, name)?;
+        let message = match tokio::time::timeout(RENAME_ACK_TIMEOUT, result).await {
+            Ok(Ok(result)) => return result,
+            Ok(Err(_)) => {
+                "Terminal persistence is degraded: closed before acknowledging the rename"
+            }
+            Err(_) => "Terminal persistence is degraded: timed out acknowledging the rename",
+        };
+        self.entry(id)?.state.lock().unwrap().persistence_error = Some(message);
+        Err(anyhow::anyhow!(message))
+    }
+
+    fn request_rename(&self, id: &str, name: &str) -> Result<oneshot::Receiver<Result<()>>> {
         validate_name(name)?;
         let entry = self.entry(id)?;
-        let mut state = entry.state.lock().unwrap();
-        ensure!(
-            state.session.state != SessionState::Creating,
-            "Terminal is being saved"
-        );
-        state.session.name = name.trim().into();
-        let _ = self.updates.send(state.session.clone());
-        Ok(())
+        let (ack, result) = oneshot::channel();
+        {
+            let state = entry.state.lock().unwrap();
+            ensure!(
+                state.session.state != SessionState::Creating,
+                "Terminal is being saved"
+            );
+            self.updates
+                .try_send(LifecycleUpdate {
+                    target: Target::Session {
+                        entry: Arc::clone(&entry),
+                        rename: Some(name.trim().into()),
+                    },
+                    ack: Some(ack),
+                })
+                .map_err(|error| anyhow::anyhow!(queue_error(error)))?;
+        }
+        Ok(result)
+    }
+
+    /// Writes the session's current state through the persistence queue and waits for
+    /// the outcome. Used for a launch's initial insert and its resolution.
+    pub async fn save(&self, id: &str) -> Result<()> {
+        let entry = self.entry(id)?;
+        let (ack, result) = oneshot::channel();
+        self.updates
+            .send(LifecycleUpdate {
+                target: Target::Session {
+                    entry,
+                    rename: None,
+                },
+                ack: Some(ack),
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Terminal persistence is unavailable"))?;
+        result
+            .await
+            .context("Terminal persistence closed before saving")?
+    }
+
+    /// Queues the final batch behind every request already queued. The returned
+    /// receiver resolves when the batch has committed, failed or missed `deadline`.
+    pub async fn persist_all(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        let (ack, result) = oneshot::channel();
+        self.updates
+            .send(LifecycleUpdate {
+                target: Target::All {
+                    engine: Arc::downgrade(&self.sessions),
+                    deadline,
+                },
+                ack: Some(ack),
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Terminal persistence is unavailable"))?;
+        Ok(result)
     }
 
     /// Returns after the full frame has been written to the PTY master.
@@ -400,6 +784,62 @@ impl Engine {
             return Ok(());
         }
         self.send(id, Operation::Stop).await
+    }
+
+    /// Signals all supervisors independently of their bounded command queues.
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    pub fn has_active_supervisors(&self) -> bool {
+        self.supervisors.active.load(Ordering::Acquire) != 0
+    }
+
+    /// Number of finished sessions whose process scope could not be confirmed stopped.
+    pub fn unreaped_scopes(&self) -> usize {
+        self.supervisors.unreaped.load(Ordering::Acquire)
+    }
+
+    /// Waits until admitted supervisors have passed their process spawn path.
+    /// Call once launch admission is closed and all launch tasks have resolved.
+    pub async fn wait_for_startups(&self) -> Result<()> {
+        if !self.has_active_supervisors() {
+            return Ok(());
+        }
+        let sessions = Arc::clone(&self.sessions);
+        let starting = tokio::task::spawn_blocking(move || {
+            sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|entry| entry.state.lock().unwrap().session.state == SessionState::Starting)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .await
+        .context("Find starting terminal supervisors")?;
+        for entry in starting {
+            loop {
+                let changed = entry.changed.notified();
+                if entry.state.lock().unwrap().session.state != SessionState::Starting {
+                    break;
+                }
+                changed.await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for active supervisors to finish. Call after closing launch admission.
+    pub async fn wait_for_supervisors(&self) {
+        loop {
+            // notify_waiters also wakes a Notified created before its first poll.
+            let finished = self.supervisors.finished.notified();
+            if !self.has_active_supervisors() {
+                return;
+            }
+            finished.await;
+        }
     }
 
     pub async fn read(&self, id: &str, offset: u64) -> Result<Output> {
@@ -486,6 +926,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supervisor_status_does_not_wait_for_session_locks() {
+        let (engine, _) = Engine::new(Vec::new());
+        let session = engine
+            .register("registered", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        std::thread::scope(|scope| {
+            let sessions = engine.sessions.lock().unwrap();
+            let state = entry.state.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let engine = &engine;
+            scope.spawn(move || send.send(engine.has_active_supervisors()).unwrap());
+            let active = receive.recv_timeout(Duration::from_secs(1));
+            drop(state);
+            drop(sessions);
+            assert!(!active.expect("supervisor status waited for a session lock"));
+        });
+    }
+
+    #[test]
     fn terminal_state_transitions_require_successful_start() {
         use SessionState::*;
         assert!(Creating.allows(Starting));
@@ -514,7 +974,7 @@ mod tests {
             let id = session.id.clone();
             let engine_ref = &engine;
             let barrier = Arc::new(std::sync::Barrier::new(3));
-            std::thread::scope(|scope| {
+            let last = std::thread::scope(|scope| {
                 let transition_barrier = Arc::clone(&barrier);
                 scope.spawn(move || {
                     transition_barrier.wait();
@@ -528,14 +988,92 @@ mod tests {
                     engine_ref.rename(&id, "renamed").unwrap();
                 });
                 barrier.wait();
+                let first = updates.blocking_recv().unwrap();
+                first.complete(Ok(()));
+                let last = updates.blocking_recv().unwrap();
+                let snapshot = last.sessions().remove(0);
+                last.complete(Ok(()));
+                snapshot
             });
-
-            let _first = updates.try_recv().unwrap();
-            let last = updates.try_recv().unwrap();
             let current = engine.session(&session.id).unwrap();
             assert_eq!(last.state, current.state);
             assert_eq!(last.name, current.name);
         }
+    }
+
+    #[test]
+    fn rename_times_out_while_commit_acknowledgement_is_pending() {
+        let mut session = Session::new("original", Launch::shell("/tmp".into(), "/bin/sh".into()));
+        session.state = SessionState::Exited;
+        let (engine, mut updates) = Engine::new(vec![session.clone()]);
+        std::thread::scope(|scope| {
+            let (returned, result) = mpsc::sync_channel(1);
+            let engine = &engine;
+            let id = &session.id;
+            scope.spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                let _ = returned.send(runtime.block_on(engine.rename_committed(id, "pending")));
+            });
+            let update = updates.blocking_recv().unwrap();
+            let rename = result.recv_timeout(Duration::from_millis(2500));
+            drop(update);
+            assert!(
+                rename
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("timed out")
+            );
+        });
+        let current = engine.session(&session.id).unwrap();
+        assert_eq!(current.name, "original");
+        assert!(current.error.unwrap().contains("degraded"));
+    }
+
+    #[test]
+    fn full_lifecycle_queue_rejects_rename_and_retries_unqueued_exit() {
+        let (engine, mut updates) = Engine::new(Vec::new());
+        let session = engine
+            .register("original", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        entry.transition(SessionState::Starting, |_| {}).unwrap();
+        entry.transition(SessionState::Running, |_| {}).unwrap();
+        let mut queued = 2;
+        while queued < 128 {
+            let other = engine
+                .register("other", Launch::shell("/tmp".into(), "/bin/sh".into()))
+                .unwrap();
+            let other = engine.entry(&other.id).unwrap();
+            other.transition(SessionState::Starting, |_| {}).unwrap();
+            other.transition(SessionState::Running, |_| {}).unwrap();
+            other.transition(SessionState::Exited, |_| {}).unwrap();
+            queued += 3;
+        }
+        assert_eq!(queued, 128);
+        let error = engine.rename(&session.id, "rejected").unwrap_err();
+        assert!(error.to_string().contains("queue is full"));
+        entry.transition(SessionState::Exited, |_| {}).unwrap();
+        let current = engine.session(&session.id).unwrap();
+        assert_eq!(current.name, "original");
+        assert_eq!(current.state, SessionState::Exited);
+        assert!(current.error.unwrap().contains("queue is full"));
+        assert_eq!((0..128).filter(|_| updates.try_recv().is_ok()).count(), 128);
+        // The deferred exit is retried from the session's current state, once.
+        let retry = updates.try_recv().unwrap();
+        let saved = retry.sessions();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, session.id);
+        assert_eq!(saved[0].state, SessionState::Exited);
+        retry.complete(Ok(()));
+        assert!(engine.session(&session.id).unwrap().error.is_none());
+        assert!(matches!(
+            updates.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]

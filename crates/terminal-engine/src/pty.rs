@@ -7,6 +7,7 @@ use std::{
     process::{Command as Process, Stdio},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -75,14 +76,32 @@ impl PendingInput {
     }
 }
 
+#[derive(Default)]
+struct DirectChild {
+    handle: Option<Box<dyn Child + Send + Sync>>,
+    collected: bool,
+}
+
+/// Supervises one session. A spawned child and its scope must both be cleaned up
+/// before the caller can treat the session's processes as gone.
 pub(super) fn run(
     entry: &Arc<Entry>,
     launch: &Launch,
     manager: &ScopeManager,
     commands: &Receiver<Command>,
-) {
+    shutdown_requested: &AtomicBool,
+) -> bool {
     let mut input = PendingInput::default();
-    let result = supervise(entry, launch, manager, commands, &mut input);
+    let mut child = DirectChild::default();
+    let result = supervise(
+        entry,
+        launch,
+        manager,
+        commands,
+        shutdown_requested,
+        &mut input,
+        &mut child,
+    );
     input.fail("Terminal closed before input delivery");
     if let Err(error) = result {
         let state = entry.state.lock().unwrap().session.state;
@@ -92,10 +111,30 @@ pub(super) fn run(
             SessionState::Lost
         };
         let unit = scope_unit(entry);
-        reap_scope(manager, &unit);
+        let collected = match child.handle.as_deref_mut() {
+            None => true,
+            Some(_) if child.collected => true,
+            Some(_) if error.is::<ChildNotCollected>() => false,
+            Some(handle) => match collect_child(handle, Duration::from_secs(2)) {
+                Ok(_) => true,
+                Err(cleanup) => {
+                    tracing::error!(%cleanup, "Terminal child could not be collected");
+                    false
+                }
+            },
+        };
+        let scope_stopped = match reap_scope(manager, &unit) {
+            Ok(()) => true,
+            Err(reap) => {
+                tracing::error!(%reap, "Terminal scope could not be stopped");
+                child.handle.is_none()
+            }
+        };
         tracing::warn!(?next, "Terminal supervisor failed");
         let _ = entry.transition(next, |session| session.error = Some(error.to_string()));
+        return collected && scope_stopped;
     }
+    true
 }
 
 /// Name of the transient systemd user scope that owns this session's process tree.
@@ -173,7 +212,8 @@ fn scope_kill(manager: &ScopeManager, unit: &str, signal: &str) -> Result<()> {
 }
 
 /// Stops the scope and waits for systemd to remove it, so descendants cannot outlive the session.
-fn reap_scope(manager: &ScopeManager, unit: &str) {
+/// A scope that is not loaded holds no processes and counts as stopped.
+fn reap_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
     let _ = Process::new(&manager.ctl)
         .args([
             "--user",
@@ -187,12 +227,17 @@ fn reap_scope(manager: &ScopeManager, unit: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = Process::new(&manager.ctl)
+    let output = Process::new(&manager.ctl)
         .args(["--user", "stop", unit])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::piped())
+        .output()
+        .context("Stop terminal scope")?;
+    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not loaded") {
+        return Ok(());
+    }
+    ensure_success(output, "Stop terminal scope")
 }
 
 fn supervise(
@@ -200,7 +245,9 @@ fn supervise(
     launch: &Launch,
     manager: &ScopeManager,
     commands: &Receiver<Command>,
+    shutdown_requested: &AtomicBool,
     input: &mut PendingInput,
+    process: &mut DirectChild,
 ) -> Result<()> {
     require_user_manager(manager)?;
     let unit = scope_unit(entry);
@@ -230,16 +277,14 @@ fn supervise(
     builder.args(&launch.args);
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
-    let mut child = pair
-        .slave
-        .spawn_command(builder)
-        .context("Launch terminal executable")?;
+    let child = process.handle.insert(
+        pair.slave
+            .spawn_command(builder)
+            .context("Launch terminal executable")?,
+    );
     drop(pair.slave);
     let pid = child.process_id();
-    if let Err(error) = wait_for_scope(manager, &unit) {
-        let _ = child.kill();
-        return Err(error);
-    }
+    wait_for_scope(manager, &unit)?;
     let group = pair
         .master
         .process_group_leader()
@@ -258,7 +303,12 @@ fn supervise(
         } else {
             drain(entry, &mut reader, &mut output, &mut eof)?
         };
-        if let Some(exit) = child.try_wait().context("Check PTY child status")? {
+        let mut exit = child.try_wait().context("Check PTY child status")?;
+        if exit.is_none() && stopping.is_some_and(|deadline| Instant::now() >= deadline) {
+            exit = Some(force_stop(child.as_mut(), manager, &unit)?);
+        }
+        if let Some(exit) = exit {
+            process.collected = true;
             input.fail("Terminal exited before input delivery");
             // The child may have written its final bytes between the read and wait calls.
             for _ in 0..64 {
@@ -268,11 +318,19 @@ fn supervise(
             }
             return finish(entry, manager, &unit, exit, stopping.is_some());
         }
-        if let Some(deadline) = stopping
-            && Instant::now() >= deadline
+        if stopping.is_none()
+            && shutdown_requested.load(Ordering::Acquire)
+            && let Err(error) = begin_stop(entry, manager, &unit, &mut stopping, input)
         {
-            force_stop(child.as_mut(), manager, &unit)?;
-            stopping = Some(Instant::now() + Duration::from_secs(2));
+            // Keep the direct child through the failure: scope cleanup alone does not
+            // prove it ended, so kill it and collect its exit status before finishing.
+            tracing::warn!(%error, "Graceful terminal stop failed; forcing it");
+            input.fail("Terminal is closing");
+            let _ = scope_kill(manager, &unit, "SIGKILL");
+            let exit = collect_child(child.as_mut(), Duration::from_secs(2))?;
+            process.collected = true;
+            entry.transition(SessionState::Terminating, |_| {})?;
+            return finish(entry, manager, &unit, exit, true);
         }
         if eof {
             input.fail("Terminal closed before input delivery");
@@ -297,21 +355,14 @@ fn supervise(
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                force_stop(child.as_mut(), manager, &unit)?;
-                return finish(entry, manager, &unit, child.wait()?, stopping.is_some());
+                let exit = force_stop(child.as_mut(), manager, &unit)?;
+                process.collected = true;
+                return finish(entry, manager, &unit, exit, stopping.is_some());
             }
         };
         let result = match command.operation {
             Operation::Stop if stopping.is_some() => Ok(()),
-            Operation::Stop => {
-                let result = scope_kill(manager, &unit, "SIGHUP");
-                if result.is_ok() {
-                    entry.transition(SessionState::Terminating, |_| {})?;
-                    stopping = Some(Instant::now() + Duration::from_millis(800));
-                    input.fail("Terminal is closing");
-                }
-                result
-            }
+            Operation::Stop => begin_stop(entry, manager, &unit, &mut stopping, input),
             _ if stopping.is_some() => Err(anyhow::anyhow!("Terminal is closing")),
             Operation::Input(_) if eof => Err(anyhow::anyhow!("Terminal input is closed")),
             Operation::Input(bytes) => {
@@ -323,6 +374,20 @@ fn supervise(
         };
         let _ = command.result.send(result);
     }
+}
+
+fn begin_stop(
+    entry: &Arc<Entry>,
+    manager: &ScopeManager,
+    unit: &str,
+    stopping: &mut Option<Instant>,
+    input: &mut PendingInput,
+) -> Result<()> {
+    scope_kill(manager, unit, "SIGHUP")?;
+    entry.transition(SessionState::Terminating, |_| {})?;
+    *stopping = Some(Instant::now() + Duration::from_millis(800));
+    input.fail("Terminal is closing");
+    Ok(())
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -358,14 +423,46 @@ fn force_stop(
     child: &mut (dyn Child + Send + Sync),
     manager: &ScopeManager,
     unit: &str,
-) -> Result<()> {
+) -> Result<ExitStatus> {
     scope_kill(manager, unit, "SIGKILL")?;
+    collect_child(child, Duration::from_secs(2))
+}
+
+/// The supervisor gave up on a direct child whose exit status it could not collect, so
+/// its process cannot be counted as stopped even if the scope was.
+#[derive(Debug)]
+struct ChildNotCollected;
+
+impl std::fmt::Display for ChildNotCollected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Terminal child did not exit after it was killed")
+    }
+}
+
+impl std::error::Error for ChildNotCollected {}
+
+/// Kills the direct child and collects its exit status within `limit`.
+fn collect_child(child: &mut (dyn Child + Send + Sync), limit: Duration) -> Result<ExitStatus> {
     if let Err(error) = child.kill()
         && error.raw_os_error() != Some(libc::ESRCH)
     {
-        return Err(error).context("Stop managed terminal child");
+        tracing::warn!(%error, "Kill terminal child");
     }
-    Ok(())
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => return Ok(exit),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "Check PTY child status");
+                return Err(ChildNotCollected.into());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ChildNotCollected.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn finish(
@@ -376,7 +473,7 @@ fn finish(
     stopped: bool,
 ) -> Result<()> {
     // Reap before publishing the final state so no scope descendant survives a finished session.
-    reap_scope(manager, unit);
+    reap_scope(manager, unit)?;
     let next = if stopped {
         SessionState::Terminated
     } else {
