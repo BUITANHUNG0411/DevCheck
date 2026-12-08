@@ -32,22 +32,66 @@ async fn media_now_playing(
     Ok(active_core(&core)?.now_playing())
 }
 
+fn desktop_shell() -> PathBuf {
+    std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|shell| shell.is_absolute() && shell.is_file())
+        .unwrap_or_else(|| "/bin/bash".into())
+}
+
+#[tauri::command]
+async fn project_list(
+    core: State<'_, Core>,
+) -> CommandResult<Vec<devdeck_core::projects::Project>> {
+    let core = core.read().await;
+    active_core(&core)?.projects().await.map_err(readable)
+}
+
+#[tauri::command]
+async fn project_register(
+    core: State<'_, Core>,
+    path: String,
+) -> CommandResult<devdeck_core::projects::Project> {
+    let core = core.read().await;
+    active_core(&core)?
+        .register_project(&path)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn project_discover(
+    core: State<'_, Core>,
+    root: String,
+) -> CommandResult<devdeck_core::projects::Discovery> {
+    let core = core.read().await;
+    active_core(&core)?
+        .discover_projects(&root)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn project_launch(core: State<'_, Core>, id: String) -> CommandResult<Session> {
+    let core = core.read().await;
+    active_core(&core)?
+        .launch_project(&id, desktop_shell())
+        .await
+        .map_err(readable)
+}
+
 #[tauri::command]
 async fn terminal_create(
     core: State<'_, Core>,
     name: String,
     cwd: Option<PathBuf>,
 ) -> CommandResult<Session> {
-    let shell = std::env::var_os("SHELL")
-        .map(PathBuf::from)
-        .filter(|shell| shell.is_absolute() && shell.is_file())
-        .unwrap_or_else(|| "/bin/bash".into());
     let cwd = cwd
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .ok_or_else(|| "Enter a working directory".to_string())?;
     let core = core.read().await;
     active_core(&core)?
-        .launch(&name, Launch::shell(cwd, shell))
+        .launch(&name, Launch::shell(cwd, desktop_shell()))
         .await
         .map_err(readable)
 }
@@ -144,7 +188,11 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         terminal_input,
         terminal_resize,
         terminal_read,
-        media_now_playing
+        media_now_playing,
+        project_list,
+        project_register,
+        project_discover,
+        project_launch,
     ])
 }
 

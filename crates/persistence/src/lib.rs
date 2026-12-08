@@ -11,6 +11,12 @@ const HISTORY_PAGE_SIZE: usize = 50;
 #[derive(Clone)]
 pub struct Store(SqlitePool);
 
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct ProjectRecord {
+    pub id: i64,
+    pub path: String,
+}
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -25,6 +31,34 @@ impl Store {
             .await?;
         sqlx::migrate!().run(&pool).await?;
         Ok(Self(pool))
+    }
+
+    pub async fn register_project(&self, path: &str) -> Result<ProjectRecord> {
+        // The unique index and UPSERT resolve concurrent registrations in SQLite.
+        sqlx::query_as(
+            "INSERT INTO projects (path) VALUES (?1)
+             ON CONFLICT(path) DO UPDATE SET path = excluded.path
+             RETURNING id, path",
+        )
+        .bind(path)
+        .fetch_one(&self.0)
+        .await
+        .context("Save project")
+    }
+
+    pub async fn projects(&self) -> Result<Vec<ProjectRecord>> {
+        sqlx::query_as("SELECT id, path FROM projects ORDER BY path")
+            .fetch_all(&self.0)
+            .await
+            .context("List registered projects")
+    }
+
+    pub async fn project(&self, id: i64) -> Result<Option<ProjectRecord>> {
+        sqlx::query_as("SELECT id, path FROM projects WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+            .context("Read registered project")
     }
 
     pub async fn save(&self, session: &Session) -> Result<()> {

@@ -73,3 +73,16 @@ export const mediaApi = {
 };
 
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+export interface Project {
+  id: string;
+  path: string;
+  available: boolean;
+}
+
+export const projectApi = {
+  list: () => invoke<Project[]>('project_list'),
+  register: (path: string) => invoke<Project>('project_register', { path }),
+  discover: (root: string) => invoke<{ paths: string[]; truncated: boolean }>('project_discover', { root }),
+  launch: (id: string) => invoke<Session>('project_launch', { id }),
+};

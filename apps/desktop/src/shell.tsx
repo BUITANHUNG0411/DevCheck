@@ -73,7 +73,6 @@ export function Appearance({ theme, chooseTheme, saveError }: ReturnType<typeof 
 }
 
 const integrationDescriptions = {
-  Projects: 'Local project registration is unavailable.',
   Focus: 'The focus timer is unavailable.',
   Agents: 'Agent management is unavailable.',
 };
@@ -148,8 +147,10 @@ export function Dashboard({ terminals, nowPlaying }: { terminals: ReactNode; now
   return <div className="dashboard">
     <DashboardCard title="Active terminals" icon={TerminalSquare}>{terminals}</DashboardCard>
     <DashboardCard title="Recent projects" icon={Folder}>
-      <p className="state-label unavailable">Unavailable</p>
-      <p className="muted">Requires project registration.</p>
+      {desktop ? <p className="muted">Register or discover directories in Projects.</p> : <>
+        <p className="state-label unavailable">Unavailable</p>
+        <p className="muted">Requires project registration.</p>
+      </>}
     </DashboardCard>
     <DashboardCard title="Focus state" icon={Clock3}>
       <p className="state-label unavailable">Unavailable</p>

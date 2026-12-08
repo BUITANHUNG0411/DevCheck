@@ -1,6 +1,6 @@
 [[permission]]
 identifier = "allow-workspace"
-description = "Permit the local workspace to use terminal and media commands."
+description = "Permit the local workspace to use terminal, project, and media commands."
 commands.allow = [
     "terminal_list",
     "terminal_create",
@@ -12,4 +12,8 @@ commands.allow = [
     "terminal_resize",
     "terminal_read",
     "media_now_playing",
+    "project_list",
+    "project_register",
+    "project_discover",
+    "project_launch",
 ]

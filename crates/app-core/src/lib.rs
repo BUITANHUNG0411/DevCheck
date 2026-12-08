@@ -1,4 +1,5 @@
 pub mod media;
+pub mod projects;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use devdeck_persistence::Store;
@@ -27,7 +28,7 @@ const SHUTDOWN_REJECTION: &str = "DevDeck shut down before the terminal launched
 /// queue and is written from the session's current state when the actor takes it.
 pub struct App {
     engine: Arc<Engine>,
-    /// Read-only use: completed history pages.
+    /// Project records and completed terminal history.
     store: Store,
     /// Holds the ownership lease through launch resolution and the last write.
     persistence: actor::Handle,
@@ -156,10 +157,13 @@ impl App {
         self.engine.rename_committed(id, name).await
     }
 
-    /// Validates and registers synchronously, then hands the initial insert, the
-    /// admission recheck and the start or rejection to an App-owned task. Dropping the
-    /// returned future never leaves the registration unresolved.
-    pub async fn launch(&self, name: &str, launch: Launch) -> Result<Session> {
+    /// Resolves project paths before admission, then validates and registers
+    /// synchronously. An App-owned task handles the initial insert, admission recheck
+    /// and start or rejection, even if the caller drops the future.
+    pub async fn launch(&self, name: &str, mut launch: Launch) -> Result<Session> {
+        if let Some(id) = &launch.project_id {
+            launch.cwd = self.project_directory(id).await?;
+        }
         let mut admitted = false;
         self.admission.send_if_modified(|admission| {
             admitted = !admission.closed;

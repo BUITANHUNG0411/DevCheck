@@ -221,3 +221,62 @@ fn native_shutdown_waits_for_a_pending_rename_and_releases_ownership() {
         reopened.close().await.unwrap();
     });
 }
+
+#[test]
+fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
+    use devdeck_core::projects::{Discovery, Project};
+
+    let database = Database::new();
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    let path = database.0.join("project");
+    std::fs::create_dir(&path).unwrap();
+    let path_arg = format!(r#"{{"path":{:?}}}"#, path.to_str().unwrap());
+    let root_arg = format!(r#"{{"root":{:?}}}"#, database.0.to_str().unwrap());
+    for (command, args) in [
+        ("project_list", "{}"),
+        ("project_register", &path_arg),
+        ("project_discover", &root_arg),
+        ("project_launch", r#"{"id":"1"}"#),
+    ] {
+        let error = invoke(&other, command, args).unwrap_err();
+        assert!(error.contains("not allowed"), "{error}");
+    }
+    let error = invoke(&main, "project_register", r#"{"path":"relative"}"#).unwrap_err();
+    assert!(error.contains("absolute directory"), "{error}");
+    let oversized = format!(r#"{{"root":"/{}"}}"#, "a".repeat(4095));
+    let error = invoke(&main, "project_discover", &oversized).unwrap_err();
+    assert!(error.contains("Invalid project path"), "{error}");
+
+    let found: Discovery = invoke(&main, "project_discover", &root_arg)
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert!(
+        found
+            .paths
+            .contains(&path.canonicalize().unwrap().to_str().unwrap().to_owned())
+    );
+    let created: Project = invoke(&main, "project_register", &path_arg)
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert!(created.available);
+    std::fs::remove_dir(&path).unwrap();
+    let listed: Vec<Project> = invoke(&main, "project_list", "{}")
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+    assert_eq!(listed[0].path, created.path);
+    assert!(!listed[0].available);
+    let id = format!(r#"{{"id":"{}"}}"#, created.id);
+    let error = invoke(&main, "project_launch", &id).unwrap_err();
+    assert!(
+        error.contains("Project directory is unavailable"),
+        "{error}"
+    );
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}

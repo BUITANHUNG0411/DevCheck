@@ -1,9 +1,18 @@
 use super::{Command, Entry, Launch, Operation, ScopeManager, SessionState};
+use crate::directory::open_canonical_directory_cstr;
 use anyhow::{Context, Result, bail, ensure};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use std::{
     collections::VecDeque,
+    ffi::CString,
+    fs::File,
     io::{self, Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    },
+    path::Path,
     process::{Command as Process, Stdio},
     sync::{
         Arc,
@@ -259,6 +268,98 @@ fn reap_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
     ensure_success(output, "Stop terminal scope")
 }
 
+fn spawn_project_command(
+    builder: &CommandBuilder,
+    master_fd: RawFd,
+    path: &Path,
+    before_spawn: impl FnOnce(),
+) -> Result<std::process::Child> {
+    let path =
+        CString::new(path.as_os_str().as_bytes()).context("Project directory is unavailable")?;
+    let directory =
+        open_canonical_directory_cstr(&path).context("Project directory is unavailable")?;
+    let metadata = directory
+        .metadata()
+        .context("Read project directory identity")?;
+    let identity = (metadata.dev(), metadata.ino());
+
+    // SAFETY: master_fd belongs to the open PTY master. The ioctl opens its paired slave.
+    let slave_fd = unsafe {
+        libc::ioctl(
+            master_fd,
+            libc::TIOCGPTPEER,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_fd < 0 {
+        return Err(io::Error::last_os_error()).context("Open PTY slave for project");
+    }
+    // SAFETY: The ioctl returned a new, owned descriptor.
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let mut command = Process::new(&builder.get_argv()[0]);
+    command
+        .args(&builder.get_argv()[1..])
+        .env("SHELL", builder.get_shell())
+        .envs(builder.iter_extra_env_as_str())
+        .stdin(slave.try_clone().context("Duplicate project PTY slave")?)
+        .stdout(slave.try_clone().context("Duplicate project PTY slave")?)
+        .stderr(slave);
+
+    // portable-pty does not expose a pre-exec hook. Set up the controlling terminal
+    // here so a stale cwd can abort spawn before systemd-run starts the shell.
+    // Mark inherited descriptors close-on-exec to preserve Rust's spawn error pipe.
+    // SAFETY: The child uses only async-signal-safe operations and captures all
+    // storage and the owned directory descriptor before fork.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut mask = MaybeUninit::uninit();
+            if libc::sigemptyset(mask.as_mut_ptr()) == -1
+                || libc::sigprocmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut()) == -1
+                || libc::setsid() == -1
+                || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    3_u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) == -1
+                || libc::fchdir(directory.as_raw_fd()) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            let stale = || io::Error::from_raw_os_error(libc::ESTALE);
+            let resolved = open_canonical_directory_cstr(&path).map_err(|_| stale())?;
+            let mut stats = MaybeUninit::uninit();
+            if libc::fstat(resolved.as_raw_fd(), stats.as_mut_ptr()) == -1 {
+                return Err(stale());
+            }
+            let stats = stats.assume_init();
+            if (stats.st_dev, stats.st_ino) != identity {
+                return Err(stale());
+            }
+            Ok(())
+        });
+    }
+    before_spawn();
+    match command.spawn() {
+        Err(error) if error.raw_os_error() == Some(libc::ESTALE) => {
+            Err(error).context("Project directory is unavailable")
+        }
+        result => result.context("Launch terminal executable"),
+    }
+}
+
 fn supervise(
     entry: &Arc<Entry>,
     launch: &Launch,
@@ -283,7 +384,6 @@ fn supervise(
     let mut writer = pair.master.take_writer().context("Open PTY writer")?;
     // systemd-run stays in the foreground as the PTY's job, so the scope keeps the controlling terminal.
     let mut builder = CommandBuilder::new(&manager.run);
-    builder.cwd(&launch.cwd);
     builder.args([
         "--user",
         "--scope",
@@ -296,11 +396,15 @@ fn supervise(
     builder.args(&launch.args);
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
-    let child = process.handle.insert(
+    let launched: Box<dyn Child + Send + Sync> = if launch.project_id.is_some() {
+        Box::new(spawn_project_command(&builder, fd, &launch.cwd, || {})?)
+    } else {
+        builder.cwd(&launch.cwd);
         pair.slave
             .spawn_command(builder)
-            .context("Launch terminal executable")?,
-    );
+            .context("Launch terminal executable")?
+    };
+    let child = process.handle.insert(launched);
     drop(pair.slave);
     let pid = child.process_id();
     wait_for_scope(manager, &unit)?;
@@ -520,6 +624,33 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_launch_refuses_a_directory_renamed_after_open() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = root.join("registered");
+        let moved = root.join("moved");
+        std::fs::create_dir_all(&path).unwrap();
+        let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+        let mut builder = CommandBuilder::new("/bin/sh");
+        builder.args(["-c", ": > shell-ran"]);
+        let mut result =
+            spawn_project_command(&builder, pair.master.as_raw_fd().unwrap(), &path, || {
+                std::fs::rename(&path, &moved).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            });
+        if let Ok(child) = &mut result {
+            child.wait().unwrap();
+        }
+        let shell_ran = moved.join("shell-ran").exists() || path.join("shell-ran").exists();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Project directory is unavailable"
+        );
+        assert!(!shell_ran);
+    }
 
     #[test]
     fn child_collection_failure_with_successful_scope_cleanup_is_unreaped() {

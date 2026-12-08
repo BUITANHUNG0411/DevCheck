@@ -644,3 +644,67 @@ test('TASK-012 History refreshes an open page when a running session exits and c
   await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.commitExit('alpha'));
   await expect(history.getByRole('button', { name: /Alpha.*exited/ })).toBeVisible();
 });
+
+test('TASK-013 projects show loading, empty, errors and stale paths and confirm discovery', async ({ page }) => {
+  await page.addInitScript(() => {
+    let state = 'empty';
+    let release!: () => void;
+    const firstList = new Promise<void>(resolve => { release = resolve; });
+    const project = { id: '1', path: '/work/example', available: true };
+    window.addEventListener('devdeck-test-projects', event => {
+      state = (event as CustomEvent<string>).detail;
+      release();
+    });
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string, args: { root?: string; path?: string; id?: string }) => {
+          switch (command) {
+            case 'terminal_list': return [];
+            case 'media_now_playing': return { kind: 'ready', track: null };
+            case 'project_list':
+              await firstList;
+              if (state === 'error') throw new Error('Could not read projects');
+              return state === 'empty' ? [] : [{ ...project, available: state === 'ready' }];
+            case 'project_discover':
+              if (args.root !== '/work') throw new Error('Incorrect root');
+              return { paths: [project.path], truncated: false };
+            case 'project_register':
+              if (args.path !== project.path) throw new Error('Incorrect path');
+              state = 'ready';
+              return project;
+            case 'project_launch':
+              if (args.id !== project.id) throw new Error('Incorrect ID');
+              state = 'stale';
+              throw new Error('Project directory is unavailable');
+            default: throw new Error('Unexpected command: ' + command);
+          }
+        },
+      },
+    });
+  });
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  const list = page.getByRole('region', { name: 'Registered projects' });
+  const refresh = list.getByRole('button', { name: 'Refresh projects' });
+  const update = (state: string) => page.evaluate(value =>
+    window.dispatchEvent(new CustomEvent('devdeck-test-projects', { detail: value })), state);
+  await expect(list.getByRole('status')).toHaveText('Loading projects…');
+  await update('error');
+  await expect(list.getByRole('alert')).toHaveText('Could not read projects');
+  await update('empty');
+  await refresh.click();
+  await expect(list.getByText('No registered projects.')).toBeVisible();
+
+  await page.getByRole('textbox', { name: 'Discovery root' }).fill('/work');
+  await page.getByRole('button', { name: 'Find directories' }).click();
+  const confirm = page.getByRole('button', { name: 'Register /work/example' });
+  await expect(confirm).toBeVisible();
+  await expect(list.getByText('No registered projects.')).toBeVisible();
+  await confirm.click();
+  const launch = list.getByRole('button', { name: 'Open terminal for /work/example' });
+  await launch.click();
+  await expect(list.getByRole('alert')).toHaveText('Project directory is unavailable');
+  await expect(list.getByText('Directory unavailable', { exact: true })).toBeVisible();
+  await expect(launch).toHaveCount(0);
+});

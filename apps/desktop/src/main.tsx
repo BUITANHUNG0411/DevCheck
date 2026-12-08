@@ -2,6 +2,7 @@ import { ArrowRight, ChevronRight, CircleDot, Folder, Pencil, Plus, RotateCcw, S
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { desktop, errorMessage, finished, terminalApi, type Session } from './terminal-api';
+import { Projects } from './Projects';
 import { TerminalView } from './TerminalView';
 import { PANES, selectSession, type Pane, type PaneIds } from './terminal-selection';
 import { Appearance, Dashboard, destinations, NowPlayingBody, UnavailableView, useNowPlaying, useTheme, type Destination } from './shell';
@@ -302,7 +303,12 @@ function App() {
             : <button disabled={!desktop} onClick={split}>Split terminal</button>}
         </div>}
         {page === 'Settings' && <Appearance {...theme} />}
-        {(page === 'Projects' || page === 'Focus' || page === 'Agents') && <UnavailableView page={page} />}
+        {page === 'Projects' && <Projects onLaunch={session => {
+          setError('');
+          showLaunched(focusedPane, session);
+          navigate('Terminal');
+        }} />}
+        {(page === 'Focus' || page === 'Agents') && <UnavailableView page={page} />}
         <div hidden={!terminalPage}>
           {error && !dialog && <div className="error" role="alert"><span>{error}</span><button className="icon-button" aria-label="Dismiss error" onClick={() => setError('')}><X size={16} /></button></div>}
           <section aria-label="Integrated terminal" className="terminal-panes"

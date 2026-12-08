@@ -1,3 +1,4 @@
+pub mod directory;
 mod pty;
 #[doc(hidden)]
 pub mod test_support;
@@ -718,11 +719,16 @@ impl Engine {
             launch.cwd.is_absolute(),
             "Enter an absolute working directory"
         );
-        launch.cwd = launch
+        let canonical = launch
             .cwd
             .canonicalize()
             .context("Open working directory")?;
-        ensure!(launch.cwd.is_dir(), "Working path must be a directory");
+        ensure!(canonical.is_dir(), "Working path must be a directory");
+        ensure!(
+            launch.project_id.is_none() || canonical == launch.cwd,
+            "Project directory is unavailable"
+        );
+        launch.cwd = canonical;
         ensure!(
             launch.executable.is_absolute(),
             "Executable must be an absolute path"
