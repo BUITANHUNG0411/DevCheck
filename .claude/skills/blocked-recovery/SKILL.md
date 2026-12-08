@@ -31,4 +31,4 @@ Commit any accepted correction, then `run requeue TASK-NNN` (refuses at the atte
 ## Repeated failure
 Same signature twice → stop that approach. Identify what is unverified, reproduce independently, choose a materially different strategy (root cause analysis with `gpt-6.2-sol` high). Never resend the same prompt reworded.
 
-Escalate only per `CLAUDE.md`, with blocker, evidence, recovery tried, remaining options and the decision needed.
+Escalate only per `CLAUDE.md`, with blocker, evidence, recovery tried, remaining options and the decision needed. Before escalating, sync the executive-review snapshot per `AGENTS.md` §17 (checkpoints B and E).

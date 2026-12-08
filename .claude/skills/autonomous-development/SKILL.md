@@ -22,6 +22,6 @@ Start or resume: the `systemd-run` command in `docs/development/autonomous-harne
 3. Runner exited `STOPPED`/`BLOCKED`, or a task is BLOCKED → `blocked-recovery`.
 4. Work the runner cannot do (fallback implementation, supervisor repair) → `agent-delegation`, then commit the accepted change and `requeue`/`resume`.
 
-Checkpoint per task, one line: task, status, worker/model, commit or candidate, gate result, review verdict, attempts, blocker, next ready task.
+After an accepted task, push per `AGENTS.md` §17 (checkpoint A). Checkpoint per task, one line: task, status, worker/model, commit or candidate, gate result, review verdict, attempts, blocker, next ready task.
 
 Stop only for an escalation listed in `CLAUDE.md`.
