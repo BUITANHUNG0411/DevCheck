@@ -11,7 +11,7 @@ When a reliable percentage is visible: >50% normal; 20–50% trim context and pr
 
 Routing:
 - Deterministic work (git, tests, formatter, logs, journal) → shell or runner, never a model.
-- Implementation → Codex `gpt-6-luna` medium; `gpt-6.2-sol` medium only for complex work.
+- Implementation → Codex `gpt-6.2-sol` medium (owner decision 2026-12-08: `gpt-6-luna` stalled on every task).
 - Review → Codex `gpt-6.2-sol` medium; high only for security-sensitive changes.
 - Codex quota confirmed exhausted → Haiku implements, fresh Opus reviews. Haiku and Opus share the Claude Pro quota.
 - Claude Pro nearly exhausted → minimise Opus turns, keep enough for review and acceptance; if unavailable, checkpoint.

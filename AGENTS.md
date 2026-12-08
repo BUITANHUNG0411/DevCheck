@@ -83,7 +83,7 @@ Check the tree before referencing additional files or APIs. Place new work in an
   | Agent | Role | Default model and effort |
   | --- | --- | --- |
   | **Claude Code (Opus)** | Tech Lead, architect, supervisor, planner, recovery and integration authority, final acceptance. May edit code, tests, harness, configuration and instructions directly when a change is small, deterministic or faster than delegation; otherwise delegates. | Opus, medium |
-  | **Codex CLI** | Primary coding worker (`edit`, scoped write) and primary independent reviewer (`review`, read-only). Also root cause analysis and security review. | Edit: `gpt-6-luna`, medium (`gpt-6.2-sol`, medium for complex work). Review: `gpt-6.2-sol`, medium; high for security-sensitive changes or root cause analysis that medium did not resolve. |
+  | **Codex CLI** | Primary coding worker (`edit`, scoped write) and primary independent reviewer (`review`, read-only). Also root cause analysis and security review. | Edit: `gpt-6.2-sol`, medium (runner default since 2026-12-08; `gpt-6-luna` stalled on every task). Review: `gpt-6.2-sol`, medium; high for security-sensitive changes or root cause analysis that medium did not resolve. |
   | **Claude Haiku** | Fallback coding worker when Codex quota exhaustion is confirmed. Receives a concise, bounded task specification; never repository-wide discovery or architecture. | Haiku, medium if supported |
   | **Fresh Claude Opus** | Fallback independent reviewer when Codex cannot review. Read-only; receives the diff, requirements and evidence, not the implementation conversation. | Opus, medium |
 

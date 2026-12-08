@@ -24,7 +24,7 @@ TERMINAL = {"DONE", "BLOCKED"}
 ATTEMPTS = 6
 ROLE_ALLOWLIST = {"edit": ("codex",), "review": ("codex",)}
 # (model, reasoning effort) per role; raise effort only with evidence it is needed.
-MODELS = {"edit": ("gpt-6-luna", "medium"), "review": ("gpt-6.2-sol", "medium")}
+MODELS = {"edit": ("gpt-6.2-sol", "medium"), "review": ("gpt-6.2-sol", "medium")}
 LOG_LIMIT = 10 * 1024 * 1024
 TOOLS = Path(__file__).resolve().parent
 

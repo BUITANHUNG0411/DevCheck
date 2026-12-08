@@ -14,7 +14,7 @@ Task ID; the relevant requirement lines; exact write paths; base revision and ex
 Work in a scratch clone of the candidate, never the user's worktree:
 ```sh
 git clone -q --no-local "$repo" "$w" && git -C "$w" checkout -q --detach <base> && git -C "$w" apply <patch>
-codex exec -C "$w" -m gpt-6-luna -c 'model_reasoning_effort="medium"' --ignore-user-config \
+codex exec -C "$w" -m gpt-6.2-sol -c 'model_reasoning_effort="medium"' --ignore-user-config \
   --json --color never -s workspace-write -c 'approval_policy="never"' -c 'web_search="disabled"' \
   --output-schema schema.json -o out.json - < prompt.txt > events.jsonl 2> err.txt
 ```

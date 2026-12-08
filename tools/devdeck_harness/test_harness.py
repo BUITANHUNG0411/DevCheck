@@ -365,7 +365,7 @@ class SchedulerTest(unittest.TestCase):
             edit = h.codex_args(self.root, "edit", ("safe/",))
             review = h.codex_args(self.root, "review")
         pairs = lambda args: list(zip(args, args[1:]))
-        self.assertEqual(edit[edit.index("-m") + 1], "gpt-6-luna")
+        self.assertEqual(edit[edit.index("-m") + 1], "gpt-6.2-sol")
         self.assertEqual(review[review.index("-m") + 1], "gpt-6.2-sol")
         for args in (edit, review):
             self.assertIn(("-c", 'model_reasoning_effort="medium"'), pairs(args))
