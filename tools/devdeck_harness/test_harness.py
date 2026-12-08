@@ -3,6 +3,7 @@ import unittest
 import shutil
 from unittest.mock import Mock, patch
 from pathlib import Path
+import hashlib
 import json
 import subprocess
 
@@ -638,7 +639,7 @@ def finding(kind, text="x", owner=""):
     return {"class": kind, "severity": "Medium", "summary": text, "owner": owner}
 
 
-class SupervisorCandidateTest(unittest.TestCase):
+class SupervisorFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -688,6 +689,8 @@ class SupervisorCandidateTest(unittest.TestCase):
     def events(self):
         return [r[0] for r in self.db.execute("SELECT detail FROM events WHERE task='TASK-001' ORDER BY number")]
 
+
+class SupervisorCandidateTest(SupervisorFixture):
     def test_candidate_outside_scope_is_rejected(self):
         bad = self.make_patch("outside", {"other.txt": "changed\n"})
         with self.assertRaisesRegex(ValueError, "approved write scope"):
@@ -1014,6 +1017,192 @@ class ReviewClassificationTest(unittest.TestCase):
         self.assertNotIn("LEDGER", h.reviewer_prompt(task, "a" * 40, "passed", ["x.rs"]))
         self.assertIn("findings", h.REVIEW_SCHEMA["required"])
         self.assertEqual(set(h.FINDING["required"]), set(h.FINDING["properties"]))
+
+
+ACCEPTANCE = """# TASK-001 acceptance
+| ID | Situation |
+|---|---|
+| **A1** | Value becomes new. |
+| **A2** | Other file is kept. |
+"""
+
+
+def based(kind, text, basis, owner=""):
+    return {**finding(kind, text, owner), "basis": basis}
+
+
+class AcceptanceBasisTest(unittest.TestCase):
+    items = frozenset({"A1", "A2"})
+
+    def test_valid_bases_keep_blocking(self):
+        for basis in ("A1", "A1, A2", "A1; A2", "A1 and A2", "A2: fails", "A2 (fails)", "SECURITY",
+                      "REGRESSION: rename worked on base", "REGRESSION - list showed 51 rows"):
+            self.assertIsNone(h.basis_downgrade(based("BLOCKING", "x", basis), self.items), basis)
+
+    def test_invalid_bases_downgrade(self):
+        for basis in ("NONE", "", "invariant I4", "A3", "A1, A9", "A1; A9", "A1 A9", "REGRESSION",
+                      "REGRESSION:  ", "REGRESSION: -", "REGRESSION: x", "a1"):
+            self.assertIsNotNone(h.basis_downgrade(based("BLOCKING", "x", basis), self.items), basis)
+
+    def test_apply_acceptance_downgrades_only_invalid_blocking(self):
+        good, bad = based("BLOCKING", "real", "A1"), based("BLOCKING", "new race", "NONE")
+        later = based("FOLLOW-UP", "ipc", "NONE", "TASK-010")
+        review, downgrades = h.apply_acceptance({"decision": "repair", "findings": [good, bad, later]}, self.items)
+        self.assertEqual([d[0] for d in downgrades], [bad])
+        self.assertEqual(review["findings"][1]["class"], "FOLLOW-UP")
+        self.assertEqual(review["findings"][1]["owner"], "BACKLOG")
+        self.assertEqual(h.classify_review(review, h.FINDING_WITH_BASIS)[0], "repair")
+        only_bad, _ = h.apply_acceptance({"decision": "repair", "findings": [bad, later]}, self.items)
+        self.assertEqual(h.classify_review(only_bad, h.FINDING_WITH_BASIS), ("accept", [], only_bad["findings"]))
+
+    def test_items_come_only_from_table_rows_outside_fences(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            h.git(repo, "init", "-q")
+            h.git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q",
+                  "--allow-empty", "-m", "empty")
+            base = h.head(repo)
+            self.assertIsNone(h.acceptance_at(repo, "TASK-001", base))
+            path = repo / h.ACCEPTANCE_DIR / "TASK-001.md"
+            path.parent.mkdir(parents=True)
+
+            def commit(data, mode=0o644):
+                path.write_bytes(data)
+                path.chmod(mode)
+                h.git(repo, "add", "--", str(path.relative_to(repo)))
+                h.git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+                return h.head(repo)
+
+            text = ACCEPTANCE + "```\n| A9 | example only |\n```\n"
+            found = h.acceptance_at(repo, "TASK-001", commit(text.encode(), 0o755))
+            self.assertEqual(found[2], frozenset({"A1", "A2"}))
+            self.assertEqual(found[1], hashlib.sha256(text.encode()).hexdigest())
+            with self.assertRaisesRegex(h.AcceptanceUnusable, "no A<n>"):
+                h.acceptance_at(repo, "TASK-001", commit(b"- **A1** list item\n"))
+            bad = b"| **A1** | \xff |\n"
+            with self.assertRaisesRegex(h.AcceptanceUnusable, hashlib.sha256(bad).hexdigest()):
+                h.acceptance_at(repo, "TASK-001", commit(bad))
+            self.assertIn(hashlib.sha256(bad).hexdigest(), h.acceptance_note(repo, "TASK-001", h.head(repo)))
+            with self.assertRaises(subprocess.CalledProcessError):
+                h.acceptance_at(repo, "TASK-001", "0" * 40)
+            self.assertIn("lookup failed", h.acceptance_note(repo, "TASK-001", "0" * 40))
+
+    def test_basis_is_required_with_acceptance_and_rejected_without(self):
+        with self.assertRaises(ValueError):
+            h.classify_review({"decision": "accept", "findings": [finding("FOLLOW-UP")]}, h.FINDING_WITH_BASIS)
+        with self.assertRaises(ValueError):
+            h.classify_review({"decision": "accept", "findings": [based("FOLLOW-UP", "x", "NONE")]})
+        self.assertEqual(set(h.FINDING_WITH_BASIS["required"]), set(h.FINDING_WITH_BASIS["properties"]))
+
+    def test_prompt_includes_acceptance_verbatim(self):
+        task = h.Task("TASK-001", (), "t", "TODO", "Value.")
+        prompt = h.reviewer_prompt(task, "a" * 40, "passed", ["x"], None, ACCEPTANCE)
+        self.assertIn(ACCEPTANCE, prompt)
+        self.assertIn("basis", prompt)
+        self.assertNotIn("an AGENTS.md or approved-plan invariant", prompt)
+        self.assertNotIn("ACCEPTANCE", h.reviewer_prompt(task, "a" * 40, "passed", ["x"]))
+
+
+class AcceptanceDriveTest(SupervisorFixture):
+    def commit_acceptance(self, text=ACCEPTANCE):
+        path = self.repo / h.ACCEPTANCE_DIR / "TASK-001.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+        h.git(self.repo, "add", "--", str(path.relative_to(self.repo)))
+        h.git(self.repo, "commit", "-q", "-m", "acceptance")
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def test_downgraded_findings_accept_and_are_journaled_with_digest(self):
+        digest = self.commit_acceptance()
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        seen = {}
+
+        def provider(checkout, prompt, mode, schema, *_):
+            seen["prompt"], seen["schema"] = prompt, json.loads(Path(schema).read_text())
+            return {"decision": "repair", "summary": "races", "findings": [
+                based("BLOCKING", "deeper race", "NONE"), based("BLOCKING", "unknown item", "A7"),
+                based("BLOCKING", "vague regression", "REGRESSION")]}, {}
+
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        self.assertIn(ACCEPTANCE, seen["prompt"])
+        self.assertIn("basis", seen["schema"]["properties"]["findings"]["items"]["required"])
+        events = self.events()
+        self.assertTrue(any("attempt started" in e and f"sha256={digest}" in e for e in events))
+        self.assertEqual(sum("downgraded BLOCKING -> FOLLOW-UP" in e and digest in e for e in events), 3)
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "DONE")
+
+    def test_valid_basis_still_blocks(self):
+        self.commit_acceptance()
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        provider = Mock(return_value=({"decision": "repair", "summary": "bad", "findings": [
+            based("BLOCKING", "value wrong", "A1")]}, {}))
+        self.assertEqual(self.run_drive(provider), "BLOCKED")
+        self.assertIn("basis A1] value wrong", h.state(self.db, "TASK-001")["evidence"])
+
+    def test_malformed_report_is_not_repaired_by_downgrade(self):
+        self.commit_acceptance()
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        bad = {**based("BLOCKING", "race", "NONE"), "owner": None}
+        provider = Mock(return_value=({"decision": "repair", "summary": "x", "findings": [bad]}, {}))
+        self.assertEqual(self.run_drive(provider), "STOPPED")
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "REVIEW_WAIT")
+
+    def test_git_failure_or_oversized_prompt_keeps_review_wait(self):
+        self.commit_acceptance()
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        provider = Mock(return_value=({"decision": "accept", "summary": "ok", "findings": []}, {}))
+        error = subprocess.CalledProcessError(128, ["git"])
+        with patch.object(h, "acceptance_at", side_effect=error):
+            self.assertEqual(self.run_drive(provider), "STOPPED")
+        (self.state / "stop").unlink()
+        with patch.object(h, "reviewer_prompt", return_value="x" * (h.PROMPT_LIMIT + 1)):
+            self.assertEqual(self.run_drive(provider), "STOPPED")
+        provider.assert_not_called()
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("REVIEW_WAIT", 1))
+        (self.state / "stop").unlink()
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 1)
+
+    def test_resumed_review_applies_acceptance_without_charging_again(self):
+        digest = self.commit_acceptance()
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        down = Mock(side_effect=ValueError("transport down"))
+        self.assertEqual(self.run_drive(down), "STOPPED")
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "REVIEW_WAIT")
+        (self.state / "stop").unlink()
+        seen = {}
+
+        def provider(checkout, prompt, mode, schema, *_):
+            seen["prompt"], seen["schema"] = prompt, json.loads(Path(schema).read_text())
+            return {"decision": "repair", "summary": "race", "findings": [based("BLOCKING", "race", "NONE")]}, {}
+
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        self.assertIn(ACCEPTANCE, seen["prompt"])
+        self.assertIn("basis", seen["schema"]["properties"]["findings"]["items"]["required"])
+        self.assertTrue(any("downgraded" in e and digest in e for e in self.events()))
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("DONE", 1))
+
+    def test_without_acceptance_file_schema_and_rules_unchanged(self):
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        seen = {}
+
+        def provider(checkout, prompt, mode, schema, *_):
+            seen["schema"] = json.loads(Path(schema).read_text())
+            return {"decision": "repair", "summary": "bad", "findings": [finding("BLOCKING", "value wrong")]}, {}
+
+        self.assertEqual(self.run_drive(provider), "BLOCKED")
+        self.assertEqual(seen["schema"], h.REVIEW_SCHEMA)
+        self.assertFalse(any("acceptance" in e for e in self.events()))
+
+    def test_acceptance_without_items_keeps_candidate_in_review_wait(self):
+        self.commit_acceptance("# empty\n")
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        provider = Mock(return_value=({"decision": "accept", "summary": "ok", "findings": []}, {}))
+        self.assertEqual(self.run_drive(provider), "STOPPED")
+        provider.assert_not_called()
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "REVIEW_WAIT")
 
 
 class WorkerToolchainTest(unittest.TestCase):

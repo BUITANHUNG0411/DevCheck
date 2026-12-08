@@ -511,9 +511,91 @@ REVIEW_SCHEMA = {
     }, "required": ["decision", "summary", "findings"], "additionalProperties": False,
 }
 LEDGER_LIMIT = 12000
+# H1: a frozen acceptance list closes the set of reasons a finding may block.
+FINDING_WITH_BASIS = {
+    "type": "object", "properties": {**FINDING["properties"], "basis": {"type": "string"}},
+    "required": FINDING["required"] + ["basis"], "additionalProperties": False,
+}
+REVIEW_SCHEMA_WITH_BASIS = {**REVIEW_SCHEMA, "properties": {
+    **REVIEW_SCHEMA["properties"], "findings": {"type": "array", "items": FINDING_WITH_BASIS}}}
+ACCEPTANCE_DIR = "docs/development/acceptance"
+ACCEPTANCE_LIMIT = 32 * 1024
+PROMPT_LIMIT = 65535  # invoke() writes the whole prompt to stdin in one bounded write.
+ITEM_ROW = re.compile(r"^\|\s*(?:\*\*)?(A\d+)(?:\*\*)?\s*\|", re.M)
+CITATION = re.compile(r"A\d+(?:\s*(?:[,;/+&]|\band\b)\s*A\d+)*")
 
 
-def classify_review(review):
+class AcceptanceUnusable(ValueError):
+    """A frozen acceptance file exists at the base but cannot be used; carries its digest."""
+
+
+def acceptance_at(root, task_id, base):
+    """Return (text, sha256, item ids) of the task's frozen acceptance file at base, or None.
+
+    Absence is established by a successful tree lookup with no entry; any Git failure
+    raises subprocess.CalledProcessError. Items are the A<n> IDs in the first cell of
+    Markdown table rows (`| **A1** | ...` or `| A1 | ...`) outside fenced code blocks.
+    A present file that is not a regular blob, too large, not UTF-8 or lists no item
+    raises AcceptanceUnusable, whose message includes the committed bytes' SHA-256.
+    """
+    path = f"{ACCEPTANCE_DIR}/{task_id}.md"
+    listing = git(root, "ls-tree", "-z", base, "--", path).decode()
+    if not listing:
+        return None
+    meta = listing.split("\t", 1)[0].split()
+    if len(meta) != 3 or meta[1] != "blob" or meta[0] not in {"100644", "100755"}:
+        raise AcceptanceUnusable(f"{path} at {base[:12]} is not a regular file")
+    data = git(root, "cat-file", "blob", meta[2])
+    digest = hashlib.sha256(data).hexdigest()
+    if len(data) > ACCEPTANCE_LIMIT:
+        raise AcceptanceUnusable(f"{path} sha256={digest} exceeds {ACCEPTANCE_LIMIT} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise AcceptanceUnusable(f"{path} sha256={digest} is not UTF-8") from error
+    unfenced = re.sub(r"^(```|~~~).*?^\1[^\n]*$", "", text, flags=re.M | re.S)
+    items = frozenset(ITEM_ROW.findall(unfenced))
+    if not items:
+        raise AcceptanceUnusable(f"{path} sha256={digest} lists no A<n> table rows")
+    return text, digest, items
+
+
+def basis_downgrade(item, items):
+    """Return why a BLOCKING finding has no valid basis under the acceptance file, or None."""
+    basis = item["basis"].strip()
+    citation = CITATION.match(basis)
+    if citation:
+        rest = basis[citation.end():]
+        if rest and not re.match(r"\s*[:\-\u2013\u2014(]", rest):
+            return "criterion citation is malformed"
+        unknown = sorted(set(re.findall(r"A\d+", citation[0])) - items)
+        return f"cites {', '.join(unknown)} absent from the acceptance list" if unknown else None
+    kind = re.match(r"(REGRESSION|SECURITY|NONE)\b\s*[:\-\u2013\u2014]?\s*", basis)
+    if not kind or kind[1] == "NONE":
+        return "basis is NONE or unrecognised"
+    if kind[1] == "REGRESSION" and len(re.findall(r"[A-Za-z][A-Za-z0-9_`'.()-]*", basis[kind.end():])) < 2:
+        return "REGRESSION without the base behaviour named"
+    return None
+
+
+def apply_acceptance(review, items):
+    """Downgrade BLOCKING findings without a valid basis to FOLLOW-UP owned by BACKLOG.
+
+    The report must already have passed classify_review(review, FINDING_WITH_BASIS).
+    Returns (review, downgrades) where downgrades lists (finding, reason).
+    """
+    updated, downgrades = [], []
+    for item in review["findings"]:
+        if item["class"] == "BLOCKING":
+            reason = basis_downgrade(item, items)
+            if reason:
+                downgrades.append((item, reason))
+                item = {**item, "class": "FOLLOW-UP", "owner": "BACKLOG"}
+        updated.append(item)
+    return {**review, "findings": updated}, downgrades
+
+
+def classify_review(review, finding=FINDING):
     """Validate a review report and return (decision, blocking, follow_ups).
 
     The report must carry a findings list whose entries match FINDING. repair requires at
@@ -527,8 +609,8 @@ def classify_review(review):
     if not isinstance(findings, list):
         raise ValueError("Review report has no findings list")
     for item in findings:
-        if (not isinstance(item, dict) or set(item) != set(FINDING["properties"])
-                or not all(isinstance(item[key], str) for key in FINDING["properties"])
+        if (not isinstance(item, dict) or set(item) != set(finding["properties"])
+                or not all(isinstance(item[key], str) for key in finding["properties"])
                 or item["class"] not in {"BLOCKING", "FOLLOW-UP"} or not item["summary"].strip()):
             raise ValueError("Review findings are malformed")
     blocking = [item for item in findings if item["class"] == "BLOCKING"]
@@ -546,7 +628,8 @@ def classify_review(review):
 def finding_text(items):
     return " | ".join(
         f"[{item['class']}{'/' + str(item.get('severity')) if item.get('severity') else ''}"
-        f"{' owner ' + str(item.get('owner')) if item.get('owner') else ''}] {item.get('summary', '')}"
+        f"{' owner ' + str(item.get('owner')) if item.get('owner') else ''}"
+        f"{' basis ' + str(item.get('basis')) if item.get('basis') else ''}] {item.get('summary', '')}"
         for item in items
     )
 
@@ -602,7 +685,7 @@ def task_prompt(task, base, scopes, previous):
     )
 
 
-def reviewer_prompt(task, base, checks, diff_paths, ledger=None):
+def reviewer_prompt(task, base, checks, diff_paths, ledger=None, acceptance=None):
     prior = ""
     if ledger:
         prior = (
@@ -610,18 +693,36 @@ def reviewer_prompt(task, base, checks, diff_paths, ledger=None):
             "verify every claim against the code, do not trust it): <<<LEDGER\n"
             f"{ledger[:LEDGER_LIMIT]}\nLEDGER>>> "
         )
+    if acceptance:
+        rules = (
+            f"Frozen acceptance list for {task.id} (verbatim; it closes the set of blocking reasons): "
+            f"<<<ACCEPTANCE\n{acceptance}\nACCEPTANCE>>> "
+            "List every finding in findings and set basis on each one. A finding may be BLOCKING only "
+            "with basis A<n> (the candidate fails that listed item), REGRESSION: <behaviour that works "
+            "on the base commit and fails with this diff>, or SECURITY (sandbox, IPC validation, "
+            "secrets, or signalling a process DevDeck does not own). Every other finding is FOLLOW-UP "
+            "with basis NONE and an owner task or BACKLOG; the coordinator downgrades a BLOCKING "
+            "finding without a valid basis. Return repair only when at least one finding is BLOCKING; "
+            "FOLLOW-UP findings alone never justify repair and are recorded as evidence. Return accept "
+            "only when the entire task is evidenced, or blocked for a prerequisite the implementer "
+            "cannot safely obtain."
+        )
+    else:
+        rules = (
+            "List every finding in findings and classify each one. BLOCKING: it violates the observable "
+            "acceptance, an AGENTS.md or approved-plan invariant, or security, or it is a regression this "
+            "diff introduces. FOLLOW-UP: it is pre-existing on the base or owned by a named later task; put "
+            "that task ID in owner. Return repair only when at least one finding is BLOCKING; FOLLOW-UP "
+            "findings alone never justify repair and are recorded as evidence. Return accept only when the "
+            "entire task is evidenced, or blocked for a prerequisite the implementer cannot safely obtain."
+        )
     return (
         f"Independently review the checked-out candidate commit against {base} for {task.id}. "
         f"Observable acceptance: {task.detail} Candidate changes: {', '.join(diff_paths)}. "
         f"The coordinator's fixed commands finished as follows: {checks}. {prior}"
         "Inspect the actual git diff and connected code. Look for missing behavior, weak tests, "
         "security regressions, and changes outside the approved scope. The workspace is read-only. "
-        "List every finding in findings and classify each one. BLOCKING: it violates the observable "
-        "acceptance, an AGENTS.md or approved-plan invariant, or security, or it is a regression this "
-        "diff introduces. FOLLOW-UP: it is pre-existing on the base or owned by a named later task; put "
-        "that task ID in owner. Return repair only when at least one finding is BLOCKING; FOLLOW-UP "
-        "findings alone never justify repair and are recorded as evidence. Return accept only when the "
-        "entire task is evidenced, or blocked for a prerequisite the implementer cannot safely obtain."
+        + rules
     )
 
 
@@ -710,8 +811,8 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, fo
         # Stays IN_PROGRESS until review wait, so an interrupted attempt is refunded
         # and retried with the same patch.
         transition(db, task.id, "IN_PROGRESS",
-                   f"supervisor candidate attempt started; origin=supervisor sha256={supervisor['sha256']}",
-                   base=base, unit=unit)
+                   f"supervisor candidate attempt started; origin=supervisor sha256={supervisor['sha256']}"
+                   + acceptance_note(root, task.id, base), base=base, unit=unit)
         provider_facts = {"provider": "supervisor", "sha256": supervisor["sha256"], "patch": supervisor["patch"]}
         try:
             verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter,
@@ -770,7 +871,8 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, fo
                    "Hand completed code and tests to the coordinator with decision implemented and "
                    "list unexecuted checks. The independent offline gates run them before review. "
                    "Report missing implementation separately.")
-    transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
+    transition(db, task.id, "IN_PROGRESS", "provider attempt started" + acceptance_note(root, task.id, base),
+               base=base, unit=unit)
     try:
         extra = {"toolchain": toolchain} if toolchain else {}
         report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes, **extra)
@@ -792,6 +894,21 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, fo
     transition(db, task.id, "IMPLEMENTED", detail, base=base, unit=unit)
     verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter)
     finish_review(root, db, task, state(db, task.id), provider)
+
+
+def acceptance_note(root, task_id, base):
+    """Journal suffix naming the frozen acceptance input; never raises.
+
+    A lookup failure here does not bypass H1: finish_review reads the file again and keeps
+    the candidate in review wait if it still cannot.
+    """
+    try:
+        found = acceptance_at(root, task_id, base)
+    except AcceptanceUnusable as error:
+        return f"; acceptance file unusable: {bounded_summary(str(error))}"
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"; acceptance lookup failed: {bounded_summary(str(error))}"
+    return f"; acceptance {ACCEPTANCE_DIR}/{task_id}.md sha256={found[1]}" if found else ""
 
 
 def verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter, origin="codex"):
@@ -855,26 +972,41 @@ def finish_review(root, db, task, row, provider):
     if head(root) != base or head(check_repo) != candidate or not clean(check_repo):
         raise ValueError("Pending review candidate or integration base changed")
     verification = json.loads((attempt / "verification.json").read_text())
+    try:
+        acceptance = acceptance_at(root, task.id, base)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # A present but unusable or unreadable frozen list must never fall back to open-ended review.
+        raise ReviewUnavailable(f"Acceptance file unusable; candidate retained: {error}") from error
     schema, output = attempt / "review-schema.json", attempt / "report.json"
-    schema.write_text(json.dumps(REVIEW_SCHEMA))
+    schema.write_text(json.dumps(REVIEW_SCHEMA_WITH_BASIS if acceptance else REVIEW_SCHEMA))
     output.unlink(missing_ok=True)
     ledger_path = attempt.parent / f"{task.id.lower()}-findings.md"
     ledger = ledger_path.read_text(errors="replace") if ledger_path.is_file() and not ledger_path.is_symlink() else None
+    prompt = reviewer_prompt(task, base, verification["checks"], verification["paths"], ledger,
+                             acceptance[0] if acceptance else None)
+    if len(prompt.encode()) > PROMPT_LIMIT:
+        raise ReviewUnavailable(f"Reviewer prompt exceeds {PROMPT_LIMIT} bytes; candidate retained")
     try:
-        review, reviewer_facts = provider(
-            check_repo, reviewer_prompt(task, base, verification["checks"], verification["paths"], ledger),
-            "review", schema, output, row["unit"] + "-review",
-        )
+        review, reviewer_facts = provider(check_repo, prompt, "review", schema, output, row["unit"] + "-review")
     except ReviewUnavailable:
         output.unlink(missing_ok=True)
         raise
     except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
         output.unlink(missing_ok=True)
         raise ReviewUnavailable("Independent review transport failed; candidate retained") from error
+    downgrades = []
     try:
-        decision, blocking, follow_ups = classify_review(review)
+        if acceptance:
+            classify_review(review, FINDING_WITH_BASIS)  # validate the report as returned
+            review, downgrades = apply_acceptance(review, acceptance[2])
+            decision, blocking, follow_ups = classify_review(review, FINDING_WITH_BASIS)
+        else:
+            decision, blocking, follow_ups = classify_review(review)
     except ValueError as error:
         raise ReviewUnavailable(f"Independent review report is inconsistent; candidate retained: {error}") from error
+    for item, reason in downgrades:
+        note(db, task.id, f"Review finding downgraded BLOCKING -> FOLLOW-UP (owner BACKLOG; acceptance "
+                          f"sha256={acceptance[1]}): {reason}: {bounded_summary(item.get('summary'))}")
     summary = bounded_summary(review.get("summary"))
     for item in blocking + follow_ups:
         note(db, task.id, f"Review finding: {bounded_summary(finding_text([item]))}")
