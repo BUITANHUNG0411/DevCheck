@@ -1,0 +1,1919 @@
+diff --git a/crates/app-core/src/lib.rs b/crates/app-core/src/lib.rs
+index fc7efc7..d3ce02a 100644
+--- a/crates/app-core/src/lib.rs
++++ b/crates/app-core/src/lib.rs
+@@ -1,6 +1,6 @@
+ use anyhow::{Context, Result, anyhow, ensure};
+ use devdeck_persistence::Store;
+-use devdeck_terminal::{Engine, Launch, LifecycleQueue, Session};
++use devdeck_terminal::{Engine, Launch, LifecycleQueue, LifecycleUpdate, Session};
+ use std::{
+     fs::{File, OpenOptions},
+     path::Path,
+@@ -79,11 +79,27 @@ impl App {
+         engine: Arc<Engine>,
+         changes: LifecycleQueue,
+         ownership: File,
++    ) -> Self {
++        Self::assemble_with(store, engine, changes, ownership, LifecycleUpdate::sessions)
++    }
++
++    fn assemble_with(
++        store: Store,
++        engine: Arc<Engine>,
++        changes: LifecycleQueue,
++        ownership: File,
++        collect: actor::Collect,
+     ) -> Self {
+         let admission = Arc::new(watch::Sender::new(Admission::default()));
+         let launches = Some((Arc::clone(&engine), admission.subscribe()));
+         Self {
+-            persistence: actor::Handle::spawn(store.clone(), changes, Some(ownership), launches),
++            persistence: actor::Handle::spawn_with(
++                store.clone(),
++                changes,
++                Some(ownership),
++                launches,
++                collect,
++            ),
+             engine,
+             store,
+             admission,
+@@ -155,18 +171,25 @@ impl App {
+         self.persistence.set_drain_deadline(deadline);
+         self.engine.request_shutdown();
+         let mut admission = self.admission.subscribe();
+-        timeout_at(
++        match timeout_at(
+             deadline,
+             admission.wait_for(|admission| admission.pending == 0),
+         )
+         .await
+-        .context(SHUTDOWN_PERSISTENCE_ERROR)?
+-        .context("Wait for pending terminal launches")?;
++        {
++            Ok(Ok(_)) => {}
++            Ok(Err(error)) => return Err(error).context("Wait for pending terminal launches"),
++            Err(_) => {
++                self.engine
++                    .mark_persistence_degraded(SHUTDOWN_PERSISTENCE_ERROR);
++                return Err(anyhow!(SHUTDOWN_PERSISTENCE_ERROR));
++            }
++        }
+         let settle_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+         let settled = timeout_at(settle_deadline, self.engine.wait_for_supervisors()).await;
+         // The final batch queues behind every write already queued and writes the
+         // current state of every resolved session.
+-        let committed = timeout_at(deadline, async {
++        let committed = match timeout_at(deadline, async {
+             self.engine
+                 .persist_all(deadline)
+                 .await?
+@@ -174,9 +197,20 @@ impl App {
+                 .context("Terminal persistence closed before the final batch")?
+         })
+         .await
+-        .context(SHUTDOWN_PERSISTENCE_ERROR)?;
++        {
++            Ok(committed) => committed,
++            Err(_) => {
++                self.engine
++                    .mark_persistence_degraded(SHUTDOWN_PERSISTENCE_ERROR);
++                return Err(anyhow!(SHUTDOWN_PERSISTENCE_ERROR));
++            }
++        };
+         // timeout_at may return the acknowledgement when both futures are ready.
+-        ensure!(Instant::now() < deadline, SHUTDOWN_PERSISTENCE_ERROR);
++        if Instant::now() >= deadline {
++            self.engine
++                .mark_persistence_degraded(SHUTDOWN_PERSISTENCE_ERROR);
++            return Err(anyhow!(SHUTDOWN_PERSISTENCE_ERROR));
++        }
+         if let Err(error) = committed {
+             let error = error.context("Save final terminal metadata during shutdown");
+             return Err(if self.admission.borrow().unrecorded > 0 {
+@@ -227,7 +261,15 @@ async fn resolve_launch(
+     }
+     // A shutdown that closes admission after this check still stops the supervisor:
+     // this task holds a pending slot, and supervisors observe the shutdown request.
+-    engine.start(id)?;
++    if let Err(start_error) = engine.start(id) {
++        // Thread creation and other pre-spawn failures already move the entry to
++        // Failed. Acknowledge that state before releasing this launch's lease slot.
++        if let Err(save_error) = engine.save(id).await {
++            admission.send_modify(|state| state.unrecorded += 1);
++            return Err(save_error).context("Save failed terminal launch");
++        }
++        return Err(start_error);
++    }
+     engine.session(id)
+ }
+ 
+@@ -262,17 +304,6 @@ mod actor {
+     }
+ 
+     impl Handle {
+-        /// `lease` is the data directory's ownership lock. The actor holds it until it
+-        /// exits, so no other owner can open the database while a write may commit.
+-        pub(super) fn spawn(
+-            store: Store,
+-            changes: LifecycleQueue,
+-            lease: Option<File>,
+-            launches: Option<Launches>,
+-        ) -> Self {
+-            Self::spawn_with(store, changes, lease, launches, LifecycleUpdate::sessions)
+-        }
+-
+         pub(super) fn spawn_with(
+             store: Store,
+             mut changes: LifecycleQueue,
+@@ -371,6 +402,18 @@ mod actor {
+ mod tests {
+     use super::*;
+     use devdeck_terminal::SessionState;
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    static COLLECTOR_BLOCKED: AtomicBool = AtomicBool::new(false);
++
++    fn blocked_collect(update: &devdeck_terminal::LifecycleUpdate) -> Vec<Session> {
++        let sessions = devdeck_terminal::test_support::collect_while_locked(update, || {
++            COLLECTOR_BLOCKED.store(true, Ordering::Release);
++            std::thread::sleep(Duration::from_millis(700));
++        });
++        COLLECTOR_BLOCKED.store(false, Ordering::Release);
++        sessions
++    }
+ 
+     /// Releases the data directory once every queued write has drained.
+     async fn release(app: Arc<App>) {
+@@ -491,6 +534,13 @@ mod tests {
+         assert!(format!("{:#}", shutdown.unwrap_err()).contains("shutdown deadline"));
+         assert!(!active_at_deadline);
+         assert_eq!(running_at_deadline.state, SessionState::Terminated);
++        assert!(
++            running_at_deadline
++                .error
++                .as_deref()
++                .is_some_and(|error| error.contains("shutdown deadline")),
++            "the latest in-memory lifecycle state must be marked degraded at timeout"
++        );
+         assert!(
+             error
+                 .to_string()
+@@ -501,6 +551,38 @@ mod tests {
+         assert!(rejected.pid.is_none());
+     }
+ 
++    #[tokio::test(flavor = "current_thread")]
++    async fn shutdown_deadline_expires_while_snapshot_collector_is_blocked() {
++        let root = tempfile::tempdir().unwrap();
++        // Only the final batch runs, so no per-session cancellation can supply
++        // the degradation message on behalf of the shutdown timeout path.
++        let session = exited_session(root.path(), "collector");
++        let (engine, changes) = Engine::new(vec![session.clone()]);
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let app = App::assemble_with(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++            blocked_collect,
++        );
++        let started = Instant::now();
++        let result = app
++            .shutdown_before(started + Duration::from_millis(200))
++            .await;
++        assert!(result.is_err());
++        assert!(started.elapsed() < Duration::from_millis(500));
++        assert!(COLLECTOR_BLOCKED.load(Ordering::Acquire));
++        let current = app.engine().session(&session.id).unwrap();
++        assert!(current.error.unwrap().contains(SHUTDOWN_PERSISTENCE_ERROR));
++        assert!(app.engine().persistence_snapshots()[0].error.is_none());
++        app.shutdown().await.unwrap();
++        assert!(app.engine().session(&session.id).unwrap().error.is_none());
++        app.close().await.unwrap();
++    }
++
+     #[tokio::test]
+     async fn shutdown_waits_for_a_pending_launch_to_record_its_rejection() {
+         let root = tempfile::tempdir().unwrap();
+@@ -724,7 +806,13 @@ mod tests {
+         engine
+             .reject_registration(&session.id, "test fixture")
+             .unwrap();
+-        let mut writer = actor::Handle::spawn(store.clone(), changes, None, None);
++        let mut writer = actor::Handle::spawn_with(
++            store.clone(),
++            changes,
++            None,
++            None,
++            LifecycleUpdate::sessions,
++        );
+         // The lifecycle update queued above is the first submission and runs normally.
+         tokio::time::sleep(Duration::from_millis(100)).await;
+         let session = engine.session(&session.id).unwrap();
+@@ -853,7 +941,13 @@ mod tests {
+         // cannot be stored in the STRICT INTEGER column.
+         session.created_at = u64::MAX;
+         let (engine, changes) = Engine::new(vec![session.clone()]);
+-        let mut writer = actor::Handle::spawn(store.clone(), changes, None, None);
++        let mut writer = actor::Handle::spawn_with(
++            store.clone(),
++            changes,
++            None,
++            None,
++            LifecycleUpdate::sessions,
++        );
+         let error = engine
+             .rename_committed(&session.id, "rejected")
+             .await
+@@ -998,7 +1092,8 @@ mod tests {
+                 .iter()
+                 .all(|session| session.state.finished())
+         );
+-        drop(app);
++        // Frozen A2: wait for lease release before reopening.
++        app.close().await.unwrap();
+ 
+         let reopened = App::open(root.path()).await.unwrap();
+         for (id, name) in [(&dropped.id, "dropped"), (&unrelated.id, "unrelated")] {
+@@ -1008,6 +1103,116 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn unspawned_failed_launch_survives_successful_shutdown() {
++        use devdeck_terminal::ScopeManager;
++
++        let root = tempfile::tempdir().unwrap();
++        let (engine, changes) = Engine::with_scope_manager(
++            Vec::new(),
++            ScopeManager {
++                run: "/bin/false".into(),
++                ctl: root.path().join("missing-systemctl"),
++            },
++        );
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let app = App::assemble(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++        );
++        let session = app
++            .launch(
++                "unspawned",
++                Launch::shell(root.path().into(), "/bin/sh".into()),
++            )
++            .await
++            .unwrap();
++        tokio::time::timeout(Duration::from_secs(2), app.engine().wait_for_supervisors())
++            .await
++            .unwrap();
++        assert_eq!(
++            app.engine().session(&session.id).unwrap().state,
++            SessionState::Failed
++        );
++        app.shutdown().await.unwrap();
++        app.close().await.unwrap();
++
++        let reopened = App::open(root.path()).await.unwrap();
++        assert_eq!(
++            reopened.engine().session(&session.id).unwrap().state,
++            SessionState::Failed
++        );
++        reopened.close().await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn supervisor_spawn_failure_needs_the_final_shutdown_batch() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("devdeck.sqlite");
++        let store = Store::open(&path).await.unwrap();
++        let sql = |script: &str| {
++            let status = std::process::Command::new("python3")
++                .args(["-c", script])
++                .arg(&path)
++                .status()
++                .unwrap();
++            assert!(status.success());
++        };
++        sql(concat!(
++            "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n",
++            "    db.execute(\"CREATE TRIGGER reject_failed BEFORE UPDATE ON terminal_sessions ",
++            "WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'injected outcome failure'); END\")\n",
++        ));
++        let (mut engine, changes) = Engine::new(Vec::new());
++        devdeck_terminal::test_support::fail_supervisor_spawn(&mut engine);
++        let app = App::assemble(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++        );
++        let launch = app
++            .launch(
++                "cannot spawn",
++                Launch::shell(root.path().into(), "/bin/sh".into()),
++            )
++            .await
++            .unwrap_err();
++        assert!(format!("{launch:#}").contains("Save failed terminal launch"));
++        assert!(format!("{launch:#}").contains("injected outcome failure"));
++        assert_eq!(app.admission.borrow().unrecorded, 1);
++        assert!(!app.engine().has_active_supervisors());
++        let failed = app.engine().list().pop().unwrap();
++        assert_eq!(failed.state, SessionState::Failed);
++        assert!(failed.pid.is_none());
++        assert!(
++            failed
++                .error
++                .unwrap()
++                .contains("injected supervisor spawn failure")
++        );
++
++        // The failed acknowledgement is ordered after both lifecycle transitions.
++        // Unblock SQLite only now, so the final batch must fix the interrupted row.
++        sql(concat!(
++            "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n",
++            "    rows = db.execute('SELECT state FROM terminal_sessions').fetchall()\n",
++            "    assert rows in [[('creating',)], [('starting',)]], rows\n",
++            "    db.execute('DROP TRIGGER reject_failed')\n",
++        ));
++        app.shutdown().await.unwrap();
++        app.close().await.unwrap();
++        let reopened = App::open(root.path()).await.unwrap();
++        let recovered = reopened.engine().session(&failed.id).unwrap();
++        assert_eq!(recovered.state, SessionState::Failed);
++        assert!(recovered.pid.is_none());
++        reopened.close().await.unwrap();
++    }
++
+     /// Regression 4: the synchronous Engine::rename used by the desktop never waits for
+     /// SQLite; App::rename returns only after the commit.
+     #[tokio::test]
+@@ -1178,6 +1383,95 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn lease_stays_held_while_admitted_supervisor_is_before_child_spawn() {
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++
++        let root = tempfile::tempdir().unwrap();
++        let entered = root.path().join("manager-entered");
++        let proceed = root.path().join("manager-proceed");
++        let ctl = root.path().join("ctl");
++        std::fs::write(
++            &ctl,
++            format!(
++                "#!/bin/sh\nif [ \"$*\" = \"--user show-environment\" ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0; fi\nexit 0\n",
++                entered.display(),
++                proceed.display()
++            ),
++        )
++        .unwrap();
++        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let spawned = root.path().join("child-spawned");
++        let run = root.path().join("run");
++        std::fs::write(
++            &run,
++            format!(
++                "#!/bin/sh\n: > '{}'\nshift 6\nexec \"$@\"\n",
++                spawned.display()
++            ),
++        )
++        .unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let (engine, changes) = Engine::with_scope_manager(Vec::new(), ScopeManager { run, ctl });
++        let ownership = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .open(root.path().join("instance.lock"))
++            .unwrap();
++        ownership.try_lock().unwrap();
++        let app = App::assemble(store, Arc::new(engine), changes, ownership);
++        let engine = Arc::clone(&app.engine);
++        let session = app
++            .launch(
++                "admitted",
++                Launch::shell(root.path().into(), "/bin/true".into()),
++            )
++            .await
++            .unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while !entered.exists() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(
++            engine.session(&session.id).unwrap().state,
++            SessionState::Starting
++        );
++        assert!(
++            !spawned.exists(),
++            "the manager gate should precede child spawn"
++        );
++
++        let close = tokio::spawn(app.close());
++        tokio::task::yield_now().await;
++        assert!(App::open(root.path()).await.is_err());
++        std::fs::write(&proceed, "go").unwrap();
++        close.await.unwrap().unwrap();
++        assert!(
++            spawned.exists(),
++            "the admitted child was not started before lease release"
++        );
++
++        let reopened = App::open(root.path()).await.unwrap();
++        assert!(
++            reopened
++                .engine()
++                .session(&session.id)
++                .unwrap()
++                .state
++                .finished()
++        );
++        reopened.close().await.unwrap();
++    }
++
+     #[tokio::test]
+     async fn shutdown_deadline_wins_when_late_commit_ack_is_already_ready() {
+         use std::{
+@@ -1228,9 +1522,20 @@ mod tests {
+ 
+     #[test]
+     fn terminal_cleanup_fixtures_do_not_signal_numeric_pids() {
+-        let source = include_str!("lib.rs");
+-        assert!(!source.contains(concat!("Command::new(", "\"kill\")")));
+-        assert!(!source.contains(concat!("libc::", "kill(")));
++        // Whitespace-insensitive, and any path whose program name is `kill`.
++        let compact: String = include_str!("lib.rs")
++            .chars()
++            .filter(|ch| !ch.is_whitespace())
++            .collect();
++        assert!(!compact.contains(concat!("libc::", "kill(")));
++        let opener = concat!("Command::new(", "\"");
++        for (start, _) in compact.match_indices(opener) {
++            let program = compact[start + opener.len()..]
++                .split('"')
++                .next()
++                .unwrap_or_default();
++            assert_ne!(program.rsplit('/').next(), Some("kill"), "{program}");
++        }
+     }
+ 
+     /// Repair B: a deadline that passes while the actor collects a request's snapshot
+@@ -1277,7 +1582,26 @@ mod tests {
+             .save(&history)
+             .await
+             .unwrap();
+-        let app = App::open(root.path()).await.unwrap();
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let store = Store::open(&path).await.unwrap();
++        let recovered = store.recover().await.unwrap();
++        let (engine, changes) = Engine::with_scope_manager(
++            recovered,
++            ScopeManager {
++                run,
++                ctl: "/bin/true".into(),
++            },
++        );
++        let app = App::assemble(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++        );
+         let shell = Launch::shell(root.path().into(), "/bin/sh".into());
+         let session = app.launch("exits", shell).await.unwrap();
+         tokio::time::timeout(Duration::from_secs(2), async {
+@@ -1398,7 +1722,7 @@ mod tests {
+         // Drive the writer one request at a time, refilling the rename queue after
+         // each dequeue so it never empties or relies on close to service the exit.
+         let mut saved_exit = false;
+-        for _ in 0..LIVE_LIMIT {
++        for _ in 0..(128 + LIVE_LIMIT) {
+             let update = changes.recv().await.unwrap();
+             let sessions = update.sessions();
+             let _ = engine.rename(&history.id, "continuous rename");
+@@ -1423,6 +1747,96 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn exit_deferred_during_running_write_is_retried_after_acknowledgement() {
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++
++        let root = tempfile::tempdir().unwrap();
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let history = exited_session(root.path(), "history");
++        let (engine, mut changes) = Engine::with_scope_manager(
++            vec![history.clone()],
++            ScopeManager {
++                run,
++                ctl: "/bin/true".into(),
++            },
++        );
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        store.save(&history).await.unwrap();
++        let session = engine
++            .register(
++                "exits during retry",
++                Launch::shell(root.path().into(), "/bin/sh".into()),
++            )
++            .unwrap();
++        store.save(&session).await.unwrap();
++
++        let fill = || {
++            for _ in 0..128 {
++                engine.rename(&history.id, "queued rename").unwrap();
++            }
++            assert!(engine.rename(&history.id, "queue full").is_err());
++        };
++        fill();
++        engine.start(&session.id).unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while engine.session(&session.id).unwrap().state != SessionState::Running {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        for _ in 0..128 {
++            let update = changes.recv().await.unwrap();
++            let sessions = update.sessions();
++            assert_eq!(sessions[0].id, history.id);
++            store.save_all(&sessions).await.unwrap();
++            update.complete(Ok(()));
++        }
++        let retry = changes.recv().await.unwrap();
++        let running = retry.sessions();
++        assert_eq!(running[0].id, session.id);
++        assert_eq!(running[0].state, SessionState::Running);
++
++        fill();
++        engine
++            .input(&session.id, b"exit 7\n".to_vec())
++            .await
++            .unwrap();
++        tokio::time::timeout(Duration::from_secs(2), engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++        let exited = engine.session(&session.id).unwrap();
++        assert_eq!(exited.state, SessionState::Exited);
++        assert!(exited.error.unwrap().contains("queue is full"));
++        // Also exercise close while the old snapshot is in flight. The newer
++        // exit was deferred before close and must still drain.
++        changes.close();
++        store.save_all(&running).await.unwrap();
++        retry.complete(Ok(()));
++        assert!(engine.session(&session.id).unwrap().error.is_some());
++        assert_eq!(changes.len(), 129);
++
++        while let Some(update) = changes.recv().await {
++            store.save_all(&update.sessions()).await.unwrap();
++            update.complete(Ok(()));
++        }
++        assert!(engine.session(&session.id).unwrap().error.is_none());
++        drop(store);
++        let reopened = App::open(root.path()).await.unwrap();
++        let saved = reopened.engine().session(&session.id).unwrap();
++        assert_eq!(
++            (saved.state, saved.exit_code),
++            (SessionState::Exited, Some(7))
++        );
++    }
++
+     /// Repair D: when the graceful SIGHUP fails during shutdown, the supervisor still
+     /// kills and collects its direct child before fallback scope cleanup counts.
+     #[tokio::test]
+@@ -1480,4 +1894,181 @@ mod tests {
+         let stopped = app.engine().session(&session.id).unwrap();
+         assert_eq!(stopped.state, SessionState::Terminated);
+     }
++
++    #[tokio::test]
++    async fn scope_cleanup_failure_preserves_collected_exit_code_and_fails_shutdown() {
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++
++        let root = tempfile::tempdir().unwrap();
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let ctl = root.path().join("ctl");
++        std::fs::write(
++            &ctl,
++            "#!/bin/sh\ncase \"$*\" in *stop*) exit 1;; esac\nexit 0\n",
++        )
++        .unwrap();
++        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let (engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let app = App::assemble(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++        );
++        let mut launch = Launch::shell(root.path().into(), "/bin/sh".into());
++        launch.args = vec!["-c".into(), "exit 12".into()];
++        let session = app.launch("scope failure", launch).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(2), app.engine().wait_for_supervisors())
++            .await
++            .unwrap();
++        let exited = app.engine().session(&session.id).unwrap();
++        assert_eq!(exited.state, SessionState::Exited);
++        assert_eq!(exited.exit_code, Some(12));
++        assert_eq!(app.engine().unreaped_scopes(), 1);
++        assert!(app.shutdown().await.is_err());
++        app.close().await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn scope_cleanup_error_survives_actor_drain_without_a_final_batch() {
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++
++        let root = tempfile::tempdir().unwrap();
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        let ctl = root.path().join("ctl");
++        std::fs::write(
++            &ctl,
++            r#"#!/bin/sh
++case "$2" in
++    stop)
++        if [ -e "$0.first-stop" ]; then
++            : > "$0.retrying"
++            for i in $(seq 1 300); do
++                [ ! -e "$0.release" ] || break
++                sleep 0.01
++            done
++        fi
++        : > "$0.first-stop"
++        echo 'injected scope cleanup failure' >&2
++        exit 1;;
++esac
++exit 0
++"#,
++        )
++        .unwrap();
++        for script in [&run, &ctl] {
++            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
++        }
++        let (engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let app = App::assemble(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++        );
++        let mut launch = Launch::shell(root.path().into(), "/bin/sh".into());
++        launch.args = vec!["-c".into(), "exit 12".into()];
++        let session = app.launch("scope failure", launch).await.unwrap();
++
++        // Hold the cleanup retry until the actor has committed the exit.
++        let committed = tokio::time::timeout(Duration::from_secs(2), async {
++            while !root.path().join("ctl.retrying").is_file()
++                || !app
++                    .history_page(None)
++                    .await
++                    .unwrap()
++                    .iter()
++                    .any(|saved| saved.id == session.id && saved.state == SessionState::Exited)
++            {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await;
++        std::fs::write(root.path().join("ctl.release"), "").unwrap();
++        tokio::time::timeout(Duration::from_secs(2), app.engine().wait_for_supervisors())
++            .await
++            .unwrap();
++        app.close().await.unwrap();
++        committed.unwrap();
++
++        let reopened = App::open(root.path()).await.unwrap();
++        let saved = reopened.engine().session(&session.id).unwrap();
++        assert_eq!(
++            (saved.state, saved.exit_code),
++            (SessionState::Exited, Some(12))
++        );
++        assert_eq!(
++            saved.error.as_deref(),
++            Some("Stop terminal scope: injected scope cleanup failure")
++        );
++    }
++
++    #[tokio::test]
++    async fn child_collection_failure_with_successful_scope_cleanup_fails_shutdown() {
++        use devdeck_terminal::{ScopeManager, test_support};
++        use std::{io, os::unix::fs::PermissionsExt};
++
++        let root = tempfile::tempdir().unwrap();
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let ctl = root.path().join("ctl");
++        std::fs::write(
++            &ctl,
++            "#!/bin/sh\ncase \"$*\" in *SIGHUP*) exit 1;; *stop*) : > \"$0.stopped\";; esac\n",
++        )
++        .unwrap();
++        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let (mut engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        test_support::check_child_collection(&mut engine, |child| {
++            // Reap the fixture through its owned handle, then inject the status error.
++            child.wait()?;
++            Err(io::Error::other("injected child collection failure"))
++        });
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let app = App::assemble(
++            store,
++            Arc::new(engine),
++            changes,
++            File::open(root.path()).unwrap(),
++        );
++        let mut launch = Launch::shell(root.path().into(), "/bin/sleep".into());
++        launch.args = vec!["8".into()];
++        let session = app.launch("collection failure", launch).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while app.engine().session(&session.id).unwrap().state != SessionState::Running {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++
++        let shutdown = app.shutdown().await;
++        assert!(root.path().join("ctl.stopped").is_file());
++        assert!(!app.engine().has_active_supervisors());
++        let failed = app.engine().session(&session.id).unwrap();
++        assert_eq!(failed.state, SessionState::Lost);
++        assert!(failed.error.unwrap().contains("child did not exit"));
++        assert!(
++            shutdown
++                .unwrap_err()
++                .to_string()
++                .contains("process scopes could not be stopped")
++        );
++        assert_eq!(app.engine().unreaped_scopes(), 1);
++        app.close().await.unwrap();
++    }
+ }
+diff --git a/crates/terminal-engine/src/lib.rs b/crates/terminal-engine/src/lib.rs
+index fdc7ef2..7595118 100644
+--- a/crates/terminal-engine/src/lib.rs
++++ b/crates/terminal-engine/src/lib.rs
+@@ -1,4 +1,6 @@
+ mod pty;
++#[doc(hidden)]
++pub mod test_support;
+ 
+ use anyhow::{Context, Result, bail, ensure};
+ use serde::{Deserialize, Serialize};
+@@ -7,6 +9,7 @@ use std::{
+     path::PathBuf,
+     sync::{
+         Arc, Mutex, Weak,
++        atomic::AtomicU64,
+         atomic::{AtomicBool, AtomicUsize, Ordering},
+         mpsc,
+     },
+@@ -125,22 +128,32 @@ impl Session {
+ struct State {
+     session: Session,
+     persistence_error: Option<&'static str>,
+-    /// A lifecycle write the full queue could not accept is waiting in [`Unqueued`].
+-    retry_pending: bool,
++    retry: Retry,
+     commands: Option<mpsc::SyncSender<Command>>,
+     output: VecDeque<u8>,
+     offset: u64,
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Retry {
++    Idle,
++    Queued,
++    Snapshotted,
++    Superseded,
++}
++
+ struct Entry {
+     state: Mutex<State>,
+     changed: Notify,
+     updates: async_mpsc::Sender<LifecycleUpdate>,
+     unqueued: Weak<Unqueued>,
++    update_sequence: Arc<AtomicU64>,
+     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
+     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+ }
+ 
++type PersistenceError = Mutex<Option<&'static str>>;
++
+ /// One request in the engine's single bounded FIFO persistence queue.
+ ///
+ /// The queue carries every write of session metadata: initial inserts, lifecycle
+@@ -149,6 +162,8 @@ struct Entry {
+ /// takes the request ([`LifecycleUpdate::sessions`]), so an older snapshot can never land
+ /// after a newer one.
+ pub struct LifecycleUpdate {
++    sequence: u64,
++    deferred: bool,
+     target: Target,
+     ack: Option<oneshot::Sender<Result<()>>>,
+ }
+@@ -163,6 +178,7 @@ enum Target {
+     /// is submitted only before its own deadline.
+     All {
+         engine: Weak<EngineSessions>,
++        shutdown_error: Weak<PersistenceError>,
+         deadline: tokio::time::Instant,
+     },
+ }
+@@ -170,9 +186,21 @@ enum Target {
+ impl LifecycleUpdate {
+     /// The metadata to write, read now from the engine's current state.
+     pub fn sessions(&self) -> Vec<Session> {
++        self.collect_sessions(|| {})
++    }
++
++    fn collect_sessions(&self, while_locked: impl Fn()) -> Vec<Session> {
++        let snapshot = |entry: &Entry| {
++            let mut state = entry.state.lock().unwrap();
++            while_locked();
++            if self.deferred {
++                state.retry = Retry::Snapshotted;
++            }
++            state.session.clone()
++        };
+         match &self.target {
+             Target::Session { entry, rename } => {
+-                let mut session = entry.state.lock().unwrap().session.clone();
++                let mut session = snapshot(entry);
+                 if let Some(name) = rename {
+                     session.name = name.clone();
+                 }
+@@ -184,7 +212,7 @@ impl LifecycleUpdate {
+                     let entries: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
+                     entries
+                         .iter()
+-                        .map(|entry| entry.state.lock().unwrap().session.clone())
++                        .map(|entry| snapshot(entry))
+                         // Each launch's own task writes and resolves its Creating row.
+                         .filter(|session| session.state != SessionState::Creating)
+                         .collect()
+@@ -204,13 +232,32 @@ impl LifecycleUpdate {
+ 
+     /// Records the durable outcome. A rename becomes visible only after its commit.
+     pub fn complete(self, result: Result<()>) {
+-        let Self { target, ack } = self;
++        let Self {
++            sequence: _,
++            deferred,
++            target,
++            ack,
++        } = self;
+         match (target, result) {
+             (Target::Session { entry, rename }, Ok(())) => {
+                 let mut state = entry.state.lock().unwrap();
++                if deferred {
++                    if state.retry == Retry::Superseded
++                        && let Some(unqueued) = entry.unqueued.upgrade()
++                    {
++                        // This transition was deferred before close and still
++                        // owns its slot. Drain it even if the FIFO is closed.
++                        state.retry = Retry::Queued;
++                        unqueued.requeue(&entry);
++                    } else {
++                        state.retry = Retry::Idle;
++                    }
++                }
+                 if let Some(name) = rename {
+                     state.session.name = name;
+-                } else if state.persistence_error == Some(QUEUE_FULL) && !state.retry_pending {
++                } else if (deferred || state.persistence_error == Some(QUEUE_FULL))
++                    && state.retry == Retry::Idle
++                {
+                     // The current state, including any write the full queue deferred,
+                     // is now durable.
+                     state.persistence_error = None;
+@@ -221,12 +268,31 @@ impl LifecycleUpdate {
+                 }
+             }
+             (Target::Session { entry, rename }, Err(error)) => {
+-                let id = entry.state.lock().unwrap().session.id.clone();
+-                // Writes awaited by a caller report to that caller; unobserved lifecycle
+-                // writes and renames mark the session degraded.
+-                if ack.is_none() || rename.is_some() {
+-                    entry.state.lock().unwrap().persistence_error =
+-                        Some("Terminal persistence is degraded: could not save a lifecycle change");
++                let (id, retry) = {
++                    let mut state = entry.state.lock().unwrap();
++                    if ack.is_none() || rename.is_some() {
++                        state.persistence_error = Some(
++                            "Terminal persistence is degraded: could not save a lifecycle change",
++                        );
++                    }
++                    (
++                        state.session.id.clone(),
++                        deferred.then(|| entry.unqueued.upgrade()).flatten(),
++                    )
++                };
++                // Keep a failed deferred lifecycle write in its bounded slot. It is
++                // retried on the next actor turn and remains visible as degraded.
++                if (ack.is_none() || rename.is_some())
++                    && let Some(unqueued) = retry
++                {
++                    let mut state = entry.state.lock().unwrap();
++                    if (deferred || state.retry == Retry::Idle) && !entry.updates.is_closed() {
++                        // A failed retry moves behind FIFO work that arrived while
++                        // its previous attempt was in flight. Keep retry eligibility
++                        // without letting the same row starve that work forever.
++                        state.retry = Retry::Queued;
++                        unqueued.requeue(&entry);
++                    }
+                 }
+                 let message = format!("{error:#}");
+                 if let Some(ack) = ack {
+@@ -235,7 +301,24 @@ impl LifecycleUpdate {
+                 // Log after acknowledging so a blocked log sink cannot delay the caller.
+                 tracing::error!(error = %message, id = %id, "Save terminal metadata");
+             }
+-            (Target::All { .. }, result) => {
++            (
++                Target::All {
++                    engine,
++                    shutdown_error,
++                    ..
++                },
++                result,
++            ) => {
++                if result.is_ok() {
++                    if let Some(engine) = engine.upgrade() {
++                        for entry in engine.lock().unwrap().values() {
++                            entry.state.lock().unwrap().persistence_error = None;
++                        }
++                    }
++                    if let Some(shutdown_error) = shutdown_error.upgrade() {
++                        *shutdown_error.lock().unwrap() = None;
++                    }
++                }
+                 if let Some(ack) = ack {
+                     let _ = ack.send(result);
+                 }
+@@ -262,15 +345,25 @@ const QUEUE_FULL: &str = "Terminal persistence queue is full";
+ /// while a deferred write is queued, bounding this queue by LIVE_LIMIT.
+ #[derive(Default)]
+ struct Unqueued {
+-    entries: Mutex<VecDeque<Arc<Entry>>>,
++    entries: Mutex<VecDeque<(u64, Arc<Entry>)>>,
+     ready: Notify,
+ }
+ 
+ impl Unqueued {
++    fn requeue(&self, entry: &Arc<Entry>) {
++        let sequence = entry.update_sequence.fetch_add(1, Ordering::Relaxed);
++        self.entries
++            .lock()
++            .unwrap()
++            .push_back((sequence, Arc::clone(entry)));
++        self.ready.notify_one();
++    }
++
+     fn take(&self) -> Option<LifecycleUpdate> {
+-        let entry = self.entries.lock().unwrap().pop_front()?;
+-        entry.state.lock().unwrap().retry_pending = false;
++        let (sequence, entry) = self.entries.lock().unwrap().pop_front()?;
+         Some(LifecycleUpdate {
++            sequence,
++            deferred: true,
+             target: Target::Session {
+                 entry,
+                 rename: None,
+@@ -284,25 +377,36 @@ impl Unqueued {
+ pub struct LifecycleQueue {
+     changes: async_mpsc::Receiver<LifecycleUpdate>,
+     unqueued: Arc<Unqueued>,
++    pending: Option<LifecycleUpdate>,
+ }
+ 
+ impl LifecycleQueue {
+     /// The next request; `None` once the queue is closed and fully drained.
+     pub async fn recv(&mut self) -> Option<LifecycleUpdate> {
+         loop {
+-            // Give each deferred update a turn even when callers keep the FIFO full.
+-            if let Some(update) = self.unqueued.take() {
++            if self.pending.is_none() {
++                self.pending = self.changes.try_recv().ok();
++            }
++            let deferred_sequence = self
++                .unqueued
++                .entries
++                .lock()
++                .unwrap()
++                .front()
++                .map(|item| item.0);
++            if let Some(update) = self.pending.take() {
++                if deferred_sequence.is_some_and(|sequence| sequence < update.sequence) {
++                    self.pending = Some(update);
++                    return self.unqueued.take();
++                }
+                 return Some(update);
+             }
++            if deferred_sequence.is_some() {
++                return self.unqueued.take();
++            }
+             tokio::select! {
+-                biased;
+-                _ = self.unqueued.ready.notified() => {}
+-                update = self.changes.recv() => {
+-                    return match update {
+-                        Some(update) => Some(update),
+-                        None => self.unqueued.take(),
+-                    };
+-                }
++                update = self.changes.recv() => self.pending = Some(update?),
++                _ = self.unqueued.ready.notified() => {},
+             }
+         }
+     }
+@@ -316,7 +420,22 @@ impl LifecycleQueue {
+     }
+ 
+     pub fn try_recv(&mut self) -> Result<LifecycleUpdate, async_mpsc::error::TryRecvError> {
+-        match self.changes.try_recv() {
++        let fifo = self
++            .pending
++            .take()
++            .map_or_else(|| self.changes.try_recv(), Ok);
++        let deferred_sequence = self
++            .unqueued
++            .entries
++            .lock()
++            .unwrap()
++            .front()
++            .map(|item| item.0);
++        match fifo {
++            Ok(update) if deferred_sequence.is_some_and(|sequence| sequence < update.sequence) => {
++                self.pending = Some(update);
++                Ok(self.unqueued.take().unwrap())
++            }
+             Ok(update) => Ok(update),
+             Err(error) => self.unqueued.take().ok_or(error),
+         }
+@@ -324,7 +443,9 @@ impl LifecycleQueue {
+ 
+     /// Requests waiting to be taken.
+     pub fn len(&self) -> usize {
+-        self.changes.len() + self.unqueued.entries.lock().unwrap().len()
++        self.changes.len()
++            + usize::from(self.pending.is_some())
++            + self.unqueued.entries.lock().unwrap().len()
+     }
+ 
+     pub fn is_empty(&self) -> bool {
+@@ -371,7 +492,10 @@ impl Entry {
+             }
+             // Queue snapshots in state-transition order. PTY ownership and exit
+             // bookkeeping must continue even when persistence cannot accept a write.
++            let sequence = self.update_sequence.fetch_add(1, Ordering::Relaxed);
+             let update = LifecycleUpdate {
++                sequence,
++                deferred: false,
+                 target: Target::Session {
+                     entry: Arc::clone(self),
+                     rename: None,
+@@ -384,15 +508,20 @@ impl Entry {
+                 // A full queue defers the write; the consumer retries it from the
+                 // current state. A closed queue has no consumer left to retry it.
+                 if message == QUEUE_FULL
+-                    && !state.retry_pending
+                     && let Some(unqueued) = self.unqueued.upgrade()
+                 {
+                     let mut entries = unqueued.entries.lock().unwrap();
+                     if !self.updates.is_closed() {
+-                        state.retry_pending = true;
+-                        debug_assert!(entries.len() < LIVE_LIMIT);
+-                        entries.push_back(Arc::clone(self));
+-                        unqueued.ready.notify_one();
++                        match state.retry {
++                            Retry::Idle => {
++                                state.retry = Retry::Queued;
++                                debug_assert!(entries.len() < LIVE_LIMIT);
++                                entries.push_back((sequence, Arc::clone(self)));
++                                unqueued.ready.notify_one();
++                            }
++                            Retry::Snapshotted => state.retry = Retry::Superseded,
++                            Retry::Queued | Retry::Superseded => {}
++                        }
+                     }
+                 }
+             }
+@@ -427,10 +556,12 @@ impl Entry {
+         Ok(())
+     }
+ 
+-    fn session(&self, report_persistence: bool) -> Session {
++    fn session(&self, shutdown_error: Option<&PersistenceError>) -> Session {
+         let state = self.state.lock().unwrap();
+         let mut session = state.session.clone();
+-        if report_persistence && let Some(message) = state.persistence_error {
++        let message =
++            shutdown_error.and_then(|error| (*error.lock().unwrap()).or(state.persistence_error));
++        if let Some(message) = message {
+             session.error = Some(match session.error {
+                 Some(error) => format!("{error}. {message}"),
+                 None => message.into(),
+@@ -509,12 +640,16 @@ impl Drop for SupervisorGuard {
+ 
+ pub struct Engine {
+     sessions: Arc<EngineSessions>,
++    shutdown_error: Arc<PersistenceError>,
+     updates: async_mpsc::Sender<LifecycleUpdate>,
+     unqueued: Arc<Unqueued>,
++    update_sequence: Arc<AtomicU64>,
+     manager: ScopeManager,
+     shutdown_requested: Arc<AtomicBool>,
+     supervisors: Arc<Supervisors>,
+     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
++    spawn_supervisor: test_support::SpawnSupervisor,
++    check_collection: pty::CheckCollection,
+ }
+ 
+ impl Engine {
+@@ -528,19 +663,31 @@ impl Engine {
+     ) -> (Self, LifecycleQueue) {
+         let (updates, changes) = async_mpsc::channel(LIFECYCLE_QUEUE_CAPACITY);
+         let unqueued = Arc::<Unqueued>::default();
++        let update_sequence = Arc::new(AtomicU64::new(0));
+         let engine = Self {
+             sessions: Arc::default(),
++            shutdown_error: Arc::default(),
+             updates,
+             unqueued: Arc::clone(&unqueued),
++            update_sequence,
+             manager,
+             shutdown_requested: Arc::default(),
+             supervisors: Arc::default(),
+             ended_output: Arc::default(),
++            spawn_supervisor: std::thread::Builder::spawn,
++            check_collection: |child| child.try_wait(),
+         };
+         for session in history {
+             engine.insert(&mut engine.sessions.lock().unwrap(), session);
+         }
+-        (engine, LifecycleQueue { changes, unqueued })
++        (
++            engine,
++            LifecycleQueue {
++                changes,
++                unqueued,
++                pending: None,
++            },
++        )
+     }
+ 
+     fn insert(&self, sessions: &mut HashMap<String, Arc<Entry>>, session: Session) {
+@@ -550,7 +697,7 @@ impl Engine {
+                 state: Mutex::new(State {
+                     session,
+                     persistence_error: None,
+-                    retry_pending: false,
++                    retry: Retry::Idle,
+                     commands: None,
+                     output: VecDeque::new(),
+                     offset: 0,
+@@ -558,6 +705,7 @@ impl Engine {
+                 changed: Notify::new(),
+                 updates: self.updates.clone(),
+                 unqueued: Arc::downgrade(&self.unqueued),
++                update_sequence: Arc::clone(&self.update_sequence),
+                 supervisor: Mutex::new(None),
+                 ended_output: Arc::clone(&self.ended_output),
+             }),
+@@ -585,7 +733,7 @@ impl Engine {
+                 .values()
+                 .filter(|entry| {
+                     let state = entry.state.lock().unwrap();
+-                    !state.session.state.finished() || state.retry_pending
++                    !state.session.state.finished() || state.retry != Retry::Idle
+                 })
+                 .count()
+                 < LIVE_LIMIT,
+@@ -621,15 +769,24 @@ impl Engine {
+         self.supervisors.active.fetch_add(1, Ordering::AcqRel);
+         // A failed thread spawn drops the closure and releases its reservation.
+         let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
+-        match std::thread::Builder::new()
+-            .name("devdeck-pty".into())
+-            .spawn(move || {
+-                if !pty::run(&worker, &launch, &manager, &rx, &shutdown_requested) {
++        let check_collection = self.check_collection;
++        match (self.spawn_supervisor)(
++            std::thread::Builder::new().name("devdeck-pty".into()),
++            Box::new(move || {
++                if !pty::run(
++                    &worker,
++                    &launch,
++                    &manager,
++                    &rx,
++                    &shutdown_requested,
++                    check_collection,
++                ) {
+                     // Record before the guard drops so supervisor waiters observe it.
+                     supervisor.0.unreaped.fetch_add(1, Ordering::AcqRel);
+                 }
+                 drop(supervisor);
+-            }) {
++            }),
++        ) {
+             Ok(handle) => {
+                 *entry.supervisor.lock().unwrap() = Some(handle);
+                 Ok(())
+@@ -665,20 +822,28 @@ impl Engine {
+         self.list_sessions(false)
+     }
+ 
++    /// Mark in-memory lifecycle state degraded before a shutdown deadline error is
++    /// returned. A writer already inside SQLite may still commit and reconcile later.
++    pub fn mark_persistence_degraded(&self, message: &'static str) {
++        // Snapshot collection may still hold a session lock after the deadline.
++        *self.shutdown_error.lock().unwrap() = Some(message);
++    }
++
+     fn list_sessions(&self, report_persistence: bool) -> Vec<Session> {
++        let shutdown_error = report_persistence.then_some(self.shutdown_error.as_ref());
+         let mut sessions: Vec<_> = self
+             .sessions
+             .lock()
+             .unwrap()
+             .values()
+-            .map(|entry| entry.session(report_persistence))
++            .map(|entry| entry.session(shutdown_error))
+             .collect();
+         sessions.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+         sessions
+     }
+ 
+     pub fn session(&self, id: &str) -> Result<Session> {
+-        Ok(self.entry(id)?.session(true))
++        Ok(self.entry(id)?.session(Some(&self.shutdown_error)))
+     }
+ 
+     /// Queues a rename and returns without waiting for SQLite. The new name becomes
+@@ -714,6 +879,8 @@ impl Engine {
+             );
+             self.updates
+                 .try_send(LifecycleUpdate {
++                    sequence: self.update_sequence.fetch_add(1, Ordering::Relaxed),
++                    deferred: false,
+                     target: Target::Session {
+                         entry: Arc::clone(&entry),
+                         rename: Some(name.trim().into()),
+@@ -732,6 +899,8 @@ impl Engine {
+         let (ack, result) = oneshot::channel();
+         self.updates
+             .send(LifecycleUpdate {
++                sequence: self.update_sequence.fetch_add(1, Ordering::Relaxed),
++                deferred: false,
+                 target: Target::Session {
+                     entry,
+                     rename: None,
+@@ -754,8 +923,11 @@ impl Engine {
+         let (ack, result) = oneshot::channel();
+         self.updates
+             .send(LifecycleUpdate {
++                sequence: self.update_sequence.fetch_add(1, Ordering::Relaxed),
++                deferred: false,
+                 target: Target::All {
+                     engine: Arc::downgrade(&self.sessions),
++                    shutdown_error: Arc::downgrade(&self.shutdown_error),
+                     deadline,
+                 },
+                 ack: Some(ack),
+@@ -925,11 +1097,95 @@ fn now() -> u64 {
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn lifecycle_queue_drains_outstanding_send_permit_after_close() {
++        let (engine, mut updates) = Engine::new(Vec::new());
++        let session = engine
++            .register(
++                "queued",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
++            .unwrap();
++        engine.reject_registration(&session.id, "rejected").unwrap();
++        let update = updates.try_recv().unwrap();
++        let permit = engine.updates.try_reserve().unwrap();
++        updates.close();
++
++        assert!(matches!(
++            updates.try_recv(),
++            Err(async_mpsc::error::TryRecvError::Empty)
++        ));
++        let received = {
++            let mut draining = std::pin::pin!(updates.recv());
++            let waiting =
++                std::future::poll_fn(|cx| std::task::Poll::Ready(draining.as_mut().poll(cx))).await;
++            assert!(
++                waiting.is_pending(),
++                "drain ended with an outstanding permit"
++            );
++            permit.send(update);
++            draining.await.unwrap()
++        };
++        assert_eq!(received.sessions()[0].id, session.id);
++        assert!(updates.recv().await.is_none());
++    }
++
++    #[tokio::test]
++    async fn lifecycle_queue_try_recv_reports_disconnected_when_closed_and_drained() {
++        let (engine, mut updates) = Engine::new(Vec::new());
++        let session = engine
++            .register(
++                "queued",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
++            .unwrap();
++        engine.reject_registration(&session.id, "rejected").unwrap();
++        updates.close();
++        assert_eq!(updates.try_recv().unwrap().sessions()[0].id, session.id);
++        assert!(matches!(
++            updates.try_recv(),
++            Err(async_mpsc::error::TryRecvError::Disconnected)
++        ));
++    }
++
++    #[tokio::test]
++    async fn lifecycle_queue_len_counts_prefetched_update() {
++        let mut ended = Session::new(
++            "ended",
++            Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++        );
++        ended.state = SessionState::Exited;
++        let (engine, mut updates) = Engine::new(vec![ended.clone()]);
++        let rejected = engine.register("rejected", ended.launch.clone()).unwrap();
++        for _ in 0..LIFECYCLE_QUEUE_CAPACITY {
++            engine.rename(&ended.id, "queued").unwrap();
++        }
++        engine
++            .reject_registration(&rejected.id, "rejected")
++            .unwrap();
++        for _ in 0..LIFECYCLE_QUEUE_CAPACITY {
++            assert_eq!(updates.try_recv().unwrap().sessions()[0].id, ended.id);
++        }
++        engine.rename(&ended.id, "prefetched").unwrap();
++
++        // Receiving the older deferred update leaves the newer rename prefetched.
++        let retry = updates.recv().await.unwrap();
++        assert_eq!(retry.sessions()[0].id, rejected.id);
++        retry.complete(Ok(()));
++        assert_eq!(updates.len(), 1);
++        assert!(!updates.is_empty());
++        assert_eq!(updates.try_recv().unwrap().sessions()[0].name, "prefetched");
++        assert!(updates.is_empty());
++    }
++
+     #[test]
+     fn supervisor_status_does_not_wait_for_session_locks() {
+         let (engine, _) = Engine::new(Vec::new());
+         let session = engine
+-            .register("registered", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .register(
++                "registered",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
+             .unwrap();
+         let entry = engine.entry(&session.id).unwrap();
+         std::thread::scope(|scope| {
+@@ -964,7 +1220,10 @@ mod tests {
+             // the 32 active terminal limit before later races can run.
+             let (engine, mut updates) = Engine::new(Vec::new());
+             let session = engine
+-                .register("before", Launch::shell("/tmp".into(), "/bin/sh".into()))
++                .register(
++                    "before",
++                    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++                )
+                 .unwrap();
+             let entry = engine.entry(&session.id).unwrap();
+             entry.transition(SessionState::Starting, |_| {}).unwrap();
+@@ -1003,7 +1262,10 @@ mod tests {
+ 
+     #[test]
+     fn rename_times_out_while_commit_acknowledgement_is_pending() {
+-        let mut session = Session::new("original", Launch::shell("/tmp".into(), "/bin/sh".into()));
++        let mut session = Session::new(
++            "original",
++            Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++        );
+         session.state = SessionState::Exited;
+         let (engine, mut updates) = Engine::new(vec![session.clone()]);
+         std::thread::scope(|scope| {
+@@ -1037,7 +1299,10 @@ mod tests {
+     fn full_lifecycle_queue_rejects_rename_and_retries_unqueued_exit() {
+         let (engine, mut updates) = Engine::new(Vec::new());
+         let session = engine
+-            .register("original", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .register(
++                "original",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
+             .unwrap();
+         let entry = engine.entry(&session.id).unwrap();
+         entry.transition(SessionState::Starting, |_| {}).unwrap();
+@@ -1045,7 +1310,10 @@ mod tests {
+         let mut queued = 2;
+         while queued < 128 {
+             let other = engine
+-                .register("other", Launch::shell("/tmp".into(), "/bin/sh".into()))
++                .register(
++                    "other",
++                    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++                )
+                 .unwrap();
+             let other = engine.entry(&other.id).unwrap();
+             other.transition(SessionState::Starting, |_| {}).unwrap();
+@@ -1076,11 +1344,79 @@ mod tests {
+         ));
+     }
+ 
++    #[tokio::test]
++    async fn production_receive_preserves_fifo_before_deferred_lifecycle_update() {
++        let (engine, mut updates) = Engine::new(Vec::new());
++        let session = engine
++            .register(
++                "exit",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
++            .unwrap();
++        let entry = engine.entry(&session.id).unwrap();
++        entry.transition(SessionState::Starting, |_| {}).unwrap();
++        entry.transition(SessionState::Running, |_| {}).unwrap();
++        let mut queued = 2;
++        while queued < LIFECYCLE_QUEUE_CAPACITY {
++            let other = engine
++                .register(
++                    "filler",
++                    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++                )
++                .unwrap();
++            let other = engine.entry(&other.id).unwrap();
++            other.transition(SessionState::Starting, |_| {}).unwrap();
++            other.transition(SessionState::Running, |_| {}).unwrap();
++            other.transition(SessionState::Exited, |_| {}).unwrap();
++            queued += 3;
++        }
++        entry.transition(SessionState::Exited, |_| {}).unwrap();
++        let mut accepted = Vec::with_capacity(LIFECYCLE_QUEUE_CAPACITY);
++        for _ in 0..LIFECYCLE_QUEUE_CAPACITY {
++            accepted.push(updates.recv().await.unwrap().sequence);
++        }
++        let deferred = updates.recv().await.unwrap();
++        let deferred_sequence = deferred.sequence;
++        assert!(
++            accepted
++                .iter()
++                .all(|sequence| *sequence < deferred_sequence)
++        );
++        engine.rename(&session.id, "renamed").unwrap();
++        deferred.complete(Err(anyhow::anyhow!("injected write failure")));
++        let rename = updates.recv().await.unwrap();
++        assert!(matches!(
++            &rename.target,
++            Target::Session {
++                rename: Some(_),
++                ..
++            }
++        ));
++        rename.complete(Ok(()));
++        let retry = tokio::time::timeout(Duration::from_secs(1), updates.recv())
++            .await
++            .expect("failed deferred update was not available for retry")
++            .unwrap();
++        assert!(retry.deferred);
++        assert!(retry.sequence > deferred_sequence);
++        retry.complete(Err(anyhow::anyhow!("injected repeated write failure")));
++        let retry_again = tokio::time::timeout(Duration::from_secs(1), updates.recv())
++            .await
++            .expect("failed deferred update was not available for retry")
++            .unwrap();
++        assert!(retry_again.deferred);
++        retry_again.complete(Ok(()));
++        assert!(engine.session(&session.id).unwrap().error.is_none());
++    }
++
+     #[test]
+     fn single_append_larger_than_limit_keeps_only_newest_bytes() {
+         let (engine, _) = Engine::new(Vec::new());
+         let session = engine
+-            .register("oversized", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .register(
++                "oversized",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
+             .unwrap();
+         let entry = engine.entry(&session.id).unwrap();
+         let mut bytes = vec![b'a'; OUTPUT_LIMIT];
+@@ -1099,7 +1435,10 @@ mod tests {
+     fn history_indicates_when_older_bytes_were_evicted() {
+         let (engine, _) = Engine::new(Vec::new());
+         let session = engine
+-            .register("bounded", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .register(
++                "bounded",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
+             .unwrap();
+         let entry = engine.entry(&session.id).unwrap();
+         for _ in 0..128 {
+@@ -1113,7 +1452,7 @@ mod tests {
+     #[test]
+     fn oldest_finished_output_is_evicted_without_removing_session_metadata() {
+         let (engine, _) = Engine::new(Vec::new());
+-        let launch = Launch::shell("/tmp".into(), "/bin/sh".into());
++        let launch = Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into());
+         let mut sessions = Vec::new();
+         for _ in 0..=ENDED_OUTPUT_LIMIT {
+             let session = engine.register("completed", launch.clone()).unwrap();
+@@ -1146,7 +1485,10 @@ mod tests {
+     async fn read_wakes_on_append_and_rejects_invalid_future_offset() {
+         let (engine, _) = Engine::new(Vec::new());
+         let session = engine
+-            .register("wait", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .register(
++                "wait",
++                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
++            )
+             .unwrap();
+         let entry = engine.entry(&session.id).unwrap();
+ 
+diff --git a/crates/terminal-engine/src/pty.rs b/crates/terminal-engine/src/pty.rs
+index 1e29aec..4852425 100644
+--- a/crates/terminal-engine/src/pty.rs
++++ b/crates/terminal-engine/src/pty.rs
+@@ -76,10 +76,13 @@ impl PendingInput {
+     }
+ }
+ 
+-#[derive(Default)]
++pub(super) type CheckCollection =
++    fn(&mut (dyn Child + Send + Sync)) -> io::Result<Option<ExitStatus>>;
++
+ struct DirectChild {
+     handle: Option<Box<dyn Child + Send + Sync>>,
+     collected: bool,
++    check_collection: CheckCollection,
+ }
+ 
+ /// Supervises one session. A spawned child and its scope must both be cleaned up
+@@ -90,9 +93,14 @@ pub(super) fn run(
+     manager: &ScopeManager,
+     commands: &Receiver<Command>,
+     shutdown_requested: &AtomicBool,
++    check_collection: CheckCollection,
+ ) -> bool {
+     let mut input = PendingInput::default();
+-    let mut child = DirectChild::default();
++    let mut child = DirectChild {
++        handle: None,
++        collected: false,
++        check_collection,
++    };
+     let result = supervise(
+         entry,
+         launch,
+@@ -115,7 +123,7 @@ pub(super) fn run(
+             None => true,
+             Some(_) if child.collected => true,
+             Some(_) if error.is::<ChildNotCollected>() => false,
+-            Some(handle) => match collect_child(handle, Duration::from_secs(2)) {
++            Some(handle) => match collect_child(handle, check_collection) {
+                 Ok(_) => true,
+                 Err(cleanup) => {
+                     tracing::error!(%cleanup, "Terminal child could not be collected");
+@@ -131,12 +139,23 @@ pub(super) fn run(
+             }
+         };
+         tracing::warn!(?next, "Terminal supervisor failed");
+-        let _ = entry.transition(next, |session| session.error = Some(error.to_string()));
+-        return collected && scope_stopped;
++        // `finish` already queued the collected status and cleanup diagnostic
++        // in the terminal transition.
++        if !matches!(state, SessionState::Exited | SessionState::Terminated)
++            && let Err(transition_error) =
++                entry.transition(next, |session| session.error = Some(error.to_string()))
++        {
++            tracing::error!(%transition_error, "Could not record terminal supervisor failure");
++        }
++        return post_spawn_cleanup_succeeded(collected, scope_stopped);
+     }
+     true
+ }
+ 
++fn post_spawn_cleanup_succeeded(child_collected: bool, scope_stopped: bool) -> bool {
++    child_collected && scope_stopped
++}
++
+ /// Name of the transient systemd user scope that owns this session's process tree.
+ fn scope_unit(entry: &Entry) -> String {
+     format!("devdeck-{}.scope", entry.state.lock().unwrap().session.id)
+@@ -305,7 +324,12 @@ fn supervise(
+         };
+         let mut exit = child.try_wait().context("Check PTY child status")?;
+         if exit.is_none() && stopping.is_some_and(|deadline| Instant::now() >= deadline) {
+-            exit = Some(force_stop(child.as_mut(), manager, &unit)?);
++            exit = Some(force_stop(
++                child.as_mut(),
++                manager,
++                &unit,
++                process.check_collection,
++            )?);
+         }
+         if let Some(exit) = exit {
+             process.collected = true;
+@@ -327,7 +351,7 @@ fn supervise(
+             tracing::warn!(%error, "Graceful terminal stop failed; forcing it");
+             input.fail("Terminal is closing");
+             let _ = scope_kill(manager, &unit, "SIGKILL");
+-            let exit = collect_child(child.as_mut(), Duration::from_secs(2))?;
++            let exit = collect_child(child.as_mut(), process.check_collection)?;
+             process.collected = true;
+             entry.transition(SessionState::Terminating, |_| {})?;
+             return finish(entry, manager, &unit, exit, true);
+@@ -355,7 +379,7 @@ fn supervise(
+             Ok(command) => command,
+             Err(RecvTimeoutError::Timeout) => continue,
+             Err(RecvTimeoutError::Disconnected) => {
+-                let exit = force_stop(child.as_mut(), manager, &unit)?;
++                let exit = force_stop(child.as_mut(), manager, &unit, process.check_collection)?;
+                 process.collected = true;
+                 return finish(entry, manager, &unit, exit, stopping.is_some());
+             }
+@@ -423,9 +447,10 @@ fn force_stop(
+     child: &mut (dyn Child + Send + Sync),
+     manager: &ScopeManager,
+     unit: &str,
++    check_collection: CheckCollection,
+ ) -> Result<ExitStatus> {
+     scope_kill(manager, unit, "SIGKILL")?;
+-    collect_child(child, Duration::from_secs(2))
++    collect_child(child, check_collection)
+ }
+ 
+ /// The supervisor gave up on a direct child whose exit status it could not collect, so
+@@ -441,16 +466,19 @@ impl std::fmt::Display for ChildNotCollected {
+ 
+ impl std::error::Error for ChildNotCollected {}
+ 
+-/// Kills the direct child and collects its exit status within `limit`.
+-fn collect_child(child: &mut (dyn Child + Send + Sync), limit: Duration) -> Result<ExitStatus> {
++/// Kills the direct child and collects its exit status within two seconds.
++fn collect_child(
++    child: &mut (dyn Child + Send + Sync),
++    check_collection: CheckCollection,
++) -> Result<ExitStatus> {
+     if let Err(error) = child.kill()
+         && error.raw_os_error() != Some(libc::ESRCH)
+     {
+         tracing::warn!(%error, "Kill terminal child");
+     }
+-    let deadline = Instant::now() + limit;
++    let deadline = Instant::now() + Duration::from_secs(2);
+     loop {
+-        match child.try_wait() {
++        match check_collection(child) {
+             Ok(Some(exit)) => return Ok(exit),
+             Ok(None) => {}
+             Err(error) => {
+@@ -472,8 +500,10 @@ fn finish(
+     exit: ExitStatus,
+     stopped: bool,
+ ) -> Result<()> {
+-    // Reap before publishing the final state so no scope descendant survives a finished session.
+-    reap_scope(manager, unit)?;
++    // Record the collected direct-child status even when scope cleanup fails. The
++    // supervisor reports cleanup failure separately and shutdown still sees it as
++    // unreaped until cleanup succeeds.
++    let cleanup = reap_scope(manager, unit);
+     let next = if stopped {
+         SessionState::Terminated
+     } else {
+@@ -482,13 +512,21 @@ fn finish(
+     entry.transition(next, |session| {
+         session.exit_signal = exit.signal().map(str::to_owned);
+         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());
+-    })
++        session.error = cleanup.as_ref().err().map(ToString::to_string);
++    })?;
++    cleanup
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn child_collection_failure_with_successful_scope_cleanup_is_unreaped() {
++        assert!(!post_spawn_cleanup_succeeded(false, true));
++        assert!(post_spawn_cleanup_succeeded(true, true));
++    }
++
+     struct LimitedWriter {
+         remaining: usize,
+         output: Vec<u8>,
+diff --git a/crates/terminal-engine/src/test_support.rs b/crates/terminal-engine/src/test_support.rs
+new file mode 100644
+index 0000000..cedb53b
+--- /dev/null
++++ b/crates/terminal-engine/src/test_support.rs
+@@ -0,0 +1,22 @@
++//! Fault injection for app-core tests, which compile this crate as a dependency.
++
++use super::{Engine, LifecycleUpdate, Session, pty::CheckCollection};
++use std::{io, thread};
++
++pub(super) type SpawnSupervisor =
++    fn(thread::Builder, Box<dyn FnOnce() + Send>) -> io::Result<thread::JoinHandle<()>>;
++
++/// Injects a thread-creation failure through the normal start path.
++pub fn fail_supervisor_spawn(engine: &mut Engine) {
++    engine.spawn_supervisor = |_, _| Err(io::Error::other("injected supervisor spawn failure"));
++}
++
++/// Substitutes the status check used when a killed child must be collected.
++pub fn check_child_collection(engine: &mut Engine, check: CheckCollection) {
++    engine.check_collection = check;
++}
++
++/// Runs a callback inside a normal snapshot's entry lock.
++pub fn collect_while_locked(update: &LifecycleUpdate, callback: impl Fn()) -> Vec<Session> {
++    update.collect_sessions(callback)
++}
+diff --git a/crates/terminal-engine/tests/io.rs b/crates/terminal-engine/tests/io.rs
+index 23c5100..9167f4e 100644
+--- a/crates/terminal-engine/tests/io.rs
++++ b/crates/terminal-engine/tests/io.rs
+@@ -1,9 +1,8 @@
+ use devdeck_terminal::{Engine, Launch, SessionKind};
+-use std::path::PathBuf;
+ use tokio::time::{Duration, timeout};
+ 
+ fn shell() -> Launch {
+-    Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into())
++    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into())
+ }
+ 
+ fn raw_shell() -> Launch {
+@@ -13,7 +12,7 @@ fn raw_shell() -> Launch {
+             "-c".into(),
+             "stty raw -echo 2>/dev/null; echo READY; exec cat".into(),
+         ],
+-        cwd: PathBuf::from("/tmp"),
++        cwd: std::env::current_dir().unwrap(),
+         kind: SessionKind::Shell,
+         project_id: None,
+         agent_id: None,
+@@ -196,7 +195,7 @@ async fn utf8_sequence_split_across_read_chunks_is_preserved() {
+     let launch = Launch {
+         executable: "/bin/sh".into(),
+         args: vec!["-c".into(), script.into()],
+-        cwd: PathBuf::from("/tmp"),
++        cwd: std::env::current_dir().unwrap(),
+         kind: SessionKind::Shell,
+         project_id: None,
+         agent_id: None,
+@@ -236,7 +235,7 @@ async fn pty_output_eviction_advances_read_offset_to_newest_tail() {
+     let launch = Launch {
+         executable: "/bin/sh".into(),
+         args: vec!["-c".into(), script.into()],
+-        cwd: PathBuf::from("/tmp"),
++        cwd: std::env::current_dir().unwrap(),
+         kind: SessionKind::Shell,
+         project_id: None,
+         agent_id: None,
+diff --git a/crates/terminal-engine/tests/pty.rs b/crates/terminal-engine/tests/pty.rs
+index 4a0993b..d375c36 100644
+--- a/crates/terminal-engine/tests/pty.rs
++++ b/crates/terminal-engine/tests/pty.rs
+@@ -1,11 +1,10 @@
+ use devdeck_terminal::{Engine, Launch, SessionState};
+-use std::path::PathBuf;
+ use tokio::time::{Duration, timeout};
+ 
+ #[tokio::test]
+ async fn two_real_ptys_have_independent_input_and_geometry() {
+     let (engine, _) = Engine::new(vec![]);
+-    let shell = Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into());
++    let shell = Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into());
+     let first = engine.register("one", shell.clone()).unwrap();
+     let second = engine.register("two", shell).unwrap();
+     engine.start(&first.id).unwrap();
+@@ -45,7 +44,7 @@ async fn closing_a_managed_shell_records_termination() {
+     let session = engine
+         .register(
+             "close",
+-            Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into()),
++            Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+         )
+         .unwrap();
+     engine.start(&session.id).unwrap();
+diff --git a/crates/terminal-engine/tests/scope.rs b/crates/terminal-engine/tests/scope.rs
+index 7ebbe49..2499c41 100644
+--- a/crates/terminal-engine/tests/scope.rs
++++ b/crates/terminal-engine/tests/scope.rs
+@@ -3,7 +3,22 @@ use std::{path::PathBuf, process::Command};
+ use tokio::time::{Duration, sleep, timeout};
+ 
+ fn shell() -> Launch {
+-    Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into())
++    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into())
++}
++
++#[test]
++fn cleanup_fixture_never_signals_a_numeric_pid() {
++    // Cleanup must go through systemd's session scope, which owns the child handle.
++    let source = include_str!("scope.rs");
++    assert!(!source.lines().any(|line| {
++        line.contains(concat!("Command::new(", "\"kill\")"))
++            || line.contains(concat!(".arg(", "pid)"))
++    }));
++    let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
++    assert!(
++        !compact.contains(concat!("libc::", "kill(")),
++        "scope fixtures must signal through an owned handle or scope"
++    );
+ }
+ 
+ fn scope_exists(id: &str) -> bool {
+@@ -68,7 +83,7 @@ async fn forced_stop_kills_descendants_in_scope() {
+             "-c".into(),
+             "sleep 300 & echo $!; trap '' HUP; while :; do sleep 1; done".into(),
+         ],
+-        cwd: PathBuf::from("/tmp"),
++        cwd: std::env::current_dir().unwrap(),
+         kind: devdeck_terminal::SessionKind::Shell,
+         project_id: None,
+         agent_id: None,
+diff --git a/docs/development/acceptance/TASK-030-mutants.md b/docs/development/acceptance/TASK-030-mutants.md
+new file mode 100644
+index 0000000..2486e93
+--- /dev/null
++++ b/docs/development/acceptance/TASK-030-mutants.md
+@@ -0,0 +1,21 @@
++# TASK-030 acceptance mutants
++
++Each mutant is a deliberate one-line regression; the named test must fail when it is applied.
++
++| Acceptance | Mutant | Test that kills it |
++|---|---|---|
++| A1 | Exclude `Failed` rows from the final batch, or skip the acknowledged save after supervisor thread creation fails. | `supervisor_spawn_failure_needs_the_final_shutdown_batch` |
++| A2 | Run launch resolution in the caller future instead of an App-owned task. | `dropped_launch_resolves_and_later_shutdown_succeeds` |
++| A3 | Skip the post-snapshot deadline check, collect the snapshot on the runtime worker, acquire an entry's snapshot lock while marking timeout degradation, skip publishing timeout degradation, or let an already-ready acknowledgement win at the deadline. | `writer_rechecks_the_deadline_after_collecting_a_snapshot`; `shutdown_deadline_expires_while_snapshot_collector_is_blocked` (runtime, lock, and degradation mutants); `shutdown_deadline_wins_when_late_commit_ack_is_already_ready` |
++| A4 | Wait for pending launches before signalling active supervisors. | `shutdown_stops_running_terminal_while_another_launch_waits_on_sqlite` |
++| A5 | Release the ownership file when App drops instead of when the actor and admitted supervisors exit. | `close_and_drop_reject_cancelled_launch_before_releasing_lease`; `dropped_app_keeps_ownership_until_its_pending_write_commits`; `lease_stays_held_while_admitted_supervisor_is_before_child_spawn` |
++| A6 | Drop a deferred lifecycle slot after one failed retry. | `production_receive_preserves_fifo_before_deferred_lifecycle_update` |
++| A6 | Always drain the FIFO before taking a deferred retry. | `deferred_exit_commits_under_continuous_renames_without_a_final_batch` |
++| A6 (809) | Treat a full-queue transition during a deferred write like one already covered by its snapshot, so the old acknowledgement releases the slot. | `exit_deferred_during_running_write_is_retried_after_acknowledgement` |
++| A7 | Return a scope cleanup error before storing the collected child exit status, or return `true` from the supervisor's `ChildNotCollected` match arm. | `scope_cleanup_failure_preserves_collected_exit_code_and_fails_shutdown`; `child_collection_failure_with_successful_scope_cleanup_fails_shutdown` |
++| A8 (812) | Add a direct `libc::kill` call on the saved numeric PID in `crates/terminal-engine/tests/scope.rs`. | `cleanup_fixture_never_signals_a_numeric_pid` |
++| A8 | Add a numeric-PID signal via `libc::kill` (with or without whitespace before `(`) or the `kill` executable (bare or absolute path, such as `/usr/bin/kill`) in the app-core cleanup fixtures. | `terminal_cleanup_fixtures_do_not_signal_numeric_pids` |
++| A9 | Allow the final batch or a deadline to supersede an acknowledged rename. | `acknowledged_rename_of_a_rejected_launch_survives_the_final_batch`; `in_flight_rename_is_acknowledged_after_shutdown_deadline` |
++| REGRESSION | Return `Empty` after the channel is closed and drained, or omit a prefetched request from the count. | `lifecycle_queue_try_recv_reports_disconnected_when_closed_and_drained`; `lifecycle_queue_len_counts_prefetched_update` |
++| REGRESSION (811, BL-009) | Omit the scope-cleanup diagnostic from the transition that queues the collected exit. | `scope_cleanup_error_survives_actor_drain_without_a_final_batch` |
++| REGRESSION (810) | Use `is_closed()` to report end of stream while a send permit is outstanding. | `lifecycle_queue_drains_outstanding_send_permit_after_close` |
