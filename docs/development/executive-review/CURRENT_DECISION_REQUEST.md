@@ -1,6 +1,6 @@
 # Current decision request — TASK-030 budget (+1, supervisor candidate)
 
-**Status:** open. Opened 2026-12-08 ~23:00 UTC+7. The previous request (decided as Q) is preserved in this file's Git history.
+**Status:** decided: A (2026-12-08). Executed: rebased onto the TASK-017 integration, lease test made deterministic (PID check; the child's marker timing was flaky ~1/11 on the host), +1 grant, one review round: gates PASS (96 tests), review repair with 2 BLOCKING (852, 853, A5) → accepted by owner decision, BACKLOG BL-018–BL-020; integrated `0c311ec` on `devdeck/runner`. Opened 2026-12-08 ~23:00 UTC+7. The previous request (decided as Q) is preserved in this file's Git history.
 
 ## What happened
 - TASK-030 ran 6 charged attempts under frozen acceptance `docs/development/acceptance/TASK-030.md` (sha256 `3f72fca2…`). Review BLOCKING counts strictly decreased each round: **9 → 7 → 4 → 2** (events 774–782, 787–793, 809–812, 820–821). The stop-loss (no strict decrease across two consecutive reviews) never triggered; the task stopped only because the budget ran out (**BLOCKED 6/6**).
