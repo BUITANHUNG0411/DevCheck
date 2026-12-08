@@ -3,7 +3,22 @@ use std::{path::PathBuf, process::Command};
 use tokio::time::{Duration, sleep, timeout};
 
 fn shell() -> Launch {
-    Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into())
+    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into())
+}
+
+#[test]
+fn cleanup_fixture_never_signals_a_numeric_pid() {
+    // Cleanup must go through systemd's session scope, which owns the child handle.
+    let source = include_str!("scope.rs");
+    assert!(!source.lines().any(|line| {
+        line.contains(concat!("Command::new(", "\"kill\")"))
+            || line.contains(concat!(".arg(", "pid)"))
+    }));
+    let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        !compact.contains(concat!("libc::", "kill(")),
+        "scope fixtures must signal through an owned handle or scope"
+    );
 }
 
 fn scope_exists(id: &str) -> bool {
@@ -68,7 +83,7 @@ async fn forced_stop_kills_descendants_in_scope() {
             "-c".into(),
             "sleep 300 & echo $!; trap '' HUP; while :; do sleep 1; done".into(),
         ],
-        cwd: PathBuf::from("/tmp"),
+        cwd: std::env::current_dir().unwrap(),
         kind: devdeck_terminal::SessionKind::Shell,
         project_id: None,
         agent_id: None,

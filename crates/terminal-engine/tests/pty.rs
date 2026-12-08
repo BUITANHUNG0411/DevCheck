@@ -1,11 +1,10 @@
 use devdeck_terminal::{Engine, Launch, SessionState};
-use std::path::PathBuf;
 use tokio::time::{Duration, timeout};
 
 #[tokio::test]
 async fn two_real_ptys_have_independent_input_and_geometry() {
     let (engine, _) = Engine::new(vec![]);
-    let shell = Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into());
+    let shell = Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into());
     let first = engine.register("one", shell.clone()).unwrap();
     let second = engine.register("two", shell).unwrap();
     engine.start(&first.id).unwrap();
@@ -45,7 +44,7 @@ async fn closing_a_managed_shell_records_termination() {
     let session = engine
         .register(
             "close",
-            Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into()),
+            Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
         )
         .unwrap();
     engine.start(&session.id).unwrap();

@@ -1,9 +1,8 @@
 use devdeck_terminal::{Engine, Launch, SessionKind};
-use std::path::PathBuf;
 use tokio::time::{Duration, timeout};
 
 fn shell() -> Launch {
-    Launch::shell(PathBuf::from("/tmp"), "/bin/sh".into())
+    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into())
 }
 
 fn raw_shell() -> Launch {
@@ -13,7 +12,7 @@ fn raw_shell() -> Launch {
             "-c".into(),
             "stty raw -echo 2>/dev/null; echo READY; exec cat".into(),
         ],
-        cwd: PathBuf::from("/tmp"),
+        cwd: std::env::current_dir().unwrap(),
         kind: SessionKind::Shell,
         project_id: None,
         agent_id: None,
@@ -196,7 +195,7 @@ async fn utf8_sequence_split_across_read_chunks_is_preserved() {
     let launch = Launch {
         executable: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
-        cwd: PathBuf::from("/tmp"),
+        cwd: std::env::current_dir().unwrap(),
         kind: SessionKind::Shell,
         project_id: None,
         agent_id: None,
@@ -236,7 +235,7 @@ async fn pty_output_eviction_advances_read_offset_to_newest_tail() {
     let launch = Launch {
         executable: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
-        cwd: PathBuf::from("/tmp"),
+        cwd: std::env::current_dir().unwrap(),
         kind: SessionKind::Shell,
         project_id: None,
         agent_id: None,

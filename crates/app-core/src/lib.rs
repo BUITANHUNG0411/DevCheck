@@ -2,7 +2,7 @@ pub mod media;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use devdeck_persistence::Store;
-use devdeck_terminal::{Engine, Launch, LifecycleQueue, Session};
+use devdeck_terminal::{Engine, Launch, LifecycleQueue, LifecycleUpdate, Session};
 use std::{
     fs::{File, OpenOptions},
     path::Path,
@@ -92,10 +92,26 @@ impl App {
         changes: LifecycleQueue,
         ownership: File,
     ) -> Self {
+        Self::assemble_with(store, engine, changes, ownership, LifecycleUpdate::sessions)
+    }
+
+    fn assemble_with(
+        store: Store,
+        engine: Arc<Engine>,
+        changes: LifecycleQueue,
+        ownership: File,
+        collect: actor::Collect,
+    ) -> Self {
         let admission = Arc::new(watch::Sender::new(Admission::default()));
         let launches = Some((Arc::clone(&engine), admission.subscribe()));
         Self {
-            persistence: actor::Handle::spawn(store.clone(), changes, Some(ownership), launches),
+            persistence: actor::Handle::spawn_with(
+                store.clone(),
+                changes,
+                Some(ownership),
+                launches,
+                collect,
+            ),
             engine,
             store,
             admission,
@@ -177,18 +193,25 @@ impl App {
         self.persistence.set_drain_deadline(deadline);
         self.engine.request_shutdown();
         let mut admission = self.admission.subscribe();
-        timeout_at(
+        match timeout_at(
             deadline,
             admission.wait_for(|admission| admission.pending == 0),
         )
         .await
-        .context(SHUTDOWN_PERSISTENCE_ERROR)?
-        .context("Wait for pending terminal launches")?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error).context("Wait for pending terminal launches"),
+            Err(_) => {
+                self.engine
+                    .mark_persistence_degraded(SHUTDOWN_PERSISTENCE_ERROR);
+                return Err(anyhow!(SHUTDOWN_PERSISTENCE_ERROR));
+            }
+        }
         let settle_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
         let settled = timeout_at(settle_deadline, self.engine.wait_for_supervisors()).await;
         // The final batch queues behind every write already queued and writes the
         // current state of every resolved session.
-        let committed = timeout_at(deadline, async {
+        let committed = match timeout_at(deadline, async {
             self.engine
                 .persist_all(deadline)
                 .await?
@@ -196,9 +219,20 @@ impl App {
                 .context("Terminal persistence closed before the final batch")?
         })
         .await
-        .context(SHUTDOWN_PERSISTENCE_ERROR)?;
+        {
+            Ok(committed) => committed,
+            Err(_) => {
+                self.engine
+                    .mark_persistence_degraded(SHUTDOWN_PERSISTENCE_ERROR);
+                return Err(anyhow!(SHUTDOWN_PERSISTENCE_ERROR));
+            }
+        };
         // timeout_at may return the acknowledgement when both futures are ready.
-        ensure!(Instant::now() < deadline, SHUTDOWN_PERSISTENCE_ERROR);
+        if Instant::now() >= deadline {
+            self.engine
+                .mark_persistence_degraded(SHUTDOWN_PERSISTENCE_ERROR);
+            return Err(anyhow!(SHUTDOWN_PERSISTENCE_ERROR));
+        }
         if let Err(error) = committed {
             let error = error.context("Save final terminal metadata during shutdown");
             return Err(if self.admission.borrow().unrecorded > 0 {
@@ -249,7 +283,15 @@ async fn resolve_launch(
     }
     // A shutdown that closes admission after this check still stops the supervisor:
     // this task holds a pending slot, and supervisors observe the shutdown request.
-    engine.start(id)?;
+    if let Err(start_error) = engine.start(id) {
+        // Thread creation and other pre-spawn failures already move the entry to
+        // Failed. Acknowledge that state before releasing this launch's lease slot.
+        if let Err(save_error) = engine.save(id).await {
+            admission.send_modify(|state| state.unrecorded += 1);
+            return Err(save_error).context("Save failed terminal launch");
+        }
+        return Err(start_error);
+    }
     engine.session(id)
 }
 
@@ -284,17 +326,6 @@ mod actor {
     }
 
     impl Handle {
-        /// `lease` is the data directory's ownership lock. The actor holds it until it
-        /// exits, so no other owner can open the database while a write may commit.
-        pub(super) fn spawn(
-            store: Store,
-            changes: LifecycleQueue,
-            lease: Option<File>,
-            launches: Option<Launches>,
-        ) -> Self {
-            Self::spawn_with(store, changes, lease, launches, LifecycleUpdate::sessions)
-        }
-
         pub(super) fn spawn_with(
             store: Store,
             mut changes: LifecycleQueue,
@@ -393,6 +424,18 @@ mod actor {
 mod tests {
     use super::*;
     use devdeck_terminal::SessionState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static COLLECTOR_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+    fn blocked_collect(update: &devdeck_terminal::LifecycleUpdate) -> Vec<Session> {
+        let sessions = devdeck_terminal::test_support::collect_while_locked(update, || {
+            COLLECTOR_BLOCKED.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(700));
+        });
+        COLLECTOR_BLOCKED.store(false, Ordering::Release);
+        sessions
+    }
 
     /// Releases the data directory once every queued write has drained.
     async fn release(app: Arc<App>) {
@@ -514,6 +557,13 @@ mod tests {
         assert!(!active_at_deadline);
         assert_eq!(running_at_deadline.state, SessionState::Terminated);
         assert!(
+            running_at_deadline
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("shutdown deadline")),
+            "the latest in-memory lifecycle state must be marked degraded at timeout"
+        );
+        assert!(
             error
                 .to_string()
                 .contains("shut down before the terminal launched")
@@ -521,6 +571,38 @@ mod tests {
         let rejected = app.engine().session(&creating.unwrap().id).unwrap();
         assert_eq!(rejected.state, SessionState::Failed);
         assert!(rejected.pid.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_deadline_expires_while_snapshot_collector_is_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        // Only the final batch runs, so no per-session cancellation can supply
+        // the degradation message on behalf of the shutdown timeout path.
+        let session = exited_session(root.path(), "collector");
+        let (engine, changes) = Engine::new(vec![session.clone()]);
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        let app = App::assemble_with(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+            blocked_collect,
+        );
+        let started = Instant::now();
+        let result = app
+            .shutdown_before(started + Duration::from_millis(200))
+            .await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(COLLECTOR_BLOCKED.load(Ordering::Acquire));
+        let current = app.engine().session(&session.id).unwrap();
+        assert!(current.error.unwrap().contains(SHUTDOWN_PERSISTENCE_ERROR));
+        assert!(app.engine().persistence_snapshots()[0].error.is_none());
+        app.shutdown().await.unwrap();
+        assert!(app.engine().session(&session.id).unwrap().error.is_none());
+        app.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -746,7 +828,13 @@ mod tests {
         engine
             .reject_registration(&session.id, "test fixture")
             .unwrap();
-        let mut writer = actor::Handle::spawn(store.clone(), changes, None, None);
+        let mut writer = actor::Handle::spawn_with(
+            store.clone(),
+            changes,
+            None,
+            None,
+            LifecycleUpdate::sessions,
+        );
         // The lifecycle update queued above is the first submission and runs normally.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let session = engine.session(&session.id).unwrap();
@@ -875,7 +963,13 @@ mod tests {
         // cannot be stored in the STRICT INTEGER column.
         session.created_at = u64::MAX;
         let (engine, changes) = Engine::new(vec![session.clone()]);
-        let mut writer = actor::Handle::spawn(store.clone(), changes, None, None);
+        let mut writer = actor::Handle::spawn_with(
+            store.clone(),
+            changes,
+            None,
+            None,
+            LifecycleUpdate::sessions,
+        );
         let error = engine
             .rename_committed(&session.id, "rejected")
             .await
@@ -1020,7 +1114,8 @@ mod tests {
                 .iter()
                 .all(|session| session.state.finished())
         );
-        drop(app);
+        // Frozen A2: wait for lease release before reopening.
+        app.close().await.unwrap();
 
         let reopened = App::open(root.path()).await.unwrap();
         for (id, name) in [(&dropped.id, "dropped"), (&unrelated.id, "unrelated")] {
@@ -1028,6 +1123,116 @@ mod tests {
             assert_eq!(saved.name, name);
             assert_eq!(saved.state, SessionState::Terminated, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn unspawned_failed_launch_survives_successful_shutdown() {
+        use devdeck_terminal::ScopeManager;
+
+        let root = tempfile::tempdir().unwrap();
+        let (engine, changes) = Engine::with_scope_manager(
+            Vec::new(),
+            ScopeManager {
+                run: "/bin/false".into(),
+                ctl: root.path().join("missing-systemctl"),
+            },
+        );
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        let app = App::assemble(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+        );
+        let session = app
+            .launch(
+                "unspawned",
+                Launch::shell(root.path().into(), "/bin/sh".into()),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), app.engine().wait_for_supervisors())
+            .await
+            .unwrap();
+        assert_eq!(
+            app.engine().session(&session.id).unwrap().state,
+            SessionState::Failed
+        );
+        app.shutdown().await.unwrap();
+        app.close().await.unwrap();
+
+        let reopened = App::open(root.path()).await.unwrap();
+        assert_eq!(
+            reopened.engine().session(&session.id).unwrap().state,
+            SessionState::Failed
+        );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervisor_spawn_failure_needs_the_final_shutdown_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("devdeck.sqlite");
+        let store = Store::open(&path).await.unwrap();
+        let sql = |script: &str| {
+            let status = std::process::Command::new("python3")
+                .args(["-c", script])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        sql(concat!(
+            "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n",
+            "    db.execute(\"CREATE TRIGGER reject_failed BEFORE UPDATE ON terminal_sessions ",
+            "WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'injected outcome failure'); END\")\n",
+        ));
+        let (mut engine, changes) = Engine::new(Vec::new());
+        devdeck_terminal::test_support::fail_supervisor_spawn(&mut engine);
+        let app = App::assemble(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+        );
+        let launch = app
+            .launch(
+                "cannot spawn",
+                Launch::shell(root.path().into(), "/bin/sh".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{launch:#}").contains("Save failed terminal launch"));
+        assert!(format!("{launch:#}").contains("injected outcome failure"));
+        assert_eq!(app.admission.borrow().unrecorded, 1);
+        assert!(!app.engine().has_active_supervisors());
+        let failed = app.engine().list().pop().unwrap();
+        assert_eq!(failed.state, SessionState::Failed);
+        assert!(failed.pid.is_none());
+        assert!(
+            failed
+                .error
+                .unwrap()
+                .contains("injected supervisor spawn failure")
+        );
+
+        // The failed acknowledgement is ordered after both lifecycle transitions.
+        // Unblock SQLite only now, so the final batch must fix the interrupted row.
+        sql(concat!(
+            "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n",
+            "    rows = db.execute('SELECT state FROM terminal_sessions').fetchall()\n",
+            "    assert rows in [[('creating',)], [('starting',)]], rows\n",
+            "    db.execute('DROP TRIGGER reject_failed')\n",
+        ));
+        app.shutdown().await.unwrap();
+        app.close().await.unwrap();
+        let reopened = App::open(root.path()).await.unwrap();
+        let recovered = reopened.engine().session(&failed.id).unwrap();
+        assert_eq!(recovered.state, SessionState::Failed);
+        assert!(recovered.pid.is_none());
+        reopened.close().await.unwrap();
     }
 
     /// Regression 4: the synchronous Engine::rename used by the desktop never waits for
@@ -1201,6 +1406,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_stays_held_while_admitted_supervisor_is_before_child_spawn() {
+        use devdeck_terminal::ScopeManager;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let entered = root.path().join("manager-entered");
+        let proceed = root.path().join("manager-proceed");
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            format!(
+                "#!/bin/sh\nif [ \"$*\" = \"--user show-environment\" ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0; fi\nexit 0\n",
+                entered.display(),
+                proceed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spawned = root.path().join("child-spawned");
+        let run = root.path().join("run");
+        std::fs::write(
+            &run,
+            format!(
+                "#!/bin/sh\n: > '{}'\nshift 6\nexec \"$@\"\n",
+                spawned.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        let (engine, changes) = Engine::with_scope_manager(Vec::new(), ScopeManager { run, ctl });
+        let ownership = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.path().join("instance.lock"))
+            .unwrap();
+        ownership.try_lock().unwrap();
+        let app = App::assemble(store, Arc::new(engine), changes, ownership);
+        let engine = Arc::clone(&app.engine);
+        let session = app
+            .launch(
+                "admitted",
+                Launch::shell(root.path().into(), "/bin/true".into()),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.session(&session.id).unwrap().state,
+            SessionState::Starting
+        );
+        assert!(
+            !spawned.exists(),
+            "the manager gate should precede child spawn"
+        );
+
+        let close = tokio::spawn(app.close());
+        tokio::task::yield_now().await;
+        assert!(App::open(root.path()).await.is_err());
+        std::fs::write(&proceed, "go").unwrap();
+        close.await.unwrap().unwrap();
+        // The supervisor records the PID only after spawning the child and finishing its
+        // startup scope calls, so a PID proves the spawn preceded lease release. The
+        // child's own marker is written after exec and may lag `close`.
+        let started = engine.session(&session.id).unwrap();
+        assert!(
+            started.pid.is_some() && started.state != SessionState::Starting,
+            "the admitted child was not started before lease release"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !spawned.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the admitted child never ran");
+
+        let reopened = App::open(root.path()).await.unwrap();
+        assert!(
+            reopened
+                .engine()
+                .session(&session.id)
+                .unwrap()
+                .state
+                .finished()
+        );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_deadline_wins_when_late_commit_ack_is_already_ready() {
         use std::{
             future::{Future, poll_fn},
@@ -1250,9 +1555,20 @@ mod tests {
 
     #[test]
     fn terminal_cleanup_fixtures_do_not_signal_numeric_pids() {
-        let source = include_str!("lib.rs");
-        assert!(!source.contains(concat!("Command::new(", "\"kill\")")));
-        assert!(!source.contains(concat!("libc::", "kill(")));
+        // Whitespace-insensitive, and any path whose program name is `kill`.
+        let compact: String = include_str!("lib.rs")
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(!compact.contains(concat!("libc::", "kill(")));
+        let opener = concat!("Command::new(", "\"");
+        for (start, _) in compact.match_indices(opener) {
+            let program = compact[start + opener.len()..]
+                .split('"')
+                .next()
+                .unwrap_or_default();
+            assert_ne!(program.rsplit('/').next(), Some("kill"), "{program}");
+        }
     }
 
     /// Repair B: a deadline that passes while the actor collects a request's snapshot
@@ -1299,7 +1615,26 @@ mod tests {
             .save(&history)
             .await
             .unwrap();
-        let app = App::open(root.path()).await.unwrap();
+        use devdeck_terminal::ScopeManager;
+        use std::os::unix::fs::PermissionsExt;
+        let run = root.path().join("run");
+        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(&path).await.unwrap();
+        let recovered = store.recover().await.unwrap();
+        let (engine, changes) = Engine::with_scope_manager(
+            recovered,
+            ScopeManager {
+                run,
+                ctl: "/bin/true".into(),
+            },
+        );
+        let app = App::assemble(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+        );
         let shell = Launch::shell(root.path().into(), "/bin/sh".into());
         let session = app.launch("exits", shell).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1420,7 +1755,7 @@ mod tests {
         // Drive the writer one request at a time, refilling the rename queue after
         // each dequeue so it never empties or relies on close to service the exit.
         let mut saved_exit = false;
-        for _ in 0..LIVE_LIMIT {
+        for _ in 0..(128 + LIVE_LIMIT) {
             let update = changes.recv().await.unwrap();
             let sessions = update.sessions();
             let _ = engine.rename(&history.id, "continuous rename");
@@ -1437,6 +1772,96 @@ mod tests {
         drop(engine);
         drop(store);
 
+        let reopened = App::open(root.path()).await.unwrap();
+        let saved = reopened.engine().session(&session.id).unwrap();
+        assert_eq!(
+            (saved.state, saved.exit_code),
+            (SessionState::Exited, Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_deferred_during_running_write_is_retried_after_acknowledgement() {
+        use devdeck_terminal::ScopeManager;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let history = exited_session(root.path(), "history");
+        let (engine, mut changes) = Engine::with_scope_manager(
+            vec![history.clone()],
+            ScopeManager {
+                run,
+                ctl: "/bin/true".into(),
+            },
+        );
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        store.save(&history).await.unwrap();
+        let session = engine
+            .register(
+                "exits during retry",
+                Launch::shell(root.path().into(), "/bin/sh".into()),
+            )
+            .unwrap();
+        store.save(&session).await.unwrap();
+
+        let fill = || {
+            for _ in 0..128 {
+                engine.rename(&history.id, "queued rename").unwrap();
+            }
+            assert!(engine.rename(&history.id, "queue full").is_err());
+        };
+        fill();
+        engine.start(&session.id).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.session(&session.id).unwrap().state != SessionState::Running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..128 {
+            let update = changes.recv().await.unwrap();
+            let sessions = update.sessions();
+            assert_eq!(sessions[0].id, history.id);
+            store.save_all(&sessions).await.unwrap();
+            update.complete(Ok(()));
+        }
+        let retry = changes.recv().await.unwrap();
+        let running = retry.sessions();
+        assert_eq!(running[0].id, session.id);
+        assert_eq!(running[0].state, SessionState::Running);
+
+        fill();
+        engine
+            .input(&session.id, b"exit 7\n".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+        let exited = engine.session(&session.id).unwrap();
+        assert_eq!(exited.state, SessionState::Exited);
+        assert!(exited.error.unwrap().contains("queue is full"));
+        // Also exercise close while the old snapshot is in flight. The newer
+        // exit was deferred before close and must still drain.
+        changes.close();
+        store.save_all(&running).await.unwrap();
+        retry.complete(Ok(()));
+        assert!(engine.session(&session.id).unwrap().error.is_some());
+        assert_eq!(changes.len(), 129);
+
+        while let Some(update) = changes.recv().await {
+            store.save_all(&update.sessions()).await.unwrap();
+            update.complete(Ok(()));
+        }
+        assert!(engine.session(&session.id).unwrap().error.is_none());
+        drop(store);
         let reopened = App::open(root.path()).await.unwrap();
         let saved = reopened.engine().session(&session.id).unwrap();
         assert_eq!(
@@ -1501,5 +1926,182 @@ mod tests {
         assert_eq!(app.engine().unreaped_scopes(), 0);
         let stopped = app.engine().session(&session.id).unwrap();
         assert_eq!(stopped.state, SessionState::Terminated);
+    }
+
+    #[tokio::test]
+    async fn scope_cleanup_failure_preserves_collected_exit_code_and_fails_shutdown() {
+        use devdeck_terminal::ScopeManager;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            "#!/bin/sh\ncase \"$*\" in *stop*) exit 1;; esac\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        let app = App::assemble(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+        );
+        let mut launch = Launch::shell(root.path().into(), "/bin/sh".into());
+        launch.args = vec!["-c".into(), "exit 12".into()];
+        let session = app.launch("scope failure", launch).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), app.engine().wait_for_supervisors())
+            .await
+            .unwrap();
+        let exited = app.engine().session(&session.id).unwrap();
+        assert_eq!(exited.state, SessionState::Exited);
+        assert_eq!(exited.exit_code, Some(12));
+        assert_eq!(app.engine().unreaped_scopes(), 1);
+        assert!(app.shutdown().await.is_err());
+        app.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scope_cleanup_error_survives_actor_drain_without_a_final_batch() {
+        use devdeck_terminal::ScopeManager;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            r#"#!/bin/sh
+case "$2" in
+    stop)
+        if [ -e "$0.first-stop" ]; then
+            : > "$0.retrying"
+            for i in $(seq 1 300); do
+                [ ! -e "$0.release" ] || break
+                sleep 0.01
+            done
+        fi
+        : > "$0.first-stop"
+        echo 'injected scope cleanup failure' >&2
+        exit 1;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        for script in [&run, &ctl] {
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        let app = App::assemble(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+        );
+        let mut launch = Launch::shell(root.path().into(), "/bin/sh".into());
+        launch.args = vec!["-c".into(), "exit 12".into()];
+        let session = app.launch("scope failure", launch).await.unwrap();
+
+        // Hold the cleanup retry until the actor has committed the exit.
+        let committed = tokio::time::timeout(Duration::from_secs(2), async {
+            while !root.path().join("ctl.retrying").is_file()
+                || !app
+                    .history_page(None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|saved| saved.id == session.id && saved.state == SessionState::Exited)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        std::fs::write(root.path().join("ctl.release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), app.engine().wait_for_supervisors())
+            .await
+            .unwrap();
+        app.close().await.unwrap();
+        committed.unwrap();
+
+        let reopened = App::open(root.path()).await.unwrap();
+        let saved = reopened.engine().session(&session.id).unwrap();
+        assert_eq!(
+            (saved.state, saved.exit_code),
+            (SessionState::Exited, Some(12))
+        );
+        assert_eq!(
+            saved.error.as_deref(),
+            Some("Stop terminal scope: injected scope cleanup failure")
+        );
+    }
+
+    #[tokio::test]
+    async fn child_collection_failure_with_successful_scope_cleanup_fails_shutdown() {
+        use devdeck_terminal::{ScopeManager, test_support};
+        use std::{io, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::write(
+            &ctl,
+            "#!/bin/sh\ncase \"$*\" in *SIGHUP*) exit 1;; *stop*) : > \"$0.stopped\";; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        test_support::check_child_collection(&mut engine, |child| {
+            // Reap the fixture through its owned handle, then inject the status error.
+            child.wait()?;
+            Err(io::Error::other("injected child collection failure"))
+        });
+        let store = Store::open(&root.path().join("devdeck.sqlite"))
+            .await
+            .unwrap();
+        let app = App::assemble(
+            store,
+            Arc::new(engine),
+            changes,
+            File::open(root.path()).unwrap(),
+        );
+        let mut launch = Launch::shell(root.path().into(), "/bin/sleep".into());
+        launch.args = vec!["8".into()];
+        let session = app.launch("collection failure", launch).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.engine().session(&session.id).unwrap().state != SessionState::Running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let shutdown = app.shutdown().await;
+        assert!(root.path().join("ctl.stopped").is_file());
+        assert!(!app.engine().has_active_supervisors());
+        let failed = app.engine().session(&session.id).unwrap();
+        assert_eq!(failed.state, SessionState::Lost);
+        assert!(failed.error.unwrap().contains("child did not exit"));
+        assert!(
+            shutdown
+                .unwrap_err()
+                .to_string()
+                .contains("process scopes could not be stopped")
+        );
+        assert_eq!(app.engine().unreaped_scopes(), 1);
+        app.close().await.unwrap();
     }
 }

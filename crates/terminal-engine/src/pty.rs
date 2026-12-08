@@ -76,10 +76,13 @@ impl PendingInput {
     }
 }
 
-#[derive(Default)]
+pub(super) type CheckCollection =
+    fn(&mut (dyn Child + Send + Sync)) -> io::Result<Option<ExitStatus>>;
+
 struct DirectChild {
     handle: Option<Box<dyn Child + Send + Sync>>,
     collected: bool,
+    check_collection: CheckCollection,
 }
 
 /// Supervises one session. A spawned child and its scope must both be cleaned up
@@ -90,9 +93,14 @@ pub(super) fn run(
     manager: &ScopeManager,
     commands: &Receiver<Command>,
     shutdown_requested: &AtomicBool,
+    check_collection: CheckCollection,
 ) -> bool {
     let mut input = PendingInput::default();
-    let mut child = DirectChild::default();
+    let mut child = DirectChild {
+        handle: None,
+        collected: false,
+        check_collection,
+    };
     let result = supervise(
         entry,
         launch,
@@ -115,7 +123,7 @@ pub(super) fn run(
             None => true,
             Some(_) if child.collected => true,
             Some(_) if error.is::<ChildNotCollected>() => false,
-            Some(handle) => match collect_child(handle, Duration::from_secs(2)) {
+            Some(handle) => match collect_child(handle, check_collection) {
                 Ok(_) => true,
                 Err(cleanup) => {
                     tracing::error!(%cleanup, "Terminal child could not be collected");
@@ -131,10 +139,21 @@ pub(super) fn run(
             }
         };
         tracing::warn!(?next, "Terminal supervisor failed");
-        let _ = entry.transition(next, |session| session.error = Some(error.to_string()));
-        return collected && scope_stopped;
+        // `finish` already queued the collected status and cleanup diagnostic
+        // in the terminal transition.
+        if !matches!(state, SessionState::Exited | SessionState::Terminated)
+            && let Err(transition_error) =
+                entry.transition(next, |session| session.error = Some(error.to_string()))
+        {
+            tracing::error!(%transition_error, "Could not record terminal supervisor failure");
+        }
+        return post_spawn_cleanup_succeeded(collected, scope_stopped);
     }
     true
+}
+
+fn post_spawn_cleanup_succeeded(child_collected: bool, scope_stopped: bool) -> bool {
+    child_collected && scope_stopped
 }
 
 /// Name of the transient systemd user scope that owns this session's process tree.
@@ -305,7 +324,12 @@ fn supervise(
         };
         let mut exit = child.try_wait().context("Check PTY child status")?;
         if exit.is_none() && stopping.is_some_and(|deadline| Instant::now() >= deadline) {
-            exit = Some(force_stop(child.as_mut(), manager, &unit)?);
+            exit = Some(force_stop(
+                child.as_mut(),
+                manager,
+                &unit,
+                process.check_collection,
+            )?);
         }
         if let Some(exit) = exit {
             process.collected = true;
@@ -327,7 +351,7 @@ fn supervise(
             tracing::warn!(%error, "Graceful terminal stop failed; forcing it");
             input.fail("Terminal is closing");
             let _ = scope_kill(manager, &unit, "SIGKILL");
-            let exit = collect_child(child.as_mut(), Duration::from_secs(2))?;
+            let exit = collect_child(child.as_mut(), process.check_collection)?;
             process.collected = true;
             entry.transition(SessionState::Terminating, |_| {})?;
             return finish(entry, manager, &unit, exit, true);
@@ -355,7 +379,7 @@ fn supervise(
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                let exit = force_stop(child.as_mut(), manager, &unit)?;
+                let exit = force_stop(child.as_mut(), manager, &unit, process.check_collection)?;
                 process.collected = true;
                 return finish(entry, manager, &unit, exit, stopping.is_some());
             }
@@ -423,9 +447,10 @@ fn force_stop(
     child: &mut (dyn Child + Send + Sync),
     manager: &ScopeManager,
     unit: &str,
+    check_collection: CheckCollection,
 ) -> Result<ExitStatus> {
     scope_kill(manager, unit, "SIGKILL")?;
-    collect_child(child, Duration::from_secs(2))
+    collect_child(child, check_collection)
 }
 
 /// The supervisor gave up on a direct child whose exit status it could not collect, so
@@ -441,16 +466,19 @@ impl std::fmt::Display for ChildNotCollected {
 
 impl std::error::Error for ChildNotCollected {}
 
-/// Kills the direct child and collects its exit status within `limit`.
-fn collect_child(child: &mut (dyn Child + Send + Sync), limit: Duration) -> Result<ExitStatus> {
+/// Kills the direct child and collects its exit status within two seconds.
+fn collect_child(
+    child: &mut (dyn Child + Send + Sync),
+    check_collection: CheckCollection,
+) -> Result<ExitStatus> {
     if let Err(error) = child.kill()
         && error.raw_os_error() != Some(libc::ESRCH)
     {
         tracing::warn!(%error, "Kill terminal child");
     }
-    let deadline = Instant::now() + limit;
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match child.try_wait() {
+        match check_collection(child) {
             Ok(Some(exit)) => return Ok(exit),
             Ok(None) => {}
             Err(error) => {
@@ -472,8 +500,10 @@ fn finish(
     exit: ExitStatus,
     stopped: bool,
 ) -> Result<()> {
-    // Reap before publishing the final state so no scope descendant survives a finished session.
-    reap_scope(manager, unit)?;
+    // Record the collected direct-child status even when scope cleanup fails. The
+    // supervisor reports cleanup failure separately and shutdown still sees it as
+    // unreaped until cleanup succeeds.
+    let cleanup = reap_scope(manager, unit);
     let next = if stopped {
         SessionState::Terminated
     } else {
@@ -482,12 +512,20 @@ fn finish(
     entry.transition(next, |session| {
         session.exit_signal = exit.signal().map(str::to_owned);
         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());
-    })
+        session.error = cleanup.as_ref().err().map(ToString::to_string);
+    })?;
+    cleanup
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_collection_failure_with_successful_scope_cleanup_is_unreaped() {
+        assert!(!post_spawn_cleanup_succeeded(false, true));
+        assert!(post_spawn_cleanup_succeeded(true, true));
+    }
 
     struct LimitedWriter {
         remaining: usize,

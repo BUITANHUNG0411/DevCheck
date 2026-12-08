@@ -1,4 +1,6 @@
 mod pty;
+#[doc(hidden)]
+pub mod test_support;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -7,6 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
+        atomic::AtomicU64,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -125,11 +128,18 @@ impl Session {
 struct State {
     session: Session,
     persistence_error: Option<&'static str>,
-    /// A lifecycle write the full queue could not accept is waiting in [`Unqueued`].
-    retry_pending: bool,
+    retry: Retry,
     commands: Option<mpsc::SyncSender<Command>>,
     output: VecDeque<u8>,
     offset: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Idle,
+    Queued,
+    Snapshotted,
+    Superseded,
 }
 
 struct Entry {
@@ -137,9 +147,12 @@ struct Entry {
     changed: Notify,
     updates: async_mpsc::Sender<LifecycleUpdate>,
     unqueued: Weak<Unqueued>,
+    update_sequence: Arc<AtomicU64>,
     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
 }
+
+type PersistenceError = Mutex<Option<&'static str>>;
 
 /// One request in the engine's single bounded FIFO persistence queue.
 ///
@@ -149,6 +162,8 @@ struct Entry {
 /// takes the request ([`LifecycleUpdate::sessions`]), so an older snapshot can never land
 /// after a newer one.
 pub struct LifecycleUpdate {
+    sequence: u64,
+    deferred: bool,
     target: Target,
     ack: Option<oneshot::Sender<Result<()>>>,
 }
@@ -163,6 +178,7 @@ enum Target {
     /// is submitted only before its own deadline.
     All {
         engine: Weak<EngineSessions>,
+        shutdown_error: Weak<PersistenceError>,
         deadline: tokio::time::Instant,
     },
 }
@@ -170,9 +186,21 @@ enum Target {
 impl LifecycleUpdate {
     /// The metadata to write, read now from the engine's current state.
     pub fn sessions(&self) -> Vec<Session> {
+        self.collect_sessions(|| {})
+    }
+
+    fn collect_sessions(&self, while_locked: impl Fn()) -> Vec<Session> {
+        let snapshot = |entry: &Entry| {
+            let mut state = entry.state.lock().unwrap();
+            while_locked();
+            if self.deferred {
+                state.retry = Retry::Snapshotted;
+            }
+            state.session.clone()
+        };
         match &self.target {
             Target::Session { entry, rename } => {
-                let mut session = entry.state.lock().unwrap().session.clone();
+                let mut session = snapshot(entry);
                 if let Some(name) = rename {
                     session.name = name.clone();
                 }
@@ -184,7 +212,7 @@ impl LifecycleUpdate {
                     let entries: Vec<_> = sessions.lock().unwrap().values().cloned().collect();
                     entries
                         .iter()
-                        .map(|entry| entry.state.lock().unwrap().session.clone())
+                        .map(|entry| snapshot(entry))
                         // Each launch's own task writes and resolves its Creating row.
                         .filter(|session| session.state != SessionState::Creating)
                         .collect()
@@ -204,13 +232,32 @@ impl LifecycleUpdate {
 
     /// Records the durable outcome. A rename becomes visible only after its commit.
     pub fn complete(self, result: Result<()>) {
-        let Self { target, ack } = self;
+        let Self {
+            sequence: _,
+            deferred,
+            target,
+            ack,
+        } = self;
         match (target, result) {
             (Target::Session { entry, rename }, Ok(())) => {
                 let mut state = entry.state.lock().unwrap();
+                if deferred {
+                    if state.retry == Retry::Superseded
+                        && let Some(unqueued) = entry.unqueued.upgrade()
+                    {
+                        // This transition was deferred before close and still
+                        // owns its slot. Drain it even if the FIFO is closed.
+                        state.retry = Retry::Queued;
+                        unqueued.requeue(&entry);
+                    } else {
+                        state.retry = Retry::Idle;
+                    }
+                }
                 if let Some(name) = rename {
                     state.session.name = name;
-                } else if state.persistence_error == Some(QUEUE_FULL) && !state.retry_pending {
+                } else if (deferred || state.persistence_error == Some(QUEUE_FULL))
+                    && state.retry == Retry::Idle
+                {
                     // The current state, including any write the full queue deferred,
                     // is now durable.
                     state.persistence_error = None;
@@ -221,12 +268,31 @@ impl LifecycleUpdate {
                 }
             }
             (Target::Session { entry, rename }, Err(error)) => {
-                let id = entry.state.lock().unwrap().session.id.clone();
-                // Writes awaited by a caller report to that caller; unobserved lifecycle
-                // writes and renames mark the session degraded.
-                if ack.is_none() || rename.is_some() {
-                    entry.state.lock().unwrap().persistence_error =
-                        Some("Terminal persistence is degraded: could not save a lifecycle change");
+                let (id, retry) = {
+                    let mut state = entry.state.lock().unwrap();
+                    if ack.is_none() || rename.is_some() {
+                        state.persistence_error = Some(
+                            "Terminal persistence is degraded: could not save a lifecycle change",
+                        );
+                    }
+                    (
+                        state.session.id.clone(),
+                        deferred.then(|| entry.unqueued.upgrade()).flatten(),
+                    )
+                };
+                // Keep a failed deferred lifecycle write in its bounded slot. It is
+                // retried on the next actor turn and remains visible as degraded.
+                if (ack.is_none() || rename.is_some())
+                    && let Some(unqueued) = retry
+                {
+                    let mut state = entry.state.lock().unwrap();
+                    if (deferred || state.retry == Retry::Idle) && !entry.updates.is_closed() {
+                        // A failed retry moves behind FIFO work that arrived while
+                        // its previous attempt was in flight. Keep retry eligibility
+                        // without letting the same row starve that work forever.
+                        state.retry = Retry::Queued;
+                        unqueued.requeue(&entry);
+                    }
                 }
                 let message = format!("{error:#}");
                 if let Some(ack) = ack {
@@ -235,7 +301,24 @@ impl LifecycleUpdate {
                 // Log after acknowledging so a blocked log sink cannot delay the caller.
                 tracing::error!(error = %message, id = %id, "Save terminal metadata");
             }
-            (Target::All { .. }, result) => {
+            (
+                Target::All {
+                    engine,
+                    shutdown_error,
+                    ..
+                },
+                result,
+            ) => {
+                if result.is_ok() {
+                    if let Some(engine) = engine.upgrade() {
+                        for entry in engine.lock().unwrap().values() {
+                            entry.state.lock().unwrap().persistence_error = None;
+                        }
+                    }
+                    if let Some(shutdown_error) = shutdown_error.upgrade() {
+                        *shutdown_error.lock().unwrap() = None;
+                    }
+                }
                 if let Some(ack) = ack {
                     let _ = ack.send(result);
                 }
@@ -262,15 +345,25 @@ const QUEUE_FULL: &str = "Terminal persistence queue is full";
 /// while a deferred write is queued, bounding this queue by LIVE_LIMIT.
 #[derive(Default)]
 struct Unqueued {
-    entries: Mutex<VecDeque<Arc<Entry>>>,
+    entries: Mutex<VecDeque<(u64, Arc<Entry>)>>,
     ready: Notify,
 }
 
 impl Unqueued {
+    fn requeue(&self, entry: &Arc<Entry>) {
+        let sequence = entry.update_sequence.fetch_add(1, Ordering::Relaxed);
+        self.entries
+            .lock()
+            .unwrap()
+            .push_back((sequence, Arc::clone(entry)));
+        self.ready.notify_one();
+    }
+
     fn take(&self) -> Option<LifecycleUpdate> {
-        let entry = self.entries.lock().unwrap().pop_front()?;
-        entry.state.lock().unwrap().retry_pending = false;
+        let (sequence, entry) = self.entries.lock().unwrap().pop_front()?;
         Some(LifecycleUpdate {
+            sequence,
+            deferred: true,
             target: Target::Session {
                 entry,
                 rename: None,
@@ -284,25 +377,36 @@ impl Unqueued {
 pub struct LifecycleQueue {
     changes: async_mpsc::Receiver<LifecycleUpdate>,
     unqueued: Arc<Unqueued>,
+    pending: Option<LifecycleUpdate>,
 }
 
 impl LifecycleQueue {
     /// The next request; `None` once the queue is closed and fully drained.
     pub async fn recv(&mut self) -> Option<LifecycleUpdate> {
         loop {
-            // Give each deferred update a turn even when callers keep the FIFO full.
-            if let Some(update) = self.unqueued.take() {
+            if self.pending.is_none() {
+                self.pending = self.changes.try_recv().ok();
+            }
+            let deferred_sequence = self
+                .unqueued
+                .entries
+                .lock()
+                .unwrap()
+                .front()
+                .map(|item| item.0);
+            if let Some(update) = self.pending.take() {
+                if deferred_sequence.is_some_and(|sequence| sequence < update.sequence) {
+                    self.pending = Some(update);
+                    return self.unqueued.take();
+                }
                 return Some(update);
             }
+            if deferred_sequence.is_some() {
+                return self.unqueued.take();
+            }
             tokio::select! {
-                biased;
-                _ = self.unqueued.ready.notified() => {}
-                update = self.changes.recv() => {
-                    return match update {
-                        Some(update) => Some(update),
-                        None => self.unqueued.take(),
-                    };
-                }
+                update = self.changes.recv() => self.pending = Some(update?),
+                _ = self.unqueued.ready.notified() => {},
             }
         }
     }
@@ -316,7 +420,22 @@ impl LifecycleQueue {
     }
 
     pub fn try_recv(&mut self) -> Result<LifecycleUpdate, async_mpsc::error::TryRecvError> {
-        match self.changes.try_recv() {
+        let fifo = self
+            .pending
+            .take()
+            .map_or_else(|| self.changes.try_recv(), Ok);
+        let deferred_sequence = self
+            .unqueued
+            .entries
+            .lock()
+            .unwrap()
+            .front()
+            .map(|item| item.0);
+        match fifo {
+            Ok(update) if deferred_sequence.is_some_and(|sequence| sequence < update.sequence) => {
+                self.pending = Some(update);
+                Ok(self.unqueued.take().unwrap())
+            }
             Ok(update) => Ok(update),
             Err(error) => self.unqueued.take().ok_or(error),
         }
@@ -324,7 +443,9 @@ impl LifecycleQueue {
 
     /// Requests waiting to be taken.
     pub fn len(&self) -> usize {
-        self.changes.len() + self.unqueued.entries.lock().unwrap().len()
+        self.changes.len()
+            + usize::from(self.pending.is_some())
+            + self.unqueued.entries.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -371,7 +492,10 @@ impl Entry {
             }
             // Queue snapshots in state-transition order. PTY ownership and exit
             // bookkeeping must continue even when persistence cannot accept a write.
+            let sequence = self.update_sequence.fetch_add(1, Ordering::Relaxed);
             let update = LifecycleUpdate {
+                sequence,
+                deferred: false,
                 target: Target::Session {
                     entry: Arc::clone(self),
                     rename: None,
@@ -384,15 +508,20 @@ impl Entry {
                 // A full queue defers the write; the consumer retries it from the
                 // current state. A closed queue has no consumer left to retry it.
                 if message == QUEUE_FULL
-                    && !state.retry_pending
                     && let Some(unqueued) = self.unqueued.upgrade()
                 {
                     let mut entries = unqueued.entries.lock().unwrap();
                     if !self.updates.is_closed() {
-                        state.retry_pending = true;
-                        debug_assert!(entries.len() < LIVE_LIMIT);
-                        entries.push_back(Arc::clone(self));
-                        unqueued.ready.notify_one();
+                        match state.retry {
+                            Retry::Idle => {
+                                state.retry = Retry::Queued;
+                                debug_assert!(entries.len() < LIVE_LIMIT);
+                                entries.push_back((sequence, Arc::clone(self)));
+                                unqueued.ready.notify_one();
+                            }
+                            Retry::Snapshotted => state.retry = Retry::Superseded,
+                            Retry::Queued | Retry::Superseded => {}
+                        }
                     }
                 }
             }
@@ -427,10 +556,12 @@ impl Entry {
         Ok(())
     }
 
-    fn session(&self, report_persistence: bool) -> Session {
+    fn session(&self, shutdown_error: Option<&PersistenceError>) -> Session {
         let state = self.state.lock().unwrap();
         let mut session = state.session.clone();
-        if report_persistence && let Some(message) = state.persistence_error {
+        let message =
+            shutdown_error.and_then(|error| (*error.lock().unwrap()).or(state.persistence_error));
+        if let Some(message) = message {
             session.error = Some(match session.error {
                 Some(error) => format!("{error}. {message}"),
                 None => message.into(),
@@ -509,12 +640,16 @@ impl Drop for SupervisorGuard {
 
 pub struct Engine {
     sessions: Arc<EngineSessions>,
+    shutdown_error: Arc<PersistenceError>,
     updates: async_mpsc::Sender<LifecycleUpdate>,
     unqueued: Arc<Unqueued>,
+    update_sequence: Arc<AtomicU64>,
     manager: ScopeManager,
     shutdown_requested: Arc<AtomicBool>,
     supervisors: Arc<Supervisors>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+    spawn_supervisor: test_support::SpawnSupervisor,
+    check_collection: pty::CheckCollection,
 }
 
 impl Engine {
@@ -528,19 +663,31 @@ impl Engine {
     ) -> (Self, LifecycleQueue) {
         let (updates, changes) = async_mpsc::channel(LIFECYCLE_QUEUE_CAPACITY);
         let unqueued = Arc::<Unqueued>::default();
+        let update_sequence = Arc::new(AtomicU64::new(0));
         let engine = Self {
             sessions: Arc::default(),
+            shutdown_error: Arc::default(),
             updates,
             unqueued: Arc::clone(&unqueued),
+            update_sequence,
             manager,
             shutdown_requested: Arc::default(),
             supervisors: Arc::default(),
             ended_output: Arc::default(),
+            spawn_supervisor: std::thread::Builder::spawn,
+            check_collection: |child| child.try_wait(),
         };
         for session in history {
             engine.insert(&mut engine.sessions.lock().unwrap(), session);
         }
-        (engine, LifecycleQueue { changes, unqueued })
+        (
+            engine,
+            LifecycleQueue {
+                changes,
+                unqueued,
+                pending: None,
+            },
+        )
     }
 
     fn insert(&self, sessions: &mut HashMap<String, Arc<Entry>>, session: Session) {
@@ -550,7 +697,7 @@ impl Engine {
                 state: Mutex::new(State {
                     session,
                     persistence_error: None,
-                    retry_pending: false,
+                    retry: Retry::Idle,
                     commands: None,
                     output: VecDeque::new(),
                     offset: 0,
@@ -558,6 +705,7 @@ impl Engine {
                 changed: Notify::new(),
                 updates: self.updates.clone(),
                 unqueued: Arc::downgrade(&self.unqueued),
+                update_sequence: Arc::clone(&self.update_sequence),
                 supervisor: Mutex::new(None),
                 ended_output: Arc::clone(&self.ended_output),
             }),
@@ -585,7 +733,7 @@ impl Engine {
                 .values()
                 .filter(|entry| {
                     let state = entry.state.lock().unwrap();
-                    !state.session.state.finished() || state.retry_pending
+                    !state.session.state.finished() || state.retry != Retry::Idle
                 })
                 .count()
                 < LIVE_LIMIT,
@@ -621,15 +769,24 @@ impl Engine {
         self.supervisors.active.fetch_add(1, Ordering::AcqRel);
         // A failed thread spawn drops the closure and releases its reservation.
         let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
-        match std::thread::Builder::new()
-            .name("devdeck-pty".into())
-            .spawn(move || {
-                if !pty::run(&worker, &launch, &manager, &rx, &shutdown_requested) {
+        let check_collection = self.check_collection;
+        match (self.spawn_supervisor)(
+            std::thread::Builder::new().name("devdeck-pty".into()),
+            Box::new(move || {
+                if !pty::run(
+                    &worker,
+                    &launch,
+                    &manager,
+                    &rx,
+                    &shutdown_requested,
+                    check_collection,
+                ) {
                     // Record before the guard drops so supervisor waiters observe it.
                     supervisor.0.unreaped.fetch_add(1, Ordering::AcqRel);
                 }
                 drop(supervisor);
-            }) {
+            }),
+        ) {
             Ok(handle) => {
                 *entry.supervisor.lock().unwrap() = Some(handle);
                 Ok(())
@@ -665,20 +822,28 @@ impl Engine {
         self.list_sessions(false)
     }
 
+    /// Mark in-memory lifecycle state degraded before a shutdown deadline error is
+    /// returned. A writer already inside SQLite may still commit and reconcile later.
+    pub fn mark_persistence_degraded(&self, message: &'static str) {
+        // Snapshot collection may still hold a session lock after the deadline.
+        *self.shutdown_error.lock().unwrap() = Some(message);
+    }
+
     fn list_sessions(&self, report_persistence: bool) -> Vec<Session> {
+        let shutdown_error = report_persistence.then_some(self.shutdown_error.as_ref());
         let mut sessions: Vec<_> = self
             .sessions
             .lock()
             .unwrap()
             .values()
-            .map(|entry| entry.session(report_persistence))
+            .map(|entry| entry.session(shutdown_error))
             .collect();
         sessions.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
         sessions
     }
 
     pub fn session(&self, id: &str) -> Result<Session> {
-        Ok(self.entry(id)?.session(true))
+        Ok(self.entry(id)?.session(Some(&self.shutdown_error)))
     }
 
     /// Queues a rename and returns without waiting for SQLite. The new name becomes
@@ -714,6 +879,8 @@ impl Engine {
             );
             self.updates
                 .try_send(LifecycleUpdate {
+                    sequence: self.update_sequence.fetch_add(1, Ordering::Relaxed),
+                    deferred: false,
                     target: Target::Session {
                         entry: Arc::clone(&entry),
                         rename: Some(name.trim().into()),
@@ -732,6 +899,8 @@ impl Engine {
         let (ack, result) = oneshot::channel();
         self.updates
             .send(LifecycleUpdate {
+                sequence: self.update_sequence.fetch_add(1, Ordering::Relaxed),
+                deferred: false,
                 target: Target::Session {
                     entry,
                     rename: None,
@@ -754,8 +923,11 @@ impl Engine {
         let (ack, result) = oneshot::channel();
         self.updates
             .send(LifecycleUpdate {
+                sequence: self.update_sequence.fetch_add(1, Ordering::Relaxed),
+                deferred: false,
                 target: Target::All {
                     engine: Arc::downgrade(&self.sessions),
+                    shutdown_error: Arc::downgrade(&self.shutdown_error),
                     deadline,
                 },
                 ack: Some(ack),
@@ -925,11 +1097,95 @@ fn now() -> u64 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn lifecycle_queue_drains_outstanding_send_permit_after_close() {
+        let (engine, mut updates) = Engine::new(Vec::new());
+        let session = engine
+            .register(
+                "queued",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
+            .unwrap();
+        engine.reject_registration(&session.id, "rejected").unwrap();
+        let update = updates.try_recv().unwrap();
+        let permit = engine.updates.try_reserve().unwrap();
+        updates.close();
+
+        assert!(matches!(
+            updates.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
+        let received = {
+            let mut draining = std::pin::pin!(updates.recv());
+            let waiting =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(draining.as_mut().poll(cx))).await;
+            assert!(
+                waiting.is_pending(),
+                "drain ended with an outstanding permit"
+            );
+            permit.send(update);
+            draining.await.unwrap()
+        };
+        assert_eq!(received.sessions()[0].id, session.id);
+        assert!(updates.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_queue_try_recv_reports_disconnected_when_closed_and_drained() {
+        let (engine, mut updates) = Engine::new(Vec::new());
+        let session = engine
+            .register(
+                "queued",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
+            .unwrap();
+        engine.reject_registration(&session.id, "rejected").unwrap();
+        updates.close();
+        assert_eq!(updates.try_recv().unwrap().sessions()[0].id, session.id);
+        assert!(matches!(
+            updates.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_queue_len_counts_prefetched_update() {
+        let mut ended = Session::new(
+            "ended",
+            Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+        );
+        ended.state = SessionState::Exited;
+        let (engine, mut updates) = Engine::new(vec![ended.clone()]);
+        let rejected = engine.register("rejected", ended.launch.clone()).unwrap();
+        for _ in 0..LIFECYCLE_QUEUE_CAPACITY {
+            engine.rename(&ended.id, "queued").unwrap();
+        }
+        engine
+            .reject_registration(&rejected.id, "rejected")
+            .unwrap();
+        for _ in 0..LIFECYCLE_QUEUE_CAPACITY {
+            assert_eq!(updates.try_recv().unwrap().sessions()[0].id, ended.id);
+        }
+        engine.rename(&ended.id, "prefetched").unwrap();
+
+        // Receiving the older deferred update leaves the newer rename prefetched.
+        let retry = updates.recv().await.unwrap();
+        assert_eq!(retry.sessions()[0].id, rejected.id);
+        retry.complete(Ok(()));
+        assert_eq!(updates.len(), 1);
+        assert!(!updates.is_empty());
+        assert_eq!(updates.try_recv().unwrap().sessions()[0].name, "prefetched");
+        assert!(updates.is_empty());
+    }
+
     #[test]
     fn supervisor_status_does_not_wait_for_session_locks() {
         let (engine, _) = Engine::new(Vec::new());
         let session = engine
-            .register("registered", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .register(
+                "registered",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
             .unwrap();
         let entry = engine.entry(&session.id).unwrap();
         std::thread::scope(|scope| {
@@ -964,7 +1220,10 @@ mod tests {
             // the 32 active terminal limit before later races can run.
             let (engine, mut updates) = Engine::new(Vec::new());
             let session = engine
-                .register("before", Launch::shell("/tmp".into(), "/bin/sh".into()))
+                .register(
+                    "before",
+                    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+                )
                 .unwrap();
             let entry = engine.entry(&session.id).unwrap();
             entry.transition(SessionState::Starting, |_| {}).unwrap();
@@ -1003,7 +1262,10 @@ mod tests {
 
     #[test]
     fn rename_times_out_while_commit_acknowledgement_is_pending() {
-        let mut session = Session::new("original", Launch::shell("/tmp".into(), "/bin/sh".into()));
+        let mut session = Session::new(
+            "original",
+            Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+        );
         session.state = SessionState::Exited;
         let (engine, mut updates) = Engine::new(vec![session.clone()]);
         std::thread::scope(|scope| {
@@ -1037,7 +1299,10 @@ mod tests {
     fn full_lifecycle_queue_rejects_rename_and_retries_unqueued_exit() {
         let (engine, mut updates) = Engine::new(Vec::new());
         let session = engine
-            .register("original", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .register(
+                "original",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
             .unwrap();
         let entry = engine.entry(&session.id).unwrap();
         entry.transition(SessionState::Starting, |_| {}).unwrap();
@@ -1045,7 +1310,10 @@ mod tests {
         let mut queued = 2;
         while queued < 128 {
             let other = engine
-                .register("other", Launch::shell("/tmp".into(), "/bin/sh".into()))
+                .register(
+                    "other",
+                    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+                )
                 .unwrap();
             let other = engine.entry(&other.id).unwrap();
             other.transition(SessionState::Starting, |_| {}).unwrap();
@@ -1076,11 +1344,79 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn production_receive_preserves_fifo_before_deferred_lifecycle_update() {
+        let (engine, mut updates) = Engine::new(Vec::new());
+        let session = engine
+            .register(
+                "exit",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        entry.transition(SessionState::Starting, |_| {}).unwrap();
+        entry.transition(SessionState::Running, |_| {}).unwrap();
+        let mut queued = 2;
+        while queued < LIFECYCLE_QUEUE_CAPACITY {
+            let other = engine
+                .register(
+                    "filler",
+                    Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+                )
+                .unwrap();
+            let other = engine.entry(&other.id).unwrap();
+            other.transition(SessionState::Starting, |_| {}).unwrap();
+            other.transition(SessionState::Running, |_| {}).unwrap();
+            other.transition(SessionState::Exited, |_| {}).unwrap();
+            queued += 3;
+        }
+        entry.transition(SessionState::Exited, |_| {}).unwrap();
+        let mut accepted = Vec::with_capacity(LIFECYCLE_QUEUE_CAPACITY);
+        for _ in 0..LIFECYCLE_QUEUE_CAPACITY {
+            accepted.push(updates.recv().await.unwrap().sequence);
+        }
+        let deferred = updates.recv().await.unwrap();
+        let deferred_sequence = deferred.sequence;
+        assert!(
+            accepted
+                .iter()
+                .all(|sequence| *sequence < deferred_sequence)
+        );
+        engine.rename(&session.id, "renamed").unwrap();
+        deferred.complete(Err(anyhow::anyhow!("injected write failure")));
+        let rename = updates.recv().await.unwrap();
+        assert!(matches!(
+            &rename.target,
+            Target::Session {
+                rename: Some(_),
+                ..
+            }
+        ));
+        rename.complete(Ok(()));
+        let retry = tokio::time::timeout(Duration::from_secs(1), updates.recv())
+            .await
+            .expect("failed deferred update was not available for retry")
+            .unwrap();
+        assert!(retry.deferred);
+        assert!(retry.sequence > deferred_sequence);
+        retry.complete(Err(anyhow::anyhow!("injected repeated write failure")));
+        let retry_again = tokio::time::timeout(Duration::from_secs(1), updates.recv())
+            .await
+            .expect("failed deferred update was not available for retry")
+            .unwrap();
+        assert!(retry_again.deferred);
+        retry_again.complete(Ok(()));
+        assert!(engine.session(&session.id).unwrap().error.is_none());
+    }
+
     #[test]
     fn single_append_larger_than_limit_keeps_only_newest_bytes() {
         let (engine, _) = Engine::new(Vec::new());
         let session = engine
-            .register("oversized", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .register(
+                "oversized",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
             .unwrap();
         let entry = engine.entry(&session.id).unwrap();
         let mut bytes = vec![b'a'; OUTPUT_LIMIT];
@@ -1099,7 +1435,10 @@ mod tests {
     fn history_indicates_when_older_bytes_were_evicted() {
         let (engine, _) = Engine::new(Vec::new());
         let session = engine
-            .register("bounded", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .register(
+                "bounded",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
             .unwrap();
         let entry = engine.entry(&session.id).unwrap();
         for _ in 0..128 {
@@ -1113,7 +1452,7 @@ mod tests {
     #[test]
     fn oldest_finished_output_is_evicted_without_removing_session_metadata() {
         let (engine, _) = Engine::new(Vec::new());
-        let launch = Launch::shell("/tmp".into(), "/bin/sh".into());
+        let launch = Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into());
         let mut sessions = Vec::new();
         for _ in 0..=ENDED_OUTPUT_LIMIT {
             let session = engine.register("completed", launch.clone()).unwrap();
@@ -1146,7 +1485,10 @@ mod tests {
     async fn read_wakes_on_append_and_rejects_invalid_future_offset() {
         let (engine, _) = Engine::new(Vec::new());
         let session = engine
-            .register("wait", Launch::shell("/tmp".into(), "/bin/sh".into()))
+            .register(
+                "wait",
+                Launch::shell(std::env::current_dir().unwrap(), "/bin/sh".into()),
+            )
             .unwrap();
         let entry = engine.entry(&session.id).unwrap();
 
