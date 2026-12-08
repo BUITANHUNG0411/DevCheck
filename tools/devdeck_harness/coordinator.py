@@ -96,6 +96,9 @@ def open_journal(path):
             task TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS run (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS supervisor_candidates (
+            task TEXT PRIMARY KEY, patch TEXT NOT NULL, sha256 TEXT NOT NULL, paths TEXT NOT NULL
+        );
     """)
     return db
 
@@ -112,14 +115,30 @@ def state(db, key):
     return db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone()
 
 
-def transition(db, key, status, evidence, *, base=None, candidate=None, patch=None, unit=None, refund=False):
-    """Record a status change; refund returns the current attempt in the same transaction."""
+def transition(db, key, status, evidence, *, base=None, candidate=None, patch=None, unit=None, refund=False,
+               clear_candidate=False):
+    """Record a status change; refund returns the current attempt in the same transaction.
+
+    clear_candidate resolves a pending supervisor candidate in the same transaction.
+    """
     with db:
         db.execute("""
             UPDATE tasks SET status=?, evidence=?, base=?, candidate=?, patch=?, unit=?,
             attempts=MAX(attempts+?,0) WHERE id=?
         """, (status, evidence, base, candidate, patch, unit, int(status == "IN_PROGRESS") - int(refund), key))
         db.execute("INSERT INTO events(task,status,detail) VALUES (?,?,?)", (key, status, evidence))
+        if clear_candidate:
+            db.execute("DELETE FROM supervisor_candidates WHERE task=?", (key,))
+
+
+def note(db, key, detail):
+    """Append an audit event without changing the task row."""
+    with db:
+        db.execute("INSERT INTO events(task,status,detail) SELECT id,status,? FROM tasks WHERE id=?", (detail, key))
+
+
+def supervisor_candidate(db, key):
+    return db.execute("SELECT * FROM supervisor_candidates WHERE task=?", (key,)).fetchone()
 
 
 def ready(db, graph):
@@ -216,7 +235,7 @@ def service_stop(name):
 
 
 def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=None, cwd=None,
-           scopes=None, writable_output=None, atomic_parent_scopes=False):
+           scopes=None, writable_output=None, atomic_parent_scopes=False, extra_writable=()):
     mounts = []
     if scopes is not None:
         if not unit or cwd is None:
@@ -237,6 +256,11 @@ def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=No
             if writable_output.is_symlink() or not writable_output.is_file():
                 raise ValueError("Invalid worker report path")
             mounts.extend(["-p", f"ReadWritePaths={writable_output}"])
+        for path in extra_writable:
+            # Only the ignored build directory inside the checkout may be added.
+            if path != cwd / "target" or path.is_symlink() or not path.is_dir():
+                raise ValueError("Invalid worker build directory")
+            mounts.extend(["-p", f"ReadWritePaths={path}"])
     if unit:
         command = [
             "systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", f"--unit={unit}",
@@ -285,7 +309,7 @@ def invoke(command, *, timeout, unit=None, input_text=None, env=None, scratch=No
             raise
 
 
-def codex_args(repo, mode, allowed=(), tools=(), *, model=None, effort=None):
+def codex_args(repo, mode, allowed=(), tools=(), *, model=None, effort=None, toolchain=None):
     if mode not in ROLE_ALLOWLIST:
         raise ValueError(f"Unsupported mode: {mode!r}")
     model, effort = model or MODELS[mode][0], effort or MODELS[mode][1]
@@ -307,13 +331,26 @@ def codex_args(repo, mode, allowed=(), tools=(), *, model=None, effort=None):
                 path = path.parent
                 path.mkdir(parents=True, exist_ok=True)
             runtime_paths[str(path)] = "write"
+    env_path = "/usr/bin"
+    toolchain_env = []
+    if toolchain and mode == "edit":
+        # Read-only pinned toolchain; writable per-attempt CARGO_HOME and target inside the
+        # checkout's ignored target/ directory. Network stays disabled; cargo runs offline.
+        target = repo / "target"
+        runtime_paths[str(toolchain["tool"])] = "read"
+        runtime_paths[str(target)] = "write"
+        env_path = f"{toolchain['tool'] / 'bin'}:/usr/bin"
+        for key, value in (("CARGO_HOME", target / "cargo-home"), ("CARGO_TARGET_DIR", target / "build"),
+                           ("TMPDIR", target / "tmp"), ("CARGO_NET_OFFLINE", "true"), ("CARGO_INCREMENTAL", "0")):
+            toolchain_env += ["-c", f"shell_environment_policy.set.{key}={json.dumps(str(value))}"]
     fs = "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}" for path, access in runtime_paths.items()) + "}"
     return [
         str(binary), "exec", "-C", str(repo), "-m", model,
         "-c", f'model_reasoning_effort="{effort}"',
         "--ignore-user-config", "--json", "--color", "never",
         "-c", 'approval_policy="never"', "-c", "allow_login_shell=false",
-        "-c", 'shell_environment_policy.inherit="none"', "-c", 'shell_environment_policy.set.PATH="/usr/bin"',
+        "-c", 'shell_environment_policy.inherit="none"', "-c", f"shell_environment_policy.set.PATH={json.dumps(env_path)}",
+        *toolchain_env,
         "-c", 'web_search="disabled"',
         "-c", 'default_permissions="devdeck"',
         "-c", 'permissions.devdeck.extends=":read-only"',
@@ -323,18 +360,21 @@ def codex_args(repo, mode, allowed=(), tools=(), *, model=None, effort=None):
 
 
 def exec_codex(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700,
-               *, model=None, effort=None):
+               *, model=None, effort=None, toolchain=None):
     if mode not in ROLE_ALLOWLIST:
         raise ValueError(f"Unsupported mode: {mode!r}")
     model, effort = model or MODELS[mode][0], effort or MODELS[mode][1]
     output.touch(exist_ok=False)
-    command = codex_args(repo, mode, scopes if mode == "edit" else (), tools, model=model, effort=effort)
+    toolchain = toolchain if mode == "edit" else None
+    command = codex_args(repo, mode, scopes if mode == "edit" else (), tools, model=model, effort=effort,
+                         toolchain=toolchain)
     command += ["--output-schema", str(schema), "-o", str(output), "-"]
     outer = ["/usr/bin/env", "-i", f"HOME={Path.home()}",
              "PATH=/usr/bin", "LANG=C.UTF-8", *command]
     code, stdout, stderr = invoke(outer, timeout=timeout, unit=unit, input_text=prompt, scratch=repo,
                                   cwd=repo, scopes=scopes if mode == "edit" else (),
-                                  writable_output=output, atomic_parent_scopes=mode == "edit")
+                                  writable_output=output, atomic_parent_scopes=mode == "edit",
+                                  extra_writable=(repo / "target",) if toolchain else ())
     events = []
     for line in stdout.splitlines():
         try:
@@ -381,6 +421,10 @@ class ReviewRepairRequired(ValueError):
     """A completed review found work that needs another implementation attempt."""
 
 
+class FormattingFailure(ValueError):
+    """The Rust gate failed at its first command, `cargo fmt --all -- --check`, and nothing else ran."""
+
+
 class WorkerStartupFailure(ValueError):
     """The managed worker failed before its first provider event."""
 
@@ -399,7 +443,7 @@ def select_provider(mode, provider=None):
     return selected
 
 
-def dispatch(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700):
+def dispatch(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), timeout=2700, *, toolchain=None):
     """Run the single authorized provider for a mode.
 
     The runner never switches provider. Quota, auth or a missing binary stops the run with the
@@ -408,8 +452,9 @@ def dispatch(repo, prompt, mode, schema, output, unit, scopes=(), tools=(), time
     if select_provider(mode) != "codex":
         raise ValueError(f"No runner path for mode {mode!r}")
     try:
+        extra = {"toolchain": toolchain} if toolchain and mode == "edit" else {}
         return exec_codex(repo, prompt, mode, schema, output, unit,
-                          scopes if mode == "edit" else (), tools, timeout)
+                          scopes if mode == "edit" else (), tools, timeout, **extra)
     except (ValueError, FileNotFoundError) as error:
         message = str(error)
         missing = isinstance(error, FileNotFoundError) and shutil.which("codex") is None
@@ -438,6 +483,58 @@ SCHEMA = {
         "summary": {"type": "string"},
     }, "required": ["decision", "summary"], "additionalProperties": False,
 }
+
+
+FINDING = {
+    "type": "object", "properties": {
+        "class": {"type": "string", "enum": ["BLOCKING", "FOLLOW-UP"]},
+        "severity": {"type": "string"},
+        "summary": {"type": "string"},
+        "owner": {"type": "string"},
+    }, "required": ["class", "severity", "summary", "owner"], "additionalProperties": False,
+}
+REVIEW_SCHEMA = {
+    "type": "object", "properties": {
+        "decision": {"type": "string", "enum": ["accept", "repair", "blocked"]},
+        "summary": {"type": "string"},
+        "findings": {"type": "array", "items": FINDING},
+    }, "required": ["decision", "summary", "findings"], "additionalProperties": False,
+}
+LEDGER_LIMIT = 12000
+
+
+def classify_review(review):
+    """Return (decision, blocking, follow_ups) from a review report.
+
+    repair requires at least one BLOCKING finding; an accept that lists a BLOCKING finding is a
+    repair. A report without a findings list keeps its declared decision. A report whose decision
+    contradicts its findings raises ValueError and is never accepted.
+    """
+    decision = review.get("decision")
+    if "findings" not in review:
+        return decision, [], []
+    findings = review["findings"]
+    if not isinstance(findings, list) or any(
+        not isinstance(item, dict) or item.get("class") not in {"BLOCKING", "FOLLOW-UP"} for item in findings
+    ):
+        raise ValueError("Review findings are malformed")
+    blocking = [item for item in findings if item["class"] == "BLOCKING"]
+    follow_ups = [item for item in findings if item["class"] == "FOLLOW-UP"]
+    if decision == "blocked":
+        return decision, blocking, follow_ups
+    if blocking:
+        return "repair", blocking, follow_ups
+    if decision == "accept" or (decision == "repair" and follow_ups):
+        return "accept", blocking, follow_ups
+    raise ValueError(f"Review decision {decision!r} is inconsistent with its findings")
+
+
+def finding_text(items):
+    return " | ".join(
+        f"[{item['class']}{'/' + str(item.get('severity')) if item.get('severity') else ''}"
+        f"{' owner ' + str(item.get('owner')) if item.get('owner') else ''}] {item.get('summary', '')}"
+        for item in items
+    )
 
 
 def task_scope(key):
@@ -491,15 +588,26 @@ def task_prompt(task, base, scopes, previous):
     )
 
 
-def reviewer_prompt(task, base, checks, diff_paths):
+def reviewer_prompt(task, base, checks, diff_paths, ledger=None):
+    prior = ""
+    if ledger:
+        prior = (
+            "Prior-findings ledger from earlier reviews (supervisor claims about each finding's status; "
+            "verify every claim against the code, do not trust it): <<<LEDGER\n"
+            f"{ledger[:LEDGER_LIMIT]}\nLEDGER>>> "
+        )
     return (
         f"Independently review the checked-out candidate commit against {base} for {task.id}. "
         f"Observable acceptance: {task.detail} Candidate changes: {', '.join(diff_paths)}. "
-        f"The coordinator's fixed commands finished as follows: {checks}. "
+        f"The coordinator's fixed commands finished as follows: {checks}. {prior}"
         "Inspect the actual git diff and connected code. Look for missing behavior, weak tests, "
         "security regressions, and changes outside the approved scope. The workspace is read-only. "
-        "Return accept only when the entire task is evidenced. Return repair with the specific finding "
-        "or blocked for a prerequisite the implementer cannot safely obtain."
+        "List every finding in findings and classify each one. BLOCKING: it violates the observable "
+        "acceptance, an AGENTS.md or approved-plan invariant, or security, or it is a regression this "
+        "diff introduces. FOLLOW-UP: it is pre-existing on the base or owned by a named later task; put "
+        "that task ID in owner. Return repair only when at least one finding is BLOCKING; FOLLOW-UP "
+        "findings alone never justify repair and are recorded as evidence. Return accept only when the "
+        "entire task is evidenced, or blocked for a prerequisite the implementer cannot safely obtain."
     )
 
 
@@ -552,8 +660,12 @@ def bounded_summary(value):
                   "[redacted]", value)[:1500]
 
 
-def attempt_task(root, directory, db, task, check, scopes, provider=dispatch):
+REJECTED = "supervisor candidate rejected: "
+
+
+def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, formatter=None, worker_tools=None):
     row = state(db, task.id)
+    supervisor = supervisor_candidate(db, task.id)
     base = head(root)
     unit = f"devdeck-attempt-{uuid.uuid4().hex}"
     attempt = directory / f"{task.id.lower()}-{row['attempts'] + 1}-{unit[-8:]}"
@@ -564,6 +676,40 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch):
     output = attempt / "report.json"
     try:
         clone(root, repo, base)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise WorkerStartupFailure(f"Checkout preparation failed: {error}") from error
+    if supervisor:
+        # A supervisor candidate replaces the edit worker. Codex never edits it.
+        try:
+            data = Path(supervisor["patch"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != supervisor["sha256"]:
+                raise ValueError("patch bytes changed since requeue")
+            (attempt / "supervisor.patch").write_bytes(data)
+            git(repo, "apply", "--check", str(attempt / "supervisor.patch"))
+            git(repo, "apply", str(attempt / "supervisor.patch"))
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            transition(db, task.id, "BLOCKED", f"{REJECTED}does not apply at {base[:12]}: {bounded_summary(str(error))}",
+                       clear_candidate=True)
+            return
+        transition(db, task.id, "IN_PROGRESS",
+                   f"supervisor candidate attempt started; origin=supervisor sha256={supervisor['sha256']}",
+                   base=base, unit=unit)
+        transition(db, task.id, "IMPLEMENTED", f"Supervisor candidate applied; sha256={supervisor['sha256']}",
+                   base=base, unit=unit)
+        provider_facts = {"provider": "supervisor", "sha256": supervisor["sha256"], "patch": supervisor["patch"]}
+        try:
+            verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter,
+                             origin="supervisor")
+            finish_review(root, db, task, state(db, task.id), provider)
+        except ReviewRepairRequired as error:
+            transition(db, task.id, "BLOCKED", REJECTED + bounded_summary(str(error)), clear_candidate=True)
+        except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
+            current = state(db, task.id)
+            transition(db, task.id, "BLOCKED", REJECTED + bounded_summary(str(error)),
+                       base=current["base"], candidate=current["candidate"], patch=current["patch"],
+                       unit=current["unit"], clear_candidate=True)
+        return
+    try:
         previous = sorted(directory.glob(f"{task.id.lower()}-*/change.patch"),
                           key=lambda path: path.stat().st_mtime, reverse=True)
         for patch in previous:
@@ -576,19 +722,37 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch):
     except (OSError, subprocess.SubprocessError) as error:
         raise WorkerStartupFailure(f"Checkout preparation failed: {error}") from error
     prompt = task_prompt(task, base, scopes, row["evidence"])
-    prompt += (" Build and test runtimes, dependencies, browsers, and the host user bus are "
-               "isolated from the editor. Do NOT return decision blocked merely because cargo, "
-               "rustc, npm, playwright, or systemd is unavailable in the editor environment. "
-               "Hand completed code and tests to the coordinator with decision implemented and "
-               "list unexecuted checks. The independent offline gates run them before review. "
-               "Report missing implementation separately.")
+    toolchain = None
+    if worker_tools:
+        try:
+            toolchain = worker_tools(repo, task.id)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            toolchain = None  # The offline gates still verify everything; the editor just lacks cargo.
+    if toolchain:
+        prompt += (" The pinned Rust toolchain is on PATH with an offline registry (network disabled; "
+                   "build output goes to the ignored target/ directory). Before reporting, run "
+                   "`cargo fmt --all` and the task's targeted tests with `cargo test --offline "
+                   "--locked -p <affected crate>`, fix what fails, and report the commands and results. "
+                   "npm, playwright and the host user bus remain unavailable; do NOT return decision "
+                   "blocked for them. The independent offline gates rerun every check before review.")
+    else:
+        prompt += (" Build and test runtimes, dependencies, browsers, and the host user bus are "
+                   "isolated from the editor. Do NOT return decision blocked merely because cargo, "
+                   "rustc, npm, playwright, or systemd is unavailable in the editor environment. "
+                   "Hand completed code and tests to the coordinator with decision implemented and "
+                   "list unexecuted checks. The independent offline gates run them before review. "
+                   "Report missing implementation separately.")
     transition(db, task.id, "IN_PROGRESS", "provider attempt started", base=base, unit=unit)
     try:
-        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes)
+        extra = {"toolchain": toolchain} if toolchain else {}
+        report, provider_facts = provider(repo, prompt, "edit", schema, output, unit, scopes, **extra)
     except (WorkerStartupFailure, ProviderUnavailable):
         raise
     except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
         raise ProviderInvocationFailure(str(error)) from error
+    finally:
+        if toolchain:
+            shutil.rmtree(repo / "target", ignore_errors=True)
     detail = bounded_summary(report.get("summary"))
     if report.get("decision") == "blocked":
         if row["attempts"] < 2 and re.search(r"\b(cargo|rustc|npm|node|playwright|toolchain|absent|not found)\b", detail, re.I):
@@ -598,6 +762,13 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch):
     if report.get("decision") != "implemented":
         raise ValueError(f"Implementation did not report completion: {detail}")
     transition(db, task.id, "IMPLEMENTED", detail, base=base, unit=unit)
+    verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter)
+    finish_review(root, db, task, state(db, task.id), provider)
+
+
+def verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter, origin="codex"):
+    """Commit the attempt's change, run the fixed gates and leave the candidate in REVIEW_WAIT."""
+    repo = attempt / "work"
     if head(repo) != base:
         raise ValueError("The worker changed Git history")
     changed = changed_files(repo, scopes)
@@ -606,19 +777,39 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch):
     git(repo, "add", "--", *changed)
     git(repo, "diff", "--cached", "--check")
     git(repo, "commit", "-m", f"feat: complete {task.id}",
-        "-m", f"{task.title}\n\nDevDeck-Task: {task.id}\nDevDeck-Attempt: {unit}")
-    candidate = head(repo)
+        "-m", f"{task.title}\n\nDevDeck-Task: {task.id}\nDevDeck-Attempt: {unit}\nDevDeck-Origin: {origin}")
     patch = attempt / "change.patch"
-    patch.write_bytes(git(repo, "diff", "--binary", base, candidate, "--"))
+    patch.write_bytes(git(repo, "diff", "--binary", base, head(repo), "--"))
     check_repo = attempt / "verified"
-    clone(repo, check_repo, candidate)
-    checks = check(root, check_repo, task.id)
+    clone(repo, check_repo, head(repo))
+    try:
+        checks = check(root, check_repo, task.id)
+    except FormattingFailure as error:
+        if formatter is None:
+            raise
+        # Formatting alone never costs the attempt: normalise once inside the same attempt and
+        # rerun every gate, including `cargo fmt --all -- --check`, on the normalised candidate.
+        shutil.rmtree(check_repo)
+        formatter(repo)
+        formatted = changed_files(repo, scopes)
+        if not formatted:
+            raise ValueError(f"Formatting normalisation changed nothing after: {error}") from error
+        git(repo, "add", "--", *formatted)
+        git(repo, "commit", "-m", f"style: normalise {task.id} formatting",
+            "-m", f"DevDeck-Task: {task.id}\nDevDeck-Attempt: {unit}\nDevDeck-Origin: coordinator-rustfmt")
+        changed = sorted(set(changed) | set(formatted))
+        patch.write_bytes(git(repo, "diff", "--binary", base, head(repo), "--"))
+        note(db, task.id, f"Formatting-only gate failure normalised with cargo fmt --all ({', '.join(formatted)}); "
+                          f"full gates rerun once; formatting is not charged as an implementation failure: "
+                          f"{bounded_summary(str(error))[:600]}")
+        clone(repo, check_repo, head(repo))
+        checks = check(root, check_repo, task.id)
+    candidate = head(repo)
     private_write(attempt / "verification.json", json.dumps({
         "checks": checks, "paths": changed, "provider": provider_facts,
     }) + "\n")
     transition(db, task.id, "REVIEW_WAIT", "Candidate verified; independent review pending",
                base=base, candidate=candidate, patch=str(patch), unit=unit)
-    finish_review(root, db, task, state(db, task.id), provider)
 
 
 def finish_review(root, db, task, row, provider):
@@ -629,11 +820,14 @@ def finish_review(root, db, task, row, provider):
     if head(root) != base or head(check_repo) != candidate or not clean(check_repo):
         raise ValueError("Pending review candidate or integration base changed")
     verification = json.loads((attempt / "verification.json").read_text())
-    schema, output = attempt / "schema.json", attempt / "report.json"
+    schema, output = attempt / "review-schema.json", attempt / "report.json"
+    schema.write_text(json.dumps(REVIEW_SCHEMA))
     output.unlink(missing_ok=True)
+    ledger_path = attempt.parent / f"{task.id.lower()}-findings.md"
+    ledger = ledger_path.read_text(errors="replace") if ledger_path.is_file() and not ledger_path.is_symlink() else None
     try:
         review, reviewer_facts = provider(
-            check_repo, reviewer_prompt(task, base, verification["checks"], verification["paths"]),
+            check_repo, reviewer_prompt(task, base, verification["checks"], verification["paths"], ledger),
             "review", schema, output, row["unit"] + "-review",
         )
     except ReviewUnavailable:
@@ -642,12 +836,18 @@ def finish_review(root, db, task, row, provider):
     except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
         output.unlink(missing_ok=True)
         raise ReviewUnavailable("Independent review transport failed; candidate retained") from error
-    if review.get("decision") == "blocked":
-        transition(db, task.id, "BLOCKED", bounded_summary(review.get("summary")),
-                   base=base, candidate=candidate, patch=str(patch), unit=row["unit"])
+    try:
+        decision, blocking, follow_ups = classify_review(review)
+    except ValueError as error:
+        raise ReviewUnavailable(f"Independent review report is inconsistent; candidate retained: {error}") from error
+    summary = bounded_summary(review.get("summary"))
+    if decision == "blocked":
+        transition(db, task.id, "BLOCKED", summary,
+                   base=base, candidate=candidate, patch=str(patch), unit=row["unit"], clear_candidate=True)
         return
-    if review.get("decision") != "accept":
-        raise ReviewRepairRequired(f"Independent review requires repair: {bounded_summary(review.get('summary'))}")
+    if decision != "accept":
+        listed = bounded_summary(finding_text(blocking)) if blocking else summary
+        raise ReviewRepairRequired(f"Independent review requires repair: {listed}")
     if head(root) != base or not clean(root) or not clean(check_repo):
         raise ValueError("The integration or verification checkout changed during the attempt")
     git(root, "fetch", "--no-tags", "--no-write-fetch-head", str(attempt / "work"), candidate)
@@ -655,10 +855,14 @@ def finish_review(root, db, task, row, provider):
         "checks": verification["checks"], "candidate": candidate, "base": base,
         "paths": verification["paths"], "patch_sha256": artifact_id(patch),
         "provider": verification["provider"], "review": reviewer_facts,
+        "follow_ups": follow_ups,
     }
     private_write(attempt / "evidence.json", json.dumps(evidence, indent=2) + "\n")
-    transition(db, task.id, "IN_REVIEW", f"Candidate checks and fresh review passed; evidence {attempt.name}",
-               base=base, candidate=candidate, patch=str(patch))
+    if follow_ups:
+        note(db, task.id, f"Review follow-ups ({len(follow_ups)}): {bounded_summary(finding_text(follow_ups))}")
+    transition(db, task.id, "IN_REVIEW", f"Candidate checks and fresh review passed; evidence {attempt.name}"
+               + (f"; {len(follow_ups)} follow-up(s) recorded" if follow_ups else ""),
+               base=base, candidate=candidate, patch=str(patch), clear_candidate=True)
 
 
 def integrate(root, db, row, check):
@@ -672,7 +876,8 @@ def integrate(root, db, row, check):
     transition(db, row["id"], "DONE", f"{row['evidence']}; integrated {candidate[:12]}; {outcome}")
 
 
-def drive(root, directory, db, graph, check, scope=task_scope, provider=dispatch, project=write_register, preflight=None):
+def drive(root, directory, db, graph, check, scope=task_scope, provider=dispatch, project=write_register, preflight=None,
+          formatter=None, worker_tools=None):
     for row in db.execute("SELECT * FROM tasks WHERE status NOT IN ('DONE','TODO','BLOCKED')").fetchall():
         if row["status"] == "IN_REVIEW":
             integrate(root, db, row, check)
@@ -683,10 +888,16 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=dispatch
                 (directory / "stop").touch()
                 return "STOPPED"
             except ReviewRepairRequired as error:
-                transition(db, row["id"], "TODO" if row["attempts"] < ATTEMPTS else "BLOCKED",
-                           bounded_summary(str(error)))
+                if supervisor_candidate(db, row["id"]):
+                    # A rejected supervisor candidate is never handed to an edit worker.
+                    transition(db, row["id"], "BLOCKED", REJECTED + bounded_summary(str(error)), clear_candidate=True)
+                else:
+                    transition(db, row["id"], "TODO" if row["attempts"] < ATTEMPTS else "BLOCKED",
+                               bounded_summary(str(error)))
             except ValueError as error:
-                transition(db, row["id"], "BLOCKED", bounded_summary(str(error)))
+                supervisor = bool(supervisor_candidate(db, row["id"]))
+                transition(db, row["id"], "BLOCKED", (REJECTED if supervisor else "") + bounded_summary(str(error)),
+                           clear_candidate=supervisor)
             else:
                 updated = state(db, row["id"])
                 if updated["status"] == "IN_REVIEW":
@@ -726,7 +937,7 @@ def drive(root, directory, db, graph, check, scope=task_scope, provider=dispatch
                 project(root, db)
                 continue
         try:
-            attempt_task(root, directory, db, task, check, scope(key), provider)
+            attempt_task(root, directory, db, task, check, scope(key), provider, formatter, worker_tools)
         except ReviewUnavailable:
             (directory / "stop").touch()
             return "STOPPED"
@@ -801,9 +1012,46 @@ def config_run(db, digest, revision):
             db.execute("INSERT OR IGNORE INTO run(key,value) VALUES (?,?)", (key, value))
 
 
-def requeue_tasks(db, graph, task_ids):
+def validate_candidate(root, directory, key, path, scopes):
+    """Check a supervisor patch against the integration HEAD and the task's write scope.
+
+    Returns (sha256, changed paths). The trial apply uses the same path, status, size and secret
+    rules as an edit worker's change.
+    """
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise ValueError("--candidate requires an absolute patch path")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Candidate patch is not a regular file: {path}")
+    data = path.read_bytes()
+    if not data or len(data) > 16 * 1024 * 1024:
+        raise ValueError("Candidate patch is empty or larger than 16 MiB")
+    if not clean(root):
+        raise ValueError("The integration checkout has uncommitted changes")
+    trial = directory / f"candidate-check-{uuid.uuid4().hex[:8]}"
+    try:
+        clone(root, trial, head(root))
+        try:
+            git(trial, "apply", "--check", str(path))
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"Candidate patch does not apply to integration HEAD {head(root)[:12]}") from error
+        git(trial, "apply", str(path))
+        try:
+            changed = changed_files(trial, scopes)
+        except ValueError as error:
+            raise ValueError(f"Candidate patch leaves the approved write scope of {key}: {error}") from error
+        if not changed:
+            raise ValueError("Candidate patch changes nothing")
+    finally:
+        shutil.rmtree(trial, ignore_errors=True)
+    return hashlib.sha256(data).hexdigest(), changed
+
+
+def requeue_tasks(db, graph, task_ids, *, candidate=None):
+    """Move BLOCKED tasks to TODO. candidate=(path, sha256, paths) records a validated supervisor patch."""
     if not task_ids:
         raise ValueError("Requeue requires at least one task ID")
+    if candidate and len(task_ids) != 1:
+        raise ValueError("A supervisor candidate requeues exactly one task")
     if len(set(task_ids)) != len(task_ids):
         raise ValueError("Duplicate task IDs are not allowed")
     for key in task_ids:
@@ -830,6 +1078,13 @@ def requeue_tasks(db, graph, task_ids):
             retained = f"; retained candidate={row['candidate']} patch={row['patch']}"
             db.execute("INSERT INTO events(task,status,detail) VALUES (?,?,?)",
                        (key, "TODO", f"Requeued from BLOCKED; preserved evidence: {row['evidence']}{retained}"))
+            if candidate:
+                path, digest, paths = candidate
+                db.execute("INSERT OR REPLACE INTO supervisor_candidates(task,patch,sha256,paths) VALUES (?,?,?,?)",
+                           (key, str(path), digest, json.dumps(paths)))
+                db.execute("INSERT INTO events(task,status,detail) VALUES (?,?,?)", (
+                    key, "TODO", f"Supervisor candidate queued; origin=supervisor sha256={digest} "
+                                 f"patch={path} paths={','.join(paths)}"))
     except Exception:
         db.rollback()
         raise
@@ -838,10 +1093,12 @@ def requeue_tasks(db, graph, task_ids):
 
 
 def main():
-    from tools.devdeck_harness.gates import preflight, verify
+    from tools.devdeck_harness.gates import format_rust, preflight, verify, worker_toolchain
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["run", "resume", "status", "stop", "requeue"])
     parser.add_argument("task_ids", nargs="*")
+    parser.add_argument("--candidate", type=Path,
+                        help="requeue only: absolute path of a host-verified supervisor patch")
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--state", required=True, type=Path)
     args = parser.parse_args()
@@ -873,21 +1130,29 @@ def main():
             seed(db, graph)
             if args.action == "requeue":
                 try:
-                    requeue_tasks(db, graph, args.task_ids)
+                    candidate = None
+                    if args.candidate is not None:
+                        if len(args.task_ids) != 1 or args.task_ids[0] not in graph:
+                            raise ValueError("A supervisor candidate requeues exactly one known task")
+                        key = args.task_ids[0]
+                        digest, paths = validate_candidate(root, directory, key, args.candidate, task_scope(key))
+                        candidate = (args.candidate, digest, paths)
+                    requeue_tasks(db, graph, args.task_ids, candidate=candidate)
                 except ValueError as error:
                     print(error, file=sys.stderr)
                     return 2
                 print(f"Requeued {len(args.task_ids)} task(s)")
                 return 0
-            if args.task_ids:
-                parser.error("Task IDs are accepted only for requeue")
+            if args.task_ids or args.candidate is not None:
+                parser.error("Task IDs and --candidate are accepted only for requeue")
             if any(state(db, key)["status"] != "DONE" for key in ("HARNESS-001", "HARNESS-002", "HARNESS-003")):
                 raise ValueError("The three bootstrap harness gates must be verified before product execution")
             if state(db, "HARNESS-004")["status"] != "DONE":
                 if not re.fullmatch(r"[0-9a-f]{32}", os.environ.get("INVOCATION_ID", "")):
                     raise ValueError("Initial launch must be a managed systemd user service")
                 transition(db, "HARNESS-004", "DONE", f"Managed user service started; verified runner SHA-256 {revision}")
-            outcome = drive(root, directory, db, graph, verify, preflight=preflight)
+            outcome = drive(root, directory, db, graph, verify, preflight=preflight, formatter=format_rust,
+                            worker_tools=worker_toolchain)
             private_write(directory / "status.json", json.dumps({"outcome": outcome, "head": head(root)}) + "\n")
             print(outcome)
             return 0 if outcome in {"RELEASE READY", "STOPPED"} else 2

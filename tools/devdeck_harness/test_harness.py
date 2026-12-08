@@ -628,3 +628,352 @@ class SchedulerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+           "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+
+
+class SupervisorCandidateTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name) / "state"
+        self.state.mkdir()
+        self.repo = Path(temp.name) / "source"
+        self.repo.mkdir()
+        h.git(self.repo, "init", "-q")
+        (self.repo / "allowed").mkdir()
+        (self.repo / "allowed/value.txt").write_text("old\n")
+        (self.repo / "other.txt").write_text("keep\n")
+        h.git(self.repo, "add", "--", "allowed/value.txt", "other.txt")
+        h.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-m", "fixture")
+        self.graph = {"TASK-001": h.Task("TASK-001", (), "first", "TODO", "value becomes new")}
+        self.db = h.open_journal(self.state / "journal.db")
+        self.addCleanup(self.db.close)
+        h.seed(self.db, self.graph)
+        env = patch.dict("os.environ", GIT_ENV)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def make_patch(self, name, edits):
+        work = self.state / f"make-{name}"
+        h.clone(self.repo, work, h.head(self.repo))
+        for path, text in edits.items():
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_text(text)
+        h.git(work, "add", "-N", "--", *edits)
+        out = self.state / f"{name}.patch"
+        out.write_bytes(h.git(work, "diff", "--binary", "HEAD", "--"))
+        shutil.rmtree(work)
+        return out
+
+    def queue(self, patch_file):
+        h.transition(self.db, "TASK-001", "BLOCKED", "earlier failure")
+        digest, paths = h.validate_candidate(self.repo, self.state, "TASK-001", patch_file, ("allowed/",))
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"], candidate=(patch_file, digest, paths))
+        return digest
+
+    def run_drive(self, provider, check=lambda *_: "verified", formatter=None):
+        return h.drive(self.repo, self.state, self.db, self.graph, check, scope=lambda _: ("allowed/",),
+                       provider=provider, project=lambda *_: None, formatter=formatter)
+
+    def test_candidate_outside_scope_is_rejected(self):
+        bad = self.make_patch("outside", {"other.txt": "changed\n"})
+        with self.assertRaisesRegex(ValueError, "approved write scope"):
+            h.validate_candidate(self.repo, self.state, "TASK-001", bad, ("allowed/",))
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith("candidate-check")], [])
+
+    def test_candidate_that_does_not_apply_is_rejected(self):
+        good = self.make_patch("stale", {"allowed/value.txt": "new\n"})
+        (self.repo / "allowed/value.txt").write_text("moved on\n")
+        h.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "commit", "-q", "-am", "advance")
+        with self.assertRaisesRegex(ValueError, "does not apply"):
+            h.validate_candidate(self.repo, self.state, "TASK-001", good, ("allowed/",))
+
+    def test_candidate_requires_absolute_regular_file(self):
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            h.validate_candidate(self.repo, self.state, "TASK-001", Path("relative.patch"), ("allowed/",))
+
+    def test_requeue_records_origin_and_sha256(self):
+        good = self.make_patch("good", {"allowed/value.txt": "new\n", "allowed/added.txt": "x\n"})
+        digest = self.queue(good)
+        detail = self.db.execute("SELECT detail FROM events ORDER BY number DESC").fetchone()[0]
+        self.assertIn("origin=supervisor", detail)
+        self.assertIn(f"sha256={digest}", detail)
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 0)
+        with self.assertRaises(ValueError):
+            h.requeue_tasks(self.db, self.graph, ["TASK-001", "TASK-001"], candidate=(good, digest, []))
+
+    def test_accepted_candidate_charges_one_attempt_and_never_runs_codex_edit(self):
+        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
+        self.queue(good)
+        modes = []
+
+        def provider(checkout, prompt, mode, *_):
+            modes.append(mode)
+            self.assertEqual((checkout / "allowed/value.txt").read_text(), "new\n")
+            return {"decision": "accept", "summary": "ok", "findings": []}, {"provider": "fixture"}
+
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"], modes), ("DONE", 1, ["review"]))
+        self.assertEqual((self.repo / "allowed/value.txt").read_text(), "new\n")
+        self.assertIsNone(h.supervisor_candidate(self.db, "TASK-001"))
+        self.assertIn("DevDeck-Origin: supervisor", h.git(self.repo, "log", "-1", "--format=%B").decode())
+
+    def test_review_repair_blocks_candidate_without_dispatching_codex(self):
+        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
+        self.queue(good)
+        modes = []
+
+        def provider(checkout, prompt, mode, *_):
+            modes.append(mode)
+            if mode == "edit":
+                self.fail("Codex edit must never run on a supervisor candidate")
+            return {"decision": "repair", "summary": "broken", "findings": [
+                {"class": "BLOCKING", "severity": "High", "summary": "value is wrong", "owner": ""},
+                {"class": "FOLLOW-UP", "severity": "Low", "summary": "later polish", "owner": "TASK-010"},
+            ]}, {"provider": "fixture"}
+
+        self.assertEqual(self.run_drive(provider), "BLOCKED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"], modes), ("BLOCKED", 1, ["review"]))
+        self.assertTrue(row["evidence"].startswith(h.REJECTED))
+        self.assertIn("value is wrong", row["evidence"])
+        self.assertIsNone(h.supervisor_candidate(self.db, "TASK-001"))
+        self.assertEqual((self.repo / "allowed/value.txt").read_text(), "old\n")
+        # A later run does not pick the task up again.
+        self.assertEqual(self.run_drive(provider), "BLOCKED")
+        self.assertEqual(modes, ["review"])
+
+    def test_resumed_review_repair_blocks_supervisor_candidate(self):
+        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
+        self.queue(good)
+
+        def unavailable(checkout, prompt, mode, *_):
+            self.assertEqual(mode, "review")
+            raise ValueError("transport down")
+
+        self.assertEqual(self.run_drive(unavailable), "STOPPED")
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "REVIEW_WAIT")
+        (self.state / "stop").unlink()
+
+        def repair(checkout, prompt, mode, *_):
+            self.assertEqual(mode, "review")
+            return {"decision": "repair", "summary": "x", "findings": [
+                {"class": "BLOCKING", "severity": "High", "summary": "wrong", "owner": ""}]}, {}
+
+        self.assertEqual(self.run_drive(repair), "BLOCKED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 1))
+        self.assertTrue(row["evidence"].startswith(h.REJECTED))
+
+    def test_gate_failure_blocks_candidate(self):
+        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
+        self.queue(good)
+
+        def failing(*_):
+            raise ValueError("Independent check exit 101 (cargo test): test x ... FAILED")
+
+        provider = Mock(side_effect=AssertionError("no provider call expected"))
+        self.assertEqual(self.run_drive(provider, check=failing), "BLOCKED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 1))
+        self.assertIn(h.REJECTED + "Independent check exit 101", row["evidence"])
+        provider.assert_not_called()
+
+    def test_changed_patch_is_rejected_without_charge(self):
+        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
+        self.queue(good)
+        good.write_text(good.read_text() + "\n")
+        provider = Mock(side_effect=AssertionError("no provider call expected"))
+        self.assertEqual(self.run_drive(provider), "BLOCKED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 0))
+        self.assertIn("changed since requeue", row["evidence"])
+
+    def test_formatting_only_failure_is_normalised_and_gates_rerun(self):
+        def provider(checkout, prompt, mode, *_):
+            if mode == "edit":
+                (checkout / "allowed/value.txt").write_text("new( )\n")
+                return {"decision": "implemented", "summary": "done"}, {"provider": "fixture"}
+            self.assertEqual((checkout / "allowed/value.txt").read_text(), "new\n")
+            return {"decision": "accept", "summary": "ok", "findings": []}, {"provider": "fixture"}
+
+        calls = []
+
+        def check(_, checkout, __):
+            calls.append((checkout / "allowed/value.txt").read_text())
+            if calls[-1] != "new\n":
+                raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check; x): Diff in a.rs:1:")
+            return "cargo fmt/clippy/test passed (6 tests)"
+
+        def formatter(repo):
+            (repo / "allowed/value.txt").write_text("new\n")
+
+        self.assertEqual(self.run_drive(provider, check=check, formatter=formatter), "RELEASE READY")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("DONE", 1))
+        self.assertEqual(calls[:2], ["new( )\n", "new\n"])
+        self.assertEqual((self.repo / "allowed/value.txt").read_text(), "new\n")
+        events = [r[0] for r in self.db.execute("SELECT detail FROM events WHERE task='TASK-001'")]
+        self.assertTrue(any(e.startswith("Formatting-only gate failure normalised") for e in events))
+
+    def test_second_formatting_failure_is_not_normalised_again(self):
+        def provider(checkout, prompt, mode, *_):
+            (checkout / "allowed/value.txt").write_text("new( )\n")
+            return {"decision": "implemented", "summary": "done"}, {}
+
+        def check(*_):
+            raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check; x): Diff in a.rs:1:")
+
+        formatter = Mock(side_effect=lambda repo: (repo / "allowed/value.txt").write_text("new\n"))
+        self.graph = {"TASK-001": self.graph["TASK-001"]}
+        with patch.dict("os.environ", {"DEVDECK_NO_PROGRESS_SECONDS": "0"}):
+            h.transition(self.db, "TASK-001", "BLOCKED", "x")
+            with self.db:
+                self.db.execute("UPDATE tasks SET status='TODO', attempts=? WHERE id='TASK-001'", (h.ATTEMPTS - 1,))
+            self.run_drive(provider, check=check, formatter=formatter)
+        self.assertEqual(formatter.call_count, 1)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", h.ATTEMPTS))
+
+    def test_formatting_only_detection(self):
+        fmt = ("Independent check exit 1 (cargo fmt --all -- --check; cargo clippy --locked --offline --jobs 2 "
+               "--all-targets -- -D warnings; cargo test --locked -): Diff in /w/a.rs:281: | Diff in /w/b.rs:9: "
+               "[raw log failed-0123456789abcdef.log]")
+        self.assertTrue(gates.formatting_only(fmt))
+        self.assertFalse(gates.formatting_only(fmt.replace("exit 1", "exit 101")))
+        self.assertFalse(gates.formatting_only(fmt.replace("Diff in /w/b.rs:9:", "error[E0308]: mismatched")))
+        self.assertFalse(gates.formatting_only(
+            "Independent check exit 1 (cargo fmt --all -- --check; x): no diagnostic marker matched; "
+            "see raw log [raw log failed-0123456789abcdef.log]"))
+        with patch.object(gates, "run_host_check", side_effect=ValueError(fmt)), \
+             patch.object(gates, "rust_toolchain", return_value=None):
+            with self.assertRaises(h.FormattingFailure):
+                gates.verify(self.repo, self.repo, "TASK-009")
+        other = fmt.replace("exit 1", "exit 101")
+        with patch.object(gates, "run_host_check", side_effect=ValueError(other)), \
+             patch.object(gates, "rust_toolchain", return_value=None):
+            with self.assertRaises(ValueError) as caught:
+                gates.verify(self.repo, self.repo, "TASK-009")
+            self.assertNotIsInstance(caught.exception, h.FormattingFailure)
+
+
+class ReviewClassificationTest(unittest.TestCase):
+    def finding(self, kind, text="x", owner=""):
+        return {"class": kind, "severity": "Medium", "summary": text, "owner": owner}
+
+    def test_classification(self):
+        b, f = self.finding("BLOCKING", "bug"), self.finding("FOLLOW-UP", "later", "TASK-010")
+        self.assertEqual(h.classify_review({"decision": "repair", "findings": [b, f]}), ("repair", [b], [f]))
+        self.assertEqual(h.classify_review({"decision": "accept", "findings": [b]}), ("repair", [b], []))
+        self.assertEqual(h.classify_review({"decision": "repair", "findings": [f]}), ("accept", [], [f]))
+        self.assertEqual(h.classify_review({"decision": "accept", "findings": []}), ("accept", [], []))
+        self.assertEqual(h.classify_review({"decision": "blocked", "findings": [f]}), ("blocked", [], [f]))
+        self.assertEqual(h.classify_review({"decision": "repair"}), ("repair", [], []))
+        for bad in ({"decision": "repair", "findings": []},
+                    {"decision": "accept", "findings": [{"class": "NIT", "summary": "x"}]},
+                    {"decision": "accept", "findings": "none"},
+                    {"decision": "implemented", "findings": []}):
+            with self.assertRaises(ValueError):
+                h.classify_review(bad)
+
+    def test_reviewer_prompt_includes_acceptance_ledger_and_rules(self):
+        task = h.Task("TASK-009", (), "t", "TODO", "Sessions survive restart.")
+        prompt = h.reviewer_prompt(task, "a" * 40, "passed", ["x.rs"], "| F1 | rename race | fixed |")
+        for text in ("Sessions survive restart.", "| F1 | rename race | fixed |", "BLOCKING", "FOLLOW-UP",
+                     "Return repair only when at least one finding is BLOCKING"):
+            self.assertIn(text, prompt)
+        self.assertNotIn("LEDGER", h.reviewer_prompt(task, "a" * 40, "passed", ["x.rs"]))
+        self.assertIn("findings", h.REVIEW_SCHEMA["required"])
+        self.assertEqual(set(h.FINDING["required"]), set(h.FINDING["properties"]))
+
+    def test_follow_ups_are_recorded_on_accept(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        db = h.open_journal(Path(temp.name) / "j.db")
+        self.addCleanup(db.close)
+        h.seed(db, {"TASK-001": h.Task("TASK-001", (), "t", "TODO", "")})
+        h.note(db, "TASK-001", "Review follow-ups (1): [FOLLOW-UP owner TASK-010] later")
+        self.assertEqual(db.execute("SELECT status FROM events").fetchone()[0], "TODO")
+
+
+class WorkerToolchainTest(unittest.TestCase):
+    def test_edit_sandbox_gets_read_only_toolchain_and_private_build_dirs(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(h.shutil, "which", return_value="/usr/bin/true"):
+            repo = Path(temp) / "work"
+            repo.mkdir()
+            tool = Path(temp) / "toolchain"
+            args = h.codex_args(repo, "edit", ("crates/",), toolchain={"tool": tool})
+            joined = " ".join(args)
+            fs = next(a for a in args if a.startswith("permissions.devdeck.filesystem="))
+            self.assertIn(f'"{tool}"="read"', fs)
+            self.assertIn(f'"{repo / "target"}"="write"', fs)
+            self.assertIn(f'shell_environment_policy.set.PATH="{tool / "bin"}:/usr/bin"', joined)
+            self.assertIn(f'shell_environment_policy.set.CARGO_HOME="{repo / "target/cargo-home"}"', joined)
+            self.assertIn('shell_environment_policy.set.CARGO_NET_OFFLINE="true"', joined)
+            self.assertIn("permissions.devdeck.network.enabled=false", joined)
+            review = " ".join(h.codex_args(repo, "review", toolchain={"tool": tool}))
+            self.assertNotIn(str(tool), review)
+            self.assertNotIn("CARGO_HOME", review)
+            self.assertIn('shell_environment_policy.set.PATH="/usr/bin"', review)
+
+    def test_invoke_only_mounts_the_checkout_target_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cwd = Path(temp) / "run/attempt/work"
+            (cwd / "target").mkdir(parents=True)
+            (cwd / "other").mkdir()
+            with self.assertRaisesRegex(ValueError, "build directory"):
+                h.invoke(["true"], timeout=5, unit="devdeck-attempt-" + "d" * 32, cwd=cwd, scopes=(),
+                         extra_writable=(cwd / "other",))
+
+    def test_worker_toolchain_skips_non_rust_tasks_and_refuses_existing_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            self.assertIsNone(gates.worker_toolchain(repo, "TASK-019"))
+            (repo / "target").mkdir()
+            with patch.object(gates, "rust_toolchain", return_value=(repo, repo)):
+                with self.assertRaisesRegex(ValueError, "target directory"):
+                    gates.worker_toolchain(repo, "TASK-009")
+
+    def test_attempt_passes_toolchain_and_cleans_target(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state, repo = Path(temp.name) / "state", Path(temp.name) / "source"
+        state.mkdir()
+        repo.mkdir()
+        h.git(repo, "init", "-q")
+        (repo / "allowed").mkdir()
+        (repo / "allowed/value.txt").write_text("old\n")
+        h.git(repo, "add", "--", "allowed/value.txt")
+        h.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "f")
+        graph = {"TASK-001": h.Task("TASK-001", (), "first", "TODO", "")}
+        db = h.open_journal(state / "journal.db")
+        self.addCleanup(db.close)
+        h.seed(db, graph)
+        seen = {}
+
+        def tools(checkout, key):
+            (checkout / "target/tmp").mkdir(parents=True)
+            return {"tool": Path("/opt/toolchain")}
+
+        def provider(checkout, prompt, mode, *_, **kwargs):
+            if mode == "edit":
+                seen["toolchain"] = kwargs.get("toolchain")
+                seen["prompt"] = prompt
+                (checkout / "allowed/value.txt").write_text("new\n")
+                return {"decision": "implemented", "summary": "done"}, {}
+            self.assertFalse((checkout / "target").exists())
+            return {"decision": "accept", "summary": "ok", "findings": []}, {}
+
+        with patch.dict("os.environ", GIT_ENV):
+            outcome = h.drive(repo, state, db, graph, lambda *_: "ok", scope=lambda _: ("allowed/",),
+                              provider=provider, project=lambda *_: None, worker_tools=tools)
+        self.assertEqual(outcome, "RELEASE READY")
+        self.assertEqual(seen["toolchain"], {"tool": Path("/opt/toolchain")})
+        self.assertIn("cargo fmt --all", seen["prompt"])
+        self.assertFalse(any(state.glob("task-001-*/work/target")))

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import uuid
 
-from tools.devdeck_harness.coordinator import invoke
+from tools.devdeck_harness.coordinator import FormattingFailure, invoke
 
 
 RUST = {6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 25}
@@ -177,10 +177,15 @@ def verify(integration, repo, key):
     outcomes = []
     if number in RUST:
         if number >= 7:
-            result = run_host_check(repo, ["/usr/bin/bash", "-ec",
-                'cargo fmt --all -- --check; '
-                'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
-                'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
+            try:
+                result = run_host_check(repo, ["/usr/bin/bash", "-ec",
+                    'cargo fmt --all -- --check; '
+                    'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
+                    'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
+            except ValueError as error:
+                if formatting_only(str(error)):
+                    raise FormattingFailure(str(error)) from error
+                raise
         else:
             result = run_check(repo, ["/usr/bin/bash", "-ec",
                 'mkdir -p /tmp/cargo; cp -a /registry /tmp/cargo/registry; cargo fmt --all -- --check; '
@@ -209,6 +214,43 @@ def verify(integration, repo, key):
             raise ValueError("Fedora GTK/WebKitGTK development packages and both WebDriver executables are required")
         outcomes.append(evidence_check(repo, key))
     return "; ".join(outcomes)
+
+
+def formatting_only(message):
+    """True when the Rust gate stopped at its first command, the rustfmt check.
+
+    The gate runs under `bash -e`, so clippy and the tests never ran; rustfmt --check exits 1 and
+    reports only `Diff in` markers, while clippy and test failures exit 101.
+    """
+    match = re.match(r"Independent check exit 1 \(cargo fmt --all -- --check;[^)]*\): (.*) \[raw log [^]]+\]$",
+                     message, re.S)
+    if not match:
+        return False
+    markers = [part.strip() for part in match[1].split(" | ") if part.strip()]
+    return bool(markers) and all(part.startswith("Diff in ") for part in markers)
+
+
+def format_rust(repo):
+    """Run `cargo fmt --all` on a writable candidate checkout with the pinned offline toolchain."""
+    run_host_check(repo, ["/usr/bin/bash", "-ec", "cargo fmt --all"], rust=rust_toolchain())
+
+
+def worker_toolchain(repo, key):
+    """Prepare the pinned Rust toolchain for a Rust task's edit worker, or return None.
+
+    The toolchain stays read-only. CARGO_HOME (a private copy of the offline registry), the
+    target directory and TMPDIR live in the checkout's ignored target/ directory, which the
+    coordinator removes when the worker exits.
+    """
+    if int(key.split("-")[1]) not in RUST:
+        return None
+    tool, registry = rust_toolchain()
+    target = repo / "target"
+    if target.exists() or target.is_symlink():
+        raise ValueError("The worker checkout already has a target directory")
+    shutil.copytree(registry, target / "cargo-home/registry", symlinks=True)
+    (target / "tmp").mkdir()
+    return {"tool": tool}
 
 
 def evidence_check(repo, key):
