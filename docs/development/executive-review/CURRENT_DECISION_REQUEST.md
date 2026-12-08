@@ -4,8 +4,8 @@
 
 ## References
 
-- Snapshot branch `devdeck/executive-review`: base `devdeck/runner` @ `ad8e876`, plus the export commit `7397be3` and the policy commit `92b5fd5`. The latest commit on the branch carries these references.
-- Runner integration branch `devdeck/runner` @ `ad8e876`; supervisor development branch `devdeck/implementation` @ `5f0309a`.
+- Snapshot branch `devdeck/executive-review` (pushed): base `devdeck/runner` @ `ad8e876`, plus the export commit `7397be3` and the policy commits `92b5fd5` (public sync) and `fff0eed` (GitHub tooling). The latest commit on the branch carries these references.
+- Runner integration branch `devdeck/runner` @ `ad8e876`; supervisor development branch `devdeck/implementation` @ `b59807f`. Both are pushed.
 - TASK-009 candidates: `task-009/attempt6-runner-reviewed.patch` (reviewed candidate `15e002e` on base `9a3700e`) and `task-009/supervisor-host-verified.patch`.
 - TASK-017 candidates: `task-017/supervisor-host-verified.patch` and `task-017/attempt5-runner-reviewed.patch` (candidate `3f48ab3` on base `5575ec4`).
 

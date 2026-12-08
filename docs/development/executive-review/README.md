@@ -13,6 +13,8 @@ A snapshot for an independent Executive Supervisor. This branch (`devdeck/execut
 | `task-009/JOURNAL_TIMELINE.md` | Runner journal events (truncated details; repeated retry loops collapsed) |
 | `task-017/…` | Same set for TASK-017 |
 
+Use this branch, `devdeck/executive-review`. The branch `devdeck/executive-review-snapshot` is an obsolete interim copy without full history.
+
 ## Evidence rules
 
 - Review findings are taken from the untruncated reviewer reports in `CODEX_SESSIONS.md`, not from the 1,500-character journal summaries.

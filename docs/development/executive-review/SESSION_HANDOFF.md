@@ -3,7 +3,7 @@
 Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git status` and `systemctl --user status devdeck-development` before acting. Evidence beats this note.
 
 ## Layout
-- Main worktree `DevCheck` on `devdeck/implementation` @ `5f0309a`: holds the owner's uncommitted `apps/desktop/src-tauri/Cargo.toml` edit. Never commit or revert it.
+- Main worktree `DevCheck` on `devdeck/implementation` @ `b59807f`: holds the owner's uncommitted `apps/desktop/src-tauri/Cargo.toml` edit. Never commit or revert it.
 - Runner worktree `../DevCheck-runner` on `devdeck/runner` @ `ad8e876`. Service `devdeck-development` is **stopped** (ended BLOCKED, no ready task). Do not restart until the strategy decision is made.
 - Executive export worktree `../DevCheck-executive-review` on branch `devdeck/executive-review` (base `ad8e876`); export in `docs/development/executive-review/`. The repo is public by policy (`AGENTS.md` §17); branches are pushed to `origin`.
 - Journal and attempts: `~/.local/state/devdeck/development/`. Supervisor scratch: `~/.local/state/devdeck/claude-wp/`.
@@ -14,6 +14,10 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - TASK-009 BLOCKED 6/6 after two owner grants. Latest reviewed candidate `task-009-6-091e63cd` (gates PASS, 47 tests; review = repair: rename/rejection race, cancelled launch blocks shutdown, history >50 not reachable from desktop). Host-verified patch `task-009-supervisor-20261208T184609` (worktree `claude-wp/t009-r7/work`).
 - TASK-017 BLOCKED 6/6 after one grant. Host-verified salvage `task-017-supervisor-20261208T184609` (attempt 6 + rustfmt; 42 tests; unreviewed; removed the 64-name scan bound, which the review asked to keep bounded). Worktree `claude-wp/t017-r8/work`. Conflicts with TASK-009 in `crates/app-core/src/lib.rs`.
 - Open decision: `docs/development/executive-review/CURRENT_DECISION_REQUEST.md` (strategy B/C/D/E/F). The owner deferred it to the Executive Supervisor.
+
+## GitHub sync
+- All branches pushed with full history (no force): `main`, `devdeck/implementation`, `devdeck/runner`, `devdeck/executive-review`. `devdeck/executive-review-snapshot` is an obsolete interim copy.
+- `gh` is in `~/.local/bin`, logged in through the keyring with the `workflow` scope, and is Git's credential helper. GitHub MCP (remote) is in Claude Code's local scope; the token comes from `~/.local/bin/github-mcp-headers` (`gh auth token`).
 
 ## Next
 Wait for the executive decision (Claude Web reads the pushed `devdeck/executive-review`). Do not dispatch implementation before it. Sync at checkpoints per `AGENTS.md` §17.

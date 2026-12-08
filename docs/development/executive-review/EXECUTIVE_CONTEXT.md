@@ -77,7 +77,7 @@ Dependency direction: desktop → app-core → {terminal-engine, persistence}; p
 | TASK-009 | BLOCKED, attempts 6/6 (after **two** owner grants of +2) |
 | TASK-017 | BLOCKED, attempts 6/6 (after one owner grant of +2) |
 | Quota | **Unknown.** No reliable Codex or Claude quota reading was taken; no quota failures appeared this session. |
-| GitHub remote | `origin` = `github.com/BUITANHUNG0411/DevCheck`, **public by owner policy** (`AGENTS.md` §17, adopted 2026-12-08 in commit `5f0309a` on `devdeck/implementation`, cherry-picked here). Synchronized branches: `main`, `devdeck/implementation`, `devdeck/runner`, `devdeck/executive-review`. |
+| GitHub remote | `origin` = `github.com/BUITANHUNG0411/DevCheck`, **public by owner policy** (`AGENTS.md` §17, adopted 2026-12-08 in commit `5f0309a` on `devdeck/implementation`, cherry-picked here). Synchronized with full history (no force, CI workflow intact): `main`, `devdeck/implementation`, `devdeck/runner`, `devdeck/executive-review`. GitHub tooling per `AGENTS.md` §17: Git for pushes, `gh` (authenticated, `workflow` scope) as Git's credential helper, and the official remote GitHub MCP server in Claude Code's local scope. `devdeck/executive-review-snapshot` was an interim workflow-free copy made before the token had the `workflow` scope; it is **obsolete**, so use `devdeck/executive-review`. |
 
 **Dependency graph of open work (verified, `MASTER_PLAN.md` §4).**
 
