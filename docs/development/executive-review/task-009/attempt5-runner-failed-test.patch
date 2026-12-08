@@ -1,0 +1,2226 @@
+diff --git a/crates/app-core/src/lib.rs b/crates/app-core/src/lib.rs
+index a078ba3..6af1e55 100644
+--- a/crates/app-core/src/lib.rs
++++ b/crates/app-core/src/lib.rs
+@@ -1,20 +1,57 @@
+-use anyhow::{Context, Result, ensure};
++use anyhow::{Context, Result, anyhow, ensure};
+ use devdeck_persistence::Store;
+-use devdeck_terminal::{Engine, Launch, Session};
++use devdeck_terminal::{Engine, Launch, LifecycleUpdate, Session, SessionState};
+ use std::{
+     fs::{File, OpenOptions},
+     path::Path,
++    sync::{Arc, OnceLock},
+     time::Duration,
+ };
+-use tokio::{sync::Mutex, task::JoinHandle};
++use tokio::{
++    sync::{Mutex, mpsc, oneshot, watch},
++    task::{JoinError, JoinHandle},
++    time::{Instant, error::Elapsed, timeout_at},
++};
++
++const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
++const SHUTDOWN_PERSISTENCE_ERROR: &str =
++    "Terminal persistence is degraded: shutdown deadline expired";
+ 
+ pub struct App {
+-    engine: Engine,
++    engine: Arc<Engine>,
+     store: Store,
+-    updates: Mutex<Option<JoinHandle<()>>>,
++    updates: Mutex<Option<LifecycleWriter>>,
++    launching: Mutex<()>,
++    admission: watch::Sender<Admission>,
+     _ownership: File,
+ }
+ 
++/// Launch admission. `pending` counts launches whose durable outcome is unresolved,
++/// so shutdown cannot report success before their initial write settles.
++/// `unresolved` records a launch that ended without a durable outcome, such as a
++/// rejection that could not be saved, so shutdown reports degraded persistence.
++#[derive(Default)]
++struct Admission {
++    closed: bool,
++    pending: usize,
++    unresolved: bool,
++}
++
++struct PendingLaunch<'a> {
++    admission: &'a watch::Sender<Admission>,
++    resolved: bool,
++}
++
++impl Drop for PendingLaunch<'_> {
++    fn drop(&mut self) {
++        let resolved = self.resolved;
++        self.admission.send_modify(|admission| {
++            admission.pending -= 1;
++            admission.unresolved |= !resolved;
++        });
++    }
++}
++
+ impl App {
+     pub async fn open(data: &Path) -> Result<Self> {
+         std::fs::create_dir_all(data).context("Create DevDeck data directory")?;
+@@ -28,19 +65,14 @@ impl App {
+             .try_lock()
+             .context("DevDeck already owns this data directory")?;
+         let store = Store::open(&data.join("devdeck.sqlite")).await?;
+-        let (engine, mut changes) = Engine::new(store.recover().await?);
+-        let db = store.clone();
+-        let updates = tokio::spawn(async move {
+-            while let Some(session) = changes.recv().await {
+-                if let Err(error) = db.save(&session).await {
+-                    tracing::error!(%error, id = %session.id, "Save terminal lifecycle");
+-                }
+-            }
+-        });
++        let (engine, changes) = Engine::new(store.recover().await?);
++        let updates = LifecycleWriter::spawn(store.clone(), changes);
+         Ok(Self {
+-            engine,
++            engine: Arc::new(engine),
+             store,
+             updates: Mutex::new(Some(updates)),
++            launching: Mutex::new(()),
++            admission: watch::Sender::new(Admission::default()),
+             _ownership: ownership,
+         })
+     }
+@@ -49,58 +81,709 @@ impl App {
+         &self.engine
+     }
+ 
++    /// Reads completed history directly from disk without retaining older pages in the engine.
++    pub async fn history_page(&self, after: Option<&Session>) -> Result<Vec<Session>> {
++        self.store.history_page(after).await
++    }
++
+     pub async fn launch(&self, name: &str, launch: Launch) -> Result<Session> {
+-        let lifecycle = self.updates.lock().await;
+-        ensure!(lifecycle.is_some(), "DevDeck is shutting down");
+-        let session = self.engine.register(name, launch)?;
++        let mut admitted = false;
++        self.admission.send_if_modified(|admission| {
++            admitted = !admission.closed;
++            admission.pending += usize::from(admitted);
++            admitted
++        });
++        ensure!(admitted, "DevDeck is shutting down");
++        let mut pending = PendingLaunch {
++            admission: &self.admission,
++            resolved: false,
++        };
++        let session = match self.engine.register(name, launch) {
++            Ok(session) => session,
++            Err(error) => {
++                pending.resolved = true;
++                return Err(error);
++            }
++        };
+         if let Err(error) = self.store.save(&session).await {
++            // The insert did not commit, so nothing durable needs resolving.
++            pending.resolved = true;
+             self.engine.fail_registration(&session.id)?;
+             return Err(error).context("Save new terminal");
+         }
++        // Track admitted spawns for shutdown without holding the lock during SQLite I/O.
++        let launching = self.launching.lock().await;
++        if self.admission.borrow().closed {
++            drop(launching);
++            let reason = "DevDeck shut down before the terminal launched";
++            self.engine.reject_registration(&session.id, reason)?;
++            // The lifecycle writer may already be closed. Persist the rejection here so
++            // recovery never reports a launch that was never spawned as `Lost`.
++            let rejected = self.engine.session(&session.id)?;
++            self.store
++                .save(&rejected)
++                .await
++                .with_context(|| format!("{reason}; saving the rejected terminal failed"))?;
++            pending.resolved = true;
++            return Err(anyhow!(reason));
++        }
++        // From here the lifecycle writer owns every state change of this session.
++        pending.resolved = true;
+         self.engine.start(&session.id)?;
+         self.engine.session(&session.id)
+     }
+ 
+     pub async fn shutdown(&self) -> Result<()> {
+-        let mut lifecycle = self.updates.lock().await;
+-        for session in self
+-            .engine
+-            .list()
+-            .into_iter()
+-            .filter(|session| !session.state.finished())
+-        {
+-            if let Err(error) = self.engine.stop(&session.id).await {
+-                tracing::warn!(%error, id = %session.id, "Close terminal during shutdown");
++        self.shutdown_before(Instant::now() + SHUTDOWN_TIMEOUT)
++            .await
++    }
++
++    async fn shutdown_before(&self, deadline: Instant) -> Result<()> {
++        self.admission
++            .send_modify(|admission| admission.closed = true);
++        let mut admission = self.admission.subscribe();
++        self.engine.request_shutdown();
++        // Resolve every admitted launch before taking the final snapshot. A launch
++        // that was waiting on its initial insert must either start (and be stopped
++        // below) or durably record its rejection before shutdown persists snapshots.
++        timeout_at(
++            deadline,
++            admission.wait_for(|admission| admission.pending == 0),
++        )
++        .await
++        .context(SHUTDOWN_PERSISTENCE_ERROR)?
++        .context("Wait for pending terminal launches")?;
++        let settle_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
++        let settled = timeout_at(settle_deadline, async {
++            // A spawn already admitted must register its supervisor before we check.
++            drop(self.launching.lock().await);
++            self.engine.wait_for_supervisors().await;
++        })
++        .await;
++        let mut lifecycle = timeout_at(deadline, self.updates.lock())
++            .await
++            .context(SHUTDOWN_PERSISTENCE_ERROR)?;
++        if let Some(writer) = lifecycle.as_mut() {
++            let result = writer
++                .close(deadline)
++                .await
++                .context(SHUTDOWN_PERSISTENCE_ERROR)?;
++            lifecycle.take();
++            result.context("Drain terminal persistence")?;
++        }
++        ensure!(Instant::now() < deadline, SHUTDOWN_PERSISTENCE_ERROR);
++        timeout_at(deadline, async {
++            let engine = Arc::clone(&self.engine);
++            let snapshots = tokio::task::spawn_blocking(move || {
++                ensure!(Instant::now() < deadline, SHUTDOWN_PERSISTENCE_ERROR);
++                let mut snapshots = engine.persistence_snapshots();
++                // Each pending launch owns its initial write.
++                snapshots.retain(|session| session.state != SessionState::Creating);
++                Ok::<_, anyhow::Error>(snapshots)
++            })
++            .await
++            .context("Collect final terminal metadata during shutdown")??;
++            ensure!(Instant::now() < deadline, SHUTDOWN_PERSISTENCE_ERROR);
++            self.store
++                .save_all(&snapshots)
++                .await
++                .context("Save final terminal metadata during shutdown")
++        })
++        .await
++        .context(SHUTDOWN_PERSISTENCE_ERROR)??;
++        ensure!(
++            !self.admission.borrow().unresolved,
++            "Terminal persistence is degraded: a pending terminal launch could not record its outcome"
++        );
++        settled.context("Some terminal sessions could not be stopped during shutdown")?;
++        ensure!(
++            self.engine.unreaped_scopes() == 0,
++            "Some terminal process scopes could not be stopped during shutdown"
++        );
++        Ok(())
++    }
++}
++
++impl Drop for App {
++    fn drop(&mut self) {
++        if let Some(writer) = self.updates.get_mut().take() {
++            writer.task.abort();
++        }
++    }
++}
++
++struct LifecycleWriter {
++    closing: Option<oneshot::Sender<()>>,
++    drain_deadline: Arc<OnceLock<Instant>>,
++    cancel: Option<oneshot::Sender<()>>,
++    task: JoinHandle<()>,
++}
++
++impl LifecycleWriter {
++    fn spawn(store: Store, mut changes: mpsc::Receiver<LifecycleUpdate>) -> Self {
++        let (closing, mut shutdown) = oneshot::channel();
++        let (cancel, mut expired) = oneshot::channel();
++        let drain_deadline = Arc::new(OnceLock::<Instant>::new());
++        let deadline = Arc::clone(&drain_deadline);
++        let task = tokio::spawn(async move {
++            loop {
++                let update = tokio::select! {
++                    biased;
++                    _ = &mut expired => break,
++                    _ = &mut shutdown, if !changes.is_closed() => {
++                        changes.close();
++                        continue;
++                    }
++                    update = changes.recv() => update,
++                };
++                let Some(update) = update else {
++                    return;
++                };
++                // Never submit queued work once the shutdown deadline has passed,
++                // even if the expiry signal has not been delivered yet.
++                if deadline.get().is_some_and(|at| Instant::now() >= *at) {
++                    update.cancel(SHUTDOWN_PERSISTENCE_ERROR);
++                    break;
++                }
++                let snapshot = update.snapshot();
++                // A submitted COMMIT may succeed even if its future is dropped.
++                // Reconcile this update before honoring a shutdown deadline.
++                let result = store
++                    .save_all(std::slice::from_ref(&snapshot))
++                    .await
++                    .context("Save terminal metadata");
++                update.complete(result);
++            }
++
++            changes.close();
++            while let Ok(update) = changes.try_recv() {
++                update.cancel(SHUTDOWN_PERSISTENCE_ERROR);
++            }
++        });
++        Self {
++            closing: Some(closing),
++            drain_deadline,
++            cancel: Some(cancel),
++            task,
++        }
++    }
++
++    async fn close(&mut self, deadline: Instant) -> Result<Result<(), JoinError>, Elapsed> {
++        // The first shutdown's deadline bounds all later submissions.
++        let _ = self.drain_deadline.set(deadline);
++        if let Some(closing) = self.closing.take() {
++            let _ = closing.send(());
++        }
++        match timeout_at(deadline, &mut self.task).await {
++            Ok(result) => Ok(result),
++            Err(error) => {
++                if let Some(cancel) = self.cancel.take() {
++                    let _ = cancel.send(());
++                }
++                Err(error)
+             }
+         }
+-        let settled = tokio::time::timeout(Duration::from_secs(3), async {
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn hold_write_lock(path: &Path) -> std::process::Child {
++        use std::{
++            io::{BufRead, BufReader},
++            process::{Command, Stdio},
++        };
++
++        // Use the repository's Python runtime to hold a real SQLite write lock
++        // without adding SQLx as a dependency of app-core.
++        let mut lock = Command::new("python3")
++            .args([
++                "-c",
++                "import sqlite3, sys\nconn = sqlite3.connect(sys.argv[1])\nconn.execute('BEGIN IMMEDIATE')\nprint('locked', flush=True)\nsys.stdin.read()",
++            ])
++            .arg(path)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn()
++            .unwrap();
++        let mut ready = String::new();
++        BufReader::new(lock.stdout.take().unwrap())
++            .read_line(&mut ready)
++            .unwrap();
++        assert_eq!(ready.trim(), "locked");
++        lock
++    }
++
++    #[tokio::test]
++    async fn shutdown_stops_running_terminal_while_another_launch_waits_on_sqlite() {
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("devdeck.sqlite");
++        // Run a real PTY without requiring the test environment's systemd user bus.
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let (engine, changes) = Engine::with_scope_manager(
++            vec![],
++            ScopeManager {
++                run,
++                ctl: "/bin/true".into(),
++            },
++        );
++        let store = Store::open(&path).await.unwrap();
++        let app = Arc::new(App {
++            engine: Arc::new(engine),
++            updates: Mutex::new(Some(LifecycleWriter::spawn(store.clone(), changes))),
++            store,
++            launching: Mutex::new(()),
++            admission: watch::Sender::new(Admission::default()),
++            _ownership: File::open(root.path()).unwrap(),
++        });
++        let shell = Launch::shell(root.path().into(), "/bin/sh".into());
++        let running = app.launch("running", shell.clone()).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while app.engine().session(&running.id).unwrap().state != SessionState::Running {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        assert!(app.engine().has_active_supervisors());
++
++        let mut lock = hold_write_lock(&path);
++        let caller = Arc::clone(&app);
++        let blocked = tokio::spawn(async move { caller.launch("blocked", shell).await });
++        let creating = tokio::time::timeout(Duration::from_secs(1), async {
+             loop {
+-                if self
+-                    .engine
++                if let Some(session) = app
++                    .engine()
+                     .list()
+-                    .iter()
+-                    .all(|session| session.state.finished())
++                    .into_iter()
++                    .find(|s| s.name == "blocked")
+                 {
+-                    break;
++                    break session;
+                 }
+-                tokio::time::sleep(Duration::from_millis(20)).await;
++                tokio::task::yield_now().await;
+             }
+         })
+         .await;
+-        if let Some(task) = lifecycle.take() {
+-            task.abort();
+-            let _ = task.await;
+-        }
+-        self.store.save_all(&self.engine.list()).await?;
+-        settled.context("Some terminal sessions could not be stopped during shutdown")?;
+-        Ok(())
++        let budget = Duration::from_secs(2);
++        let start = Instant::now();
++        let shutdown = app.shutdown_before(start + budget).await;
++        let elapsed = start.elapsed();
++        let pending_at_deadline = !blocked.is_finished();
++        let active_at_deadline = app.engine().has_active_supervisors();
++        let running_at_deadline = app.engine().session(&running.id).unwrap();
++
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++        let error = blocked.await.unwrap().unwrap_err();
++        // Reap the fixture even when the regression fails.
++        app.engine().stop(&running.id).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(3), app.engine().join(&running.id))
++            .await
++            .unwrap()
++            .unwrap();
++
++        assert_eq!(creating.as_ref().unwrap().state, SessionState::Creating);
++        assert!(
++            pending_at_deadline,
++            "SQLite should still be blocking the launch"
++        );
++        assert!(
++            elapsed < budget + Duration::from_millis(250),
++            "shutdown took {elapsed:?}"
++        );
++        assert!(format!("{:#}", shutdown.unwrap_err()).contains("shutdown deadline"));
++        assert!(!active_at_deadline);
++        assert_eq!(running_at_deadline.state, SessionState::Terminated);
++        assert!(
++            error
++                .to_string()
++                .contains("shut down before the terminal launched")
++        );
++        let rejected = app.engine().session(&creating.unwrap().id).unwrap();
++        assert_eq!(rejected.state, SessionState::Failed);
++        assert!(rejected.pid.is_none());
+     }
+-}
+ 
+-impl Drop for App {
+-    fn drop(&mut self) {
+-        if let Some(task) = self.updates.get_mut().take() {
+-            task.abort();
++    #[tokio::test]
++    async fn shutdown_waits_for_a_pending_launch_to_record_its_rejection() {
++        let root = tempfile::tempdir().unwrap();
++        let app = Arc::new(App::open(root.path()).await.unwrap());
++        let mut lock = hold_write_lock(&root.path().join("devdeck.sqlite"));
++        let caller = Arc::clone(&app);
++        let shell = Launch::shell(root.path().into(), "/bin/sh".into());
++        let pending = tokio::spawn(async move { caller.launch("pending", shell).await });
++        let creating = tokio::time::timeout(Duration::from_secs(1), async {
++            loop {
++                if let Some(session) = app.engine().list().into_iter().next() {
++                    break session;
++                }
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(creating.state, SessionState::Creating);
++
++        // Only the launch's initial write is outstanding. Release SQLite while
++        // shutdown is running; it must not succeed before that write resolves.
++        let caller = Arc::clone(&app);
++        let shutdown = tokio::spawn(async move {
++            caller
++                .shutdown_before(Instant::now() + Duration::from_secs(3))
++                .await
++        });
++        tokio::time::sleep(Duration::from_millis(300)).await;
++        assert!(
++            !shutdown.is_finished(),
++            "shutdown returned while a launch write was pending"
++        );
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++        shutdown.await.unwrap().unwrap();
++        assert!(pending.is_finished());
++        let error = pending.await.unwrap().unwrap_err();
++        assert!(format!("{error:#}").contains("shut down before the terminal launched"));
++        drop(app);
++
++        let reopened = App::open(root.path()).await.unwrap();
++        let saved = reopened.engine().session(&creating.id).unwrap();
++        assert_eq!(saved.state, SessionState::Failed);
++        assert!(saved.pid.is_none());
++    }
++
++    #[tokio::test]
++    async fn shutdown_fails_when_a_pending_launch_cannot_save_its_rejection() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("devdeck.sqlite");
++        let app = Arc::new(App::open(root.path()).await.unwrap());
++        // Reject the later Failed update while still allowing the initial insert.
++        let status = std::process::Command::new("python3")
++            .args([
++                "-c",
++                "import sqlite3, sys\nconn = sqlite3.connect(sys.argv[1])\nconn.execute(\"CREATE TRIGGER reject_failed BEFORE UPDATE ON terminal_sessions WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'injected rejection failure'); END\")\nconn.commit()",
++            ])
++            .arg(&path)
++            .status()
++            .unwrap();
++        assert!(status.success());
++        let mut lock = hold_write_lock(&path);
++        let caller = Arc::clone(&app);
++        let shell = Launch::shell(root.path().into(), "/bin/sh".into());
++        let pending = tokio::spawn(async move { caller.launch("pending", shell).await });
++        tokio::time::timeout(Duration::from_secs(1), async {
++            while app.engine().list().is_empty() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++
++        let caller = Arc::clone(&app);
++        let shutdown = tokio::spawn(async move {
++            caller
++                .shutdown_before(Instant::now() + Duration::from_secs(3))
++                .await
++        });
++        tokio::time::sleep(Duration::from_millis(300)).await;
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++        let error = shutdown.await.unwrap().unwrap_err();
++        assert!(
++            format!("{error:#}").contains("could not record its outcome"),
++            "{error:#}"
++        );
++        let launch = pending.await.unwrap().unwrap_err();
++        assert!(format!("{launch:#}").contains("saving the rejected terminal failed"));
++    }
++
++    #[tokio::test]
++    async fn shutdown_fails_when_a_terminal_scope_cannot_be_stopped() {
++        use devdeck_terminal::ScopeManager;
++        use std::os::unix::fs::PermissionsExt;
++
++        let root = tempfile::tempdir().unwrap();
++        let run = root.path().join("run");
++        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
++        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
++        // A user manager that cannot stop scopes.
++        let ctl = root.path().join("ctl");
++        std::fs::write(
++            &ctl,
++            "#!/bin/sh\n[ \"$2\" = stop ] && { echo 'injected stop failure' >&2; exit 1; }\nexit 0\n",
++        )
++        .unwrap();
++        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let (engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let store = Store::open(&root.path().join("devdeck.sqlite"))
++            .await
++            .unwrap();
++        let app = App {
++            engine: Arc::new(engine),
++            updates: Mutex::new(Some(LifecycleWriter::spawn(store.clone(), changes))),
++            store,
++            launching: Mutex::new(()),
++            admission: watch::Sender::new(Admission::default()),
++            _ownership: File::open(root.path()).unwrap(),
++        };
++        let shell = Launch::shell(root.path().into(), "/bin/sh".into());
++        let session = app.launch("unreaped", shell).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while app.engine().session(&session.id).unwrap().state != SessionState::Running {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++
++        let error = app
++            .shutdown_before(Instant::now() + Duration::from_secs(3))
++            .await
++            .unwrap_err();
++        assert!(
++            format!("{error:#}").contains("scopes could not be stopped"),
++            "{error:#}"
++        );
++        assert!(!app.engine().has_active_supervisors());
++        assert_eq!(app.engine().unreaped_scopes(), 1);
++        assert!(app.engine().session(&session.id).unwrap().state.finished());
++    }
++
++    #[tokio::test]
++    async fn shutdown_fails_when_a_pending_launch_outlives_the_deadline() {
++        let root = tempfile::tempdir().unwrap();
++        let app = Arc::new(App::open(root.path()).await.unwrap());
++        let mut lock = hold_write_lock(&root.path().join("devdeck.sqlite"));
++        let caller = Arc::clone(&app);
++        let shell = Launch::shell(root.path().into(), "/bin/sh".into());
++        let pending = tokio::spawn(async move { caller.launch("pending", shell).await });
++        tokio::time::timeout(Duration::from_secs(1), async {
++            while app.engine().list().is_empty() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++
++        let budget = Duration::from_millis(500);
++        let start = Instant::now();
++        let shutdown = app.shutdown_before(start + budget).await;
++        assert!(start.elapsed() < budget + Duration::from_millis(250));
++        assert!(format!("{:#}", shutdown.unwrap_err()).contains("shutdown deadline"));
++        assert!(!pending.is_finished());
++
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++        pending.await.unwrap().unwrap_err();
++    }
++
++    #[tokio::test]
++    async fn in_flight_rename_is_acknowledged_after_shutdown_deadline() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("devdeck.sqlite");
++        let store = Store::open(&path).await.unwrap();
++        let mut session = Session::new(
++            "original",
++            Launch::shell(root.path().into(), "/bin/sh".into()),
++        );
++        session.state = SessionState::Exited;
++        store.save(&session).await.unwrap();
++        let app = Arc::new(App::open(root.path()).await.unwrap());
++        let mut lock = hold_write_lock(&path);
++
++        let caller = Arc::clone(&app);
++        let id = session.id.clone();
++        let rename = tokio::task::spawn_blocking(move || caller.engine().rename(&id, "committed"));
++        // Let the writer take the rename and block on SQLite before closing admission.
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        let shutdown = app
++            .shutdown_before(Instant::now() + Duration::from_millis(100))
++            .await;
++        let writer_retained = app.updates.lock().await.is_some();
++        let rename_pending = !rename.is_finished();
++
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++
++        assert!(format!("{:#}", shutdown.unwrap_err()).contains("shutdown deadline"));
++        assert!(writer_retained, "shutdown dropped the unfinished writer");
++        assert!(rename_pending, "rename completed while SQLite was locked");
++        rename.await.unwrap().unwrap();
++        assert_eq!(app.engine().session(&session.id).unwrap().name, "committed");
++        assert_eq!(store.history_page(None).await.unwrap()[0].name, "committed");
++        app.shutdown().await.unwrap();
++        assert_eq!(store.history_page(None).await.unwrap()[0].name, "committed");
++    }
++
++    #[tokio::test]
++    async fn writer_does_not_submit_queued_update_after_drain_deadline() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("devdeck.sqlite");
++        let store = Store::open(&path).await.unwrap();
++        let (engine, changes) = Engine::new(vec![]);
++        let session = engine
++            .register(
++                "original",
++                Launch::shell(root.path().into(), "/bin/sh".into()),
++            )
++            .unwrap();
++        engine
++            .reject_registration(&session.id, "test fixture")
++            .unwrap();
++        let writer = LifecycleWriter::spawn(store.clone(), changes);
++        // The lifecycle update queued above is the first submission and runs normally.
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        let session = engine.session(&session.id).unwrap();
++        assert_eq!(store.history_page(None).await.unwrap()[0].name, "original");
++
++        // Expiry is known through the shared deadline before any cancel signal arrives.
++        writer.drain_deadline.set(Instant::now()).unwrap();
++        let engine = Arc::new(engine);
++        let caller = Arc::clone(&engine);
++        let id = session.id.clone();
++        let error = tokio::task::spawn_blocking(move || caller.rename(&id, "late"))
++            .await
++            .unwrap()
++            .unwrap_err();
++        assert!(format!("{error:#}").contains("shutdown deadline"));
++        assert_eq!(store.history_page(None).await.unwrap()[0].name, "original");
++        assert!(writer.task.await.is_ok());
++    }
++
++    #[tokio::test]
++    async fn shutdown_deadline_fails_queued_renames() {
++        use std::time::Instant;
++
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("devdeck.sqlite");
++        let store = Store::open(&path).await.unwrap();
++        let (engine, changes) = Engine::new(vec![]);
++        let session = engine
++            .register(
++                "original",
++                Launch::shell(root.path().into(), "/bin/sh".into()),
++            )
++            .unwrap();
++        // A lifecycle update takes the first write slot, ahead of both renames.
++        engine
++            .reject_registration(&session.id, "test fixture")
++            .unwrap();
++        let session = engine.session(&session.id).unwrap();
++        store.save(&session).await.unwrap();
++
++        let mut lock = hold_write_lock(&path);
++
++        let app = Arc::new(App {
++            engine: Arc::new(engine),
++            store: store.clone(),
++            updates: Mutex::new(None),
++            launching: Mutex::new(()),
++            admission: watch::Sender::new(Admission::default()),
++            _ownership: File::open(root.path()).unwrap(),
++        });
++        let mut callers = Vec::new();
++        for name in ["in flight", "queued"] {
++            let caller = app.clone();
++            let id = session.id.clone();
++            callers.push(tokio::task::spawn_blocking(move || {
++                caller.engine().rename(&id, name)
++            }));
+         }
++        let queued = tokio::time::timeout(Duration::from_secs(1), async {
++            while changes.len() < 3 {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await;
++        *app.updates.lock().await = Some(LifecycleWriter::spawn(store.clone(), changes));
++        let started = Instant::now();
++        let shutdown = app
++            .shutdown_before(tokio::time::Instant::now() + Duration::from_millis(300))
++            .await;
++        let elapsed = started.elapsed();
++
++        // A second shutdown still has a bounded wait while SQLite is locked.
++        let started = Instant::now();
++        let retry = app
++            .shutdown_before(tokio::time::Instant::now() + Duration::from_millis(300))
++            .await;
++        let retry_elapsed = started.elapsed();
++
++        // Release the write lock before asserting, including when the shutdown failed.
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++
++        queued.unwrap();
++        assert!(
++            elapsed < Duration::from_secs(1),
++            "shutdown took {elapsed:?}"
++        );
++        assert!(format!("{:#}", shutdown.unwrap_err()).contains("shutdown deadline"));
++        assert!(
++            retry_elapsed < Duration::from_secs(1),
++            "retry took {retry_elapsed:?}"
++        );
++        assert!(format!("{:#}", retry.unwrap_err()).contains("shutdown deadline"));
++        for caller in callers {
++            let error = caller.await.unwrap().unwrap_err();
++            assert!(format!("{error:#}").contains("shutdown deadline"));
++        }
++        let current = app.engine().session(&session.id).unwrap();
++        assert_eq!(current.name, "original");
++        assert!(current.error.unwrap().contains("degraded"));
++        assert_eq!(store.history_page(None).await.unwrap()[0].name, "original");
++
++        // With the writer finished, the lock now blocks only the final batch.
++        app.shutdown().await.unwrap();
++        let mut lock = hold_write_lock(&path);
++        let started = Instant::now();
++        let final_batch = app
++            .shutdown_before(tokio::time::Instant::now() + Duration::from_millis(300))
++            .await;
++        let final_batch_elapsed = started.elapsed();
++        drop(lock.stdin.take());
++        assert!(lock.wait().unwrap().success());
++        assert!(
++            final_batch_elapsed < Duration::from_secs(1),
++            "final batch took {final_batch_elapsed:?}"
++        );
++        assert!(format!("{:#}", final_batch.unwrap_err()).contains("shutdown deadline"));
++    }
++
++    #[tokio::test]
++    async fn rejected_metadata_write_reaches_the_rename_caller() {
++        let root = tempfile::tempdir().unwrap();
++        let store = Store::open(&root.path().join("test.sqlite")).await.unwrap();
++        let mut session = Session::new(
++            "original",
++            Launch::shell(root.path().into(), "/bin/sh".into()),
++        );
++        session.state = SessionState::Exited;
++        // Inject a SQLite write failure through the real writer: this timestamp
++        // cannot be stored in the STRICT INTEGER column.
++        session.created_at = u64::MAX;
++        let (engine, changes) = Engine::new(vec![session.clone()]);
++        let mut writer = LifecycleWriter::spawn(store.clone(), changes);
++        let engine = Arc::new(engine);
++        let caller = Arc::clone(&engine);
++        let id = session.id.clone();
++        let error = tokio::task::spawn_blocking(move || caller.rename(&id, "rejected"))
++            .await
++            .unwrap()
++            .unwrap_err();
++        assert!(format!("{error:#}").contains("cannot store REAL value"));
++        assert_eq!(engine.session(&session.id).unwrap().name, "original");
++        assert!(store.recover().await.unwrap().is_empty());
++        writer
++            .close(Instant::now() + SHUTDOWN_TIMEOUT)
++            .await
++            .unwrap()
++            .unwrap();
+     }
+ }
+diff --git a/crates/app-core/tests/recovery.rs b/crates/app-core/tests/recovery.rs
+index 08a5d0f..707331e 100644
+--- a/crates/app-core/tests/recovery.rs
++++ b/crates/app-core/tests/recovery.rs
+@@ -34,3 +34,105 @@ async fn persists_a_real_exit_and_prevents_dual_ownership() {
+     assert_eq!(saved.exit_code, Some(12));
+     assert_eq!(saved.name, "saved");
+ }
++
++#[tokio::test]
++async fn acknowledged_rename_survives_reopening_without_shutdown() {
++    use devdeck_persistence::Store;
++    use devdeck_terminal::Session;
++    use std::sync::Arc;
++
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("devdeck.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let mut session = Session::new(
++        "original",
++        Launch::shell(root.path().into(), "/bin/sh".into()),
++    );
++    session.state = SessionState::Exited;
++    store.save(&session).await.unwrap();
++    drop(store);
++
++    let app = Arc::new(App::open(root.path()).await.unwrap());
++    let caller = Arc::clone(&app);
++    let id = session.id.clone();
++    tokio::task::spawn_blocking(move || caller.engine().rename(&id, "committed"))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(app.engine().session(&session.id).unwrap().name, "committed");
++    drop(app);
++
++    let reopened = App::open(root.path()).await.unwrap();
++    let saved = reopened.engine().session(&session.id).unwrap();
++    assert_eq!(saved.name, "committed");
++    assert_eq!(saved.state, SessionState::Exited);
++}
++
++#[tokio::test]
++async fn crash_recovery_through_open_marks_interrupted_sessions_lost_and_issues_fresh_ids() {
++    use devdeck_persistence::Store;
++    use devdeck_terminal::Session;
++
++    let root = tempfile::tempdir().unwrap();
++    let store = Store::open(&root.path().join("devdeck.sqlite"))
++        .await
++        .unwrap();
++    // Rows left by a process that crashed while these terminals were live.
++    let mut interrupted = Vec::new();
++    for (name, state) in [
++        ("starting", SessionState::Starting),
++        ("running", SessionState::Running),
++    ] {
++        let mut session = Session::new(name, Launch::shell(root.path().into(), "/bin/sh".into()));
++        session.state = state;
++        store.save(&session).await.unwrap();
++        interrupted.push(session);
++    }
++    drop(store);
++
++    let app = App::open(root.path()).await.unwrap();
++    for session in &interrupted {
++        let recovered = app.engine().session(&session.id).unwrap();
++        assert_eq!(recovered.state, SessionState::Lost, "{}", session.name);
++        assert!(recovered.pid.is_none());
++    }
++    // Restart the recovered record the way the desktop's terminal_restart does:
++    // a finished record relaunches with its saved name and launch settings.
++    let recovered = app.engine().session(&interrupted[1].id).unwrap();
++    assert!(recovered.state.finished());
++    let fresh = app
++        .launch(&recovered.name, recovered.launch.clone())
++        .await
++        .unwrap();
++    assert!(interrupted.iter().all(|session| session.id != fresh.id));
++    assert_eq!(fresh.name, "running");
++    assert_eq!(fresh.launch.cwd, recovered.launch.cwd);
++    assert_eq!(fresh.launch.executable, recovered.launch.executable);
++    assert_eq!(fresh.launch.args, recovered.launch.args);
++    app.engine()
++        .input(&fresh.id, b"exit 3\n".to_vec())
++        .await
++        .unwrap();
++    let mut offset = 0;
++    loop {
++        let chunk = app.engine().read(&fresh.id, offset).await.unwrap();
++        offset = chunk.offset + chunk.bytes.len() as u64;
++        if chunk.finished {
++            break;
++        }
++    }
++    app.shutdown().await.unwrap();
++    drop(app);
++
++    let app = App::open(root.path()).await.unwrap();
++    for session in &interrupted {
++        assert_eq!(
++            app.engine().session(&session.id).unwrap().state,
++            SessionState::Lost
++        );
++    }
++    let saved = app.engine().session(&fresh.id).unwrap();
++    assert_eq!(saved.state, SessionState::Exited);
++    assert_eq!(saved.exit_code, Some(3));
++    app.shutdown().await.unwrap();
++}
+diff --git a/crates/persistence/migrations/0002_session_record_version.sql b/crates/persistence/migrations/0002_session_record_version.sql
+new file mode 100644
+index 0000000..e591ec5
+--- /dev/null
++++ b/crates/persistence/migrations/0002_session_record_version.sql
+@@ -0,0 +1,6 @@
++-- Preserve incompatible legacy rows for recovery. SQLite rechecks existing
++-- constraints when adding a column with a CHECK.
++PRAGMA ignore_check_constraints = ON;
++ALTER TABLE terminal_sessions
++ADD COLUMN metadata_version INTEGER NOT NULL DEFAULT 1 CHECK (metadata_version > 0);
++PRAGMA ignore_check_constraints = OFF;
+diff --git a/crates/persistence/src/lib.rs b/crates/persistence/src/lib.rs
+index f8b8bfd..3311fc8 100644
+--- a/crates/persistence/src/lib.rs
++++ b/crates/persistence/src/lib.rs
+@@ -1,11 +1,13 @@
+-use anyhow::Result;
++use anyhow::{Context, Result};
+ use devdeck_terminal::{Session, SessionState};
+ use sqlx::{
+-    SqliteConnection, SqlitePool,
+-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
++    Either, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool,
++    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
+ };
+ use std::{path::Path, time::Duration};
+ 
++const HISTORY_PAGE_SIZE: usize = 50;
++
+ #[derive(Clone)]
+ pub struct Store(SqlitePool);
+ 
+@@ -38,32 +40,111 @@ impl Store {
+         Ok(())
+     }
+ 
++    /// Recovers every interrupted session and loads the first page of previously completed history.
+     pub async fn recover(&self) -> Result<Vec<Session>> {
+         let mut tx = self.0.begin().await?;
+-        let rows: Vec<String> = sqlx::query_scalar(
+-            "SELECT metadata FROM terminal_sessions ORDER BY created_at DESC, id DESC",
+-        )
+-        .fetch_all(&mut *tx)
+-        .await?;
+-        let mut sessions = Vec::with_capacity(rows.len());
+-        for row in rows {
+-            let mut session: Session = serde_json::from_str(&row)?;
+-            if !session.state.finished() {
++        let mut sessions = Self::page(&mut tx, true, None)
++            .await
++            .context("Load completed terminal history")?;
++        let mut cursor: Option<(i64, String)> = None;
++        loop {
++            let mut page = Self::page(
++                &mut tx,
++                false,
++                cursor.as_ref().map(|(time, id)| (*time, id.as_str())),
++            )
++            .await
++            .context("Load interrupted terminal sessions")?;
++            let Some(last) = page.last() else {
++                break;
++            };
++            cursor = Some((last.created_at as i64, last.id.clone()));
++            for session in &mut page {
+                 session.state = SessionState::Lost;
+                 session.error = Some("DevDeck restarted and no longer owns this PTY. Start a fresh shell to continue.".into());
+-                Self::write(&mut tx, &session).await?;
++                Self::write(&mut tx, session)
++                    .await
++                    .with_context(|| format!("Mark interrupted terminal {} as lost", session.id))?;
++            }
++            sessions.extend(page);
++        }
++        tx.commit().await.context("Commit terminal recovery")?;
++        sessions.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
++        Ok(sessions)
++    }
++
++    /// Loads up to 50 completed sessions, newest first. Pass the last session of a page
++    /// to fetch the next one.
++    pub async fn history_page(&self, after: Option<&Session>) -> Result<Vec<Session>> {
++        let cursor = after
++            .map(|session| {
++                i64::try_from(session.created_at)
++                    .map(|created_at| (created_at, session.id.as_str()))
++            })
++            .transpose()
++            .context("Invalid terminal history cursor")?;
++        Self::page(&mut *self.0.acquire().await?, true, cursor)
++            .await
++            .context("Load completed terminal history")
++    }
++
++    async fn page(
++        connection: &mut SqliteConnection,
++        finished: bool,
++        after: Option<(i64, &str)>,
++    ) -> Result<Vec<Session>> {
++        let mut cursor = after.map(|(time, id)| (time, Either::Left(id)));
++        let mut sessions = Vec::with_capacity(HISTORY_PAGE_SIZE);
++        while sessions.len() < HISTORY_PAGE_SIZE {
++            let mut query = QueryBuilder::<Sqlite>::new(
++                "SELECT id, CAST(id AS BLOB) AS id_bytes, state, created_at, metadata_version, metadata
++                 FROM terminal_sessions WHERE ",
++            );
++            query.push(if finished {
++                "state IN ('exited', 'failed', 'terminated', 'lost')"
++            } else {
++                "state IN ('creating', 'starting', 'running', 'terminating', 'detached')"
++            });
++            // Bind the cursor bytes as SQLite TEXT to retain the history index's
++            // ordering, including ids that Rust cannot decode as UTF-8.
++            if let Some((created_at, id)) = &cursor {
++                query
++                    .push(" AND (created_at, id) < (")
++                    .push_bind(*created_at)
++                    .push(", CAST(");
++                match id {
++                    Either::Left(text) => query.push_bind(*text),
++                    Either::Right(bytes) => query.push_bind(bytes),
++                };
++                query.push(" AS TEXT))");
++            }
++            let limit = HISTORY_PAGE_SIZE - sessions.len();
++            query
++                .push(" ORDER BY created_at DESC, id DESC LIMIT ")
++                .push_bind(limit as i64);
++            let rows = query.build().fetch_all(&mut *connection).await?;
++            let Some(last) = rows.last() else {
++                break;
++            };
++            cursor = Some((
++                last.try_get("created_at")?,
++                Either::Right(last.try_get::<Vec<u8>, _>("id_bytes")?),
++            ));
++            let exhausted = rows.len() < limit;
++            sessions.extend(rows.iter().filter_map(decode_session));
++            if exhausted {
++                break;
+             }
+-            sessions.push(session);
+         }
+-        tx.commit().await?;
+         Ok(sessions)
+     }
+ 
+     async fn write(connection: &mut SqliteConnection, session: &Session) -> Result<()> {
+         sqlx::query(
+-            "INSERT INTO terminal_sessions (id, state, created_at, metadata)
+-             VALUES (json_extract(?1, '$.id'), json_extract(?1, '$.state'), json_extract(?1, '$.createdAt'), ?1)
+-             ON CONFLICT(id) DO UPDATE SET state = excluded.state, metadata = excluded.metadata",
++            "INSERT INTO terminal_sessions (id, state, created_at, metadata, metadata_version)
++             VALUES (json_extract(?1, '$.id'), json_extract(?1, '$.state'), json_extract(?1, '$.createdAt'), ?1, 2)
++             ON CONFLICT(id) DO UPDATE SET state = excluded.state, metadata = excluded.metadata,
++                 metadata_version = excluded.metadata_version",
+         )
+         .bind(serde_json::to_string(session)?)
+         .execute(connection)
+@@ -71,3 +152,33 @@ impl Store {
+         Ok(())
+     }
+ }
++
++fn decode_session(row: &SqliteRow) -> Option<Session> {
++    let id: String = row.try_get("id").ok()?;
++    let state: String = row.try_get("state").ok()?;
++    let created_at: i64 = row.try_get("created_at").ok()?;
++    let version: i64 = row.try_get("metadata_version").ok()?;
++    let metadata: String = row.try_get("metadata").ok()?;
++    if !(1..=2).contains(&version) {
++        return None;
++    }
++    let session: Session = serde_json::from_str(&metadata).ok()?;
++    (session.id == id
++        && session_state_name(session.state) == state
++        && u64::try_from(created_at).ok() == Some(session.created_at))
++    .then_some(session)
++}
++
++fn session_state_name(state: SessionState) -> &'static str {
++    match state {
++        SessionState::Creating => "creating",
++        SessionState::Starting => "starting",
++        SessionState::Running => "running",
++        SessionState::Exited => "exited",
++        SessionState::Failed => "failed",
++        SessionState::Terminating => "terminating",
++        SessionState::Terminated => "terminated",
++        SessionState::Detached => "detached",
++        SessionState::Lost => "lost",
++    }
++}
+diff --git a/crates/persistence/tests/recovery.rs b/crates/persistence/tests/recovery.rs
+index 674ea41..1cf44b2 100644
+--- a/crates/persistence/tests/recovery.rs
++++ b/crates/persistence/tests/recovery.rs
+@@ -1,5 +1,6 @@
+ use devdeck_persistence::Store;
+-use devdeck_terminal::{Launch, Session, SessionState};
++use devdeck_terminal::{Engine, Launch, Session, SessionState};
++use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+ 
+ #[tokio::test]
+ async fn interrupted_rows_are_marked_lost_after_reopening() {
+@@ -21,3 +22,368 @@ async fn interrupted_rows_are_marked_lost_after_reopening() {
+     assert_eq!(sessions[0].pid, Some(1234));
+     assert_eq!(store.recover().await.unwrap()[0].state, SessionState::Lost);
+ }
++
++#[tokio::test]
++async fn upgrades_legacy_rows_and_creates_versioned_fresh_schema() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("legacy.sqlite");
++    let mut legacy = SqliteConnection::connect_with(
++        &SqliteConnectOptions::new()
++            .filename(&path)
++            .create_if_missing(true),
++    )
++    .await
++    .unwrap();
++    sqlx::raw_sql(include_str!("../migrations/0001_terminal_sessions.sql"))
++        .execute(&mut legacy)
++        .await
++        .unwrap();
++    // A legacy database has already recorded migration 0001. Without its ledger row,
++    // Store::open would correctly try to apply 0001 again and fail on the existing table.
++    let migration = sqlx::migrate!()
++        .iter()
++        .find(|migration| migration.version == 1)
++        .unwrap();
++    sqlx::query(
++        "CREATE TABLE _sqlx_migrations (
++            version BIGINT PRIMARY KEY,
++            description TEXT NOT NULL,
++            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
++            success BOOLEAN NOT NULL,
++            checksum BLOB NOT NULL,
++            execution_time BIGINT NOT NULL
++        )",
++    )
++    .execute(&mut legacy)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
++         VALUES (?1, ?2, TRUE, ?3, 0)",
++    )
++    .bind(migration.version)
++    .bind(migration.description.as_ref())
++    .bind(migration.checksum.as_ref())
++    .execute(&mut legacy)
++    .await
++    .unwrap();
++    let old = Session::new(
++        "legacy",
++        Launch::shell(root.path().into(), "/bin/sh".into()),
++    );
++    let metadata = serde_json::to_string(&old).unwrap();
++    sqlx::query("INSERT INTO terminal_sessions (id, state, created_at, metadata) VALUES (?1, 'creating', ?2, ?3)")
++        .bind(&old.id)
++        .bind(old.created_at as i64)
++        .bind(metadata)
++        .execute(&mut legacy)
++        .await
++        .unwrap();
++    sqlx::query("PRAGMA ignore_check_constraints = ON")
++        .execute(&mut legacy)
++        .await
++        .unwrap();
++    sqlx::query(r#"INSERT INTO terminal_sessions (id, state, created_at, metadata) VALUES ('bad-json', 'running', 0, '{'), ('bad-id', 'running', 0, '{"id":"different","state":"running","createdAt":0}')"#)
++        .execute(&mut legacy)
++        .await
++        .unwrap();
++    drop(legacy);
++
++    let store = Store::open(&path).await.unwrap();
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    let upgraded_version: i64 =
++        sqlx::query_scalar("SELECT metadata_version FROM terminal_sessions WHERE id = ?1")
++            .bind(&old.id)
++            .fetch_one(&mut raw)
++            .await
++            .unwrap();
++    assert_eq!(upgraded_version, 1);
++    drop(raw);
++    let recovered = store.recover().await.unwrap();
++    assert_eq!(recovered.len(), 1);
++    assert_eq!(recovered[0].id, old.id);
++    assert_eq!(recovered[0].state, SessionState::Lost);
++    let incompatible: Vec<(String, String, i64)> = sqlx::query_as(
++        "SELECT id, metadata, metadata_version FROM terminal_sessions
++         WHERE id IN ('bad-id', 'bad-json') ORDER BY id",
++    )
++    .fetch_all(
++        &mut SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++            .await
++            .unwrap(),
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        incompatible,
++        [
++            (
++                "bad-id".into(),
++                r#"{"id":"different","state":"running","createdAt":0}"#.into(),
++                1
++            ),
++            ("bad-json".into(), "{".into(), 1),
++        ]
++    );
++    store.save(&recovered[0]).await.unwrap();
++
++    let fresh_path = root.path().join("fresh.sqlite");
++    let fresh = Store::open(&fresh_path).await.unwrap();
++    let fresh_session = Session::new("fresh", Launch::shell(root.path().into(), "/bin/sh".into()));
++    fresh.save(&fresh_session).await.unwrap();
++    let fresh_store = Store::open(&fresh_path).await.unwrap();
++    assert_eq!(fresh_store.recover().await.unwrap()[0].id, fresh_session.id);
++    let mut raw =
++        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&fresh_path))
++            .await
++            .unwrap();
++    let fresh_version: i64 =
++        sqlx::query_scalar("SELECT metadata_version FROM terminal_sessions WHERE id = ?1")
++            .bind(&fresh_session.id)
++            .fetch_one(&mut raw)
++            .await
++            .unwrap();
++    assert_eq!(fresh_version, 2);
++}
++
++#[tokio::test]
++async fn failed_batch_write_rolls_back_every_row() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("write-failure.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    sqlx::query("CREATE TRIGGER reject_session BEFORE INSERT ON terminal_sessions WHEN NEW.id = 'reject' BEGIN SELECT RAISE(ABORT, 'injected write failure'); END")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++    drop(raw);
++    let launch = Launch::shell(root.path().into(), "/bin/sh".into());
++    let mut first = Session::new("first", launch.clone());
++    first.id = "first".into();
++    let mut rejected = Session::new("rejected", launch);
++    rejected.id = "reject".into();
++    assert!(store.save_all(&[first, rejected]).await.is_err());
++    assert!(store.recover().await.unwrap().is_empty());
++}
++
++#[tokio::test]
++async fn invalid_rows_do_not_hide_valid_rows_or_get_deleted() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("invalid-row.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let valid = Session::new("valid", Launch::shell(root.path().into(), "/bin/sh".into()));
++    store.save(&valid).await.unwrap();
++
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    sqlx::query("PRAGMA ignore_check_constraints = ON")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++    sqlx::query("INSERT INTO terminal_sessions (id, state, created_at, metadata, metadata_version) VALUES ('invalid', 'running', 0, '{', 2), ('future', 'running', 0, '{\"id\":\"future\",\"state\":\"running\",\"createdAt\":0}', 99)")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++    drop(raw);
++
++    let recovered = store.recover().await.unwrap();
++    assert_eq!(recovered.len(), 1);
++    assert_eq!(recovered[0].id, valid.id);
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    let invalid_count: i64 = sqlx::query_scalar(
++        "SELECT count(*) FROM terminal_sessions WHERE id IN ('invalid', 'future')",
++    )
++    .fetch_one(&mut raw)
++    .await
++    .unwrap();
++    assert_eq!(invalid_count, 2);
++}
++
++#[tokio::test]
++async fn recovered_history_and_new_session_have_distinct_ids() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("restart.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let old = Session::new("old", Launch::shell(root.path().into(), "/bin/sh".into()));
++    store.save(&old).await.unwrap();
++    drop(store);
++
++    let store = Store::open(&path).await.unwrap();
++    let history = store.recover().await.unwrap();
++    let (engine, _) = Engine::new(history);
++    let fresh = engine
++        .register("fresh", Launch::shell(root.path().into(), "/bin/sh".into()))
++        .unwrap();
++    assert_ne!(fresh.id, old.id);
++    assert_eq!(engine.list().len(), 2);
++}
++
++#[tokio::test]
++async fn failed_lost_update_rolls_back_recovery() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("recovery-failure.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let launch = Launch::shell(root.path().into(), "/bin/sh".into());
++    let mut first = Session::new("first", launch.clone());
++    first.created_at = 2;
++    first.state = SessionState::Running;
++    let mut rejected = Session::new("rejected", launch);
++    rejected.created_at = 1;
++    rejected.state = SessionState::Starting;
++    store.save_all(&[first, rejected]).await.unwrap();
++
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    let original: Vec<(String, String, i64)> = sqlx::query_as(
++        "SELECT state, metadata, metadata_version FROM terminal_sessions ORDER BY id",
++    )
++    .fetch_all(&mut raw)
++    .await
++    .unwrap();
++    sqlx::query("CREATE TRIGGER reject_lost BEFORE UPDATE ON terminal_sessions WHEN NEW.state = 'lost' AND OLD.state = 'starting' BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++
++    let error = store.recover().await.unwrap_err();
++    assert!(format!("{error:#}").contains("injected recovery failure"));
++    let remaining: Vec<(String, String, i64)> = sqlx::query_as(
++        "SELECT state, metadata, metadata_version FROM terminal_sessions ORDER BY id",
++    )
++    .fetch_all(&mut raw)
++    .await
++    .unwrap();
++    assert_eq!(remaining, original);
++    sqlx::query("DROP TRIGGER reject_lost")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++    assert!(
++        store
++            .recover()
++            .await
++            .unwrap()
++            .iter()
++            .all(|session| session.state == SessionState::Lost)
++    );
++}
++
++#[tokio::test]
++async fn recovery_caps_completed_history_without_capping_unfinished_sessions() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("paged.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let launch = Launch::shell(root.path().into(), "/bin/sh".into());
++    let mut rows = Vec::new();
++    for index in 0..173 {
++        let mut session = Session::new("history", launch.clone());
++        session.id = format!("{index:03}");
++        session.created_at = 1;
++        session.state = if index < 70 {
++            SessionState::Running
++        } else {
++            SessionState::Exited
++        };
++        rows.push(session);
++    }
++    store.save_all(&rows).await.unwrap();
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    sqlx::query("UPDATE terminal_sessions SET metadata_version = 99 WHERE id IN ('170', '120')")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++
++    let recovered = store.recover().await.unwrap();
++    assert_eq!(
++        recovered
++            .iter()
++            .filter(|session| session.state == SessionState::Lost)
++            .count(),
++        70
++    );
++    assert_eq!(
++        recovered
++            .iter()
++            .filter(|session| session.state == SessionState::Exited)
++            .count(),
++        50
++    );
++
++    let first = store.history_page(None).await.unwrap();
++    let second = store.history_page(first.last()).await.unwrap();
++    let third = store.history_page(second.last()).await.unwrap();
++    let fourth = store.history_page(third.last()).await.unwrap();
++    assert_eq!(
++        [first.len(), second.len(), third.len(), fourth.len()],
++        [50, 50, 50, 21]
++    );
++    assert!(store.history_page(fourth.last()).await.unwrap().is_empty());
++    let ids: Vec<_> = first
++        .into_iter()
++        .chain(second)
++        .chain(third)
++        .chain(fourth)
++        .map(|session| session.id)
++        .collect();
++    let expected: Vec<_> = (0..173)
++        .rev()
++        .filter(|index| ![170, 120].contains(index))
++        .map(|index| format!("{index:03}"))
++        .collect();
++    assert_eq!(ids, expected);
++}
++
++#[tokio::test]
++async fn recovery_skips_invalid_utf8_at_a_page_boundary() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("invalid-utf8.sqlite");
++    let store = Store::open(&path).await.unwrap();
++    let launch = Launch::shell(root.path().into(), "/bin/sh".into());
++    let mut rows = Vec::new();
++    for id in (0..49)
++        .map(|index| format!("b{index:02}"))
++        .chain(["a".into()])
++    {
++        let mut session = Session::new("history", launch.clone());
++        session.id = id;
++        session.created_at = 1;
++        session.state = SessionState::Exited;
++        rows.push(session);
++    }
++    store.save_all(&rows).await.unwrap();
++    let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
++        .await
++        .unwrap();
++    // At the same timestamp, a + 0xFF sorts between the 49 b-prefixed ids and a.
++    sqlx::query("PRAGMA ignore_check_constraints = ON")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++    sqlx::query("INSERT INTO terminal_sessions (id, state, created_at, metadata) VALUES (CAST(X'61FF' AS TEXT), 'exited', 1, '{}')")
++        .execute(&mut raw)
++        .await
++        .unwrap();
++
++    let recovered = store.recover().await.unwrap();
++    assert_eq!(recovered.len(), 50);
++    assert_eq!(recovered.last().unwrap().id, "a");
++    let history = store.history_page(None).await.unwrap();
++    assert_eq!(history.last().unwrap().id, "a");
++    let retained: i64 = sqlx::query_scalar(
++        "SELECT count(*) FROM terminal_sessions WHERE CAST(id AS BLOB) = X'61FF'",
++    )
++    .fetch_one(&mut raw)
++    .await
++    .unwrap();
++    assert_eq!(retained, 1);
++}
+diff --git a/crates/terminal-engine/src/lib.rs b/crates/terminal-engine/src/lib.rs
+index 60555b5..6b03c5b 100644
+--- a/crates/terminal-engine/src/lib.rs
++++ b/crates/terminal-engine/src/lib.rs
+@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
+ use std::{
+     collections::{HashMap, VecDeque},
+     path::PathBuf,
+-    sync::{Arc, Mutex, Weak, mpsc},
++    sync::{
++        Arc, Mutex, Weak,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++        mpsc,
++    },
+     time::{Duration, SystemTime, UNIX_EPOCH},
+ };
+ use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
+@@ -14,6 +18,8 @@ const OUTPUT_LIMIT: usize = 512 * 1024;
+ const CHUNK_SIZE: usize = 64 * 1024;
+ const LIVE_LIMIT: usize = 32;
+ const ENDED_OUTPUT_LIMIT: usize = 16;
++const LIFECYCLE_QUEUE_CAPACITY: usize = 128;
++const RENAME_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -118,6 +124,7 @@ impl Session {
+ 
+ struct State {
+     session: Session,
++    persistence_error: Option<&'static str>,
+     commands: Option<mpsc::SyncSender<Command>>,
+     output: VecDeque<u8>,
+     offset: u64,
+@@ -126,18 +133,72 @@ struct State {
+ struct Entry {
+     state: Mutex<State>,
+     changed: Notify,
+-    updates: async_mpsc::UnboundedSender<Session>,
++    updates: async_mpsc::Sender<LifecycleUpdate>,
+     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
+     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+ }
+ 
++/// A lifecycle snapshot or a rename awaiting durable acknowledgement.
++pub struct LifecycleUpdate {
++    entry: Arc<Entry>,
++    snapshot: Session,
++    rename_ack: Option<mpsc::SyncSender<Result<()>>>,
++}
++
++impl LifecycleUpdate {
++    /// Rebase lifecycle snapshots on the latest committed name. The single consumer
++    /// must finish each update before taking the next snapshot.
++    pub fn snapshot(&self) -> Session {
++        let mut snapshot = self.snapshot.clone();
++        if self.rename_ack.is_none() {
++            snapshot.name = self.entry.state.lock().unwrap().session.name.clone();
++        }
++        snapshot
++    }
++
++    /// Applies a rename only after commit and wakes its synchronous caller.
++    pub fn complete(self, result: Result<()>) {
++        if let Err(error) = result {
++            tracing::error!(%error, id = %self.snapshot.id, "Save terminal lifecycle");
++            self.fail(
++                error,
++                "Terminal persistence is degraded: could not save a lifecycle change",
++            );
++            return;
++        }
++        if let Some(ack) = self.rename_ack {
++            self.entry.state.lock().unwrap().session.name = self.snapshot.name;
++            let _ = ack.send(Ok(()));
++        }
++    }
++
++    /// Fails a shutdown-cancelled write without logging each cancelled update.
++    pub fn cancel(self, reason: &'static str) {
++        self.fail(anyhow::anyhow!(reason), reason);
++    }
++
++    fn fail(self, error: anyhow::Error, reason: &'static str) {
++        self.entry.state.lock().unwrap().persistence_error = Some(reason);
++        if let Some(ack) = self.rename_ack {
++            let _ = ack.send(Err(error));
++        }
++    }
++}
++
++fn queue_error(error: async_mpsc::error::TrySendError<LifecycleUpdate>) -> &'static str {
++    match error {
++        async_mpsc::error::TrySendError::Full(_) => "Terminal persistence queue is full",
++        async_mpsc::error::TrySendError::Closed(_) => "Terminal persistence is unavailable",
++    }
++}
++
+ impl Entry {
+     fn transition(
+         self: &Arc<Self>,
+         next: SessionState,
+         update: impl FnOnce(&mut Session),
+     ) -> Result<()> {
+-        let (snapshot, track_ended) = {
++        let (id, track_ended, queue_failure) = {
+             let mut state = self.state.lock().unwrap();
+             ensure!(
+                 state.session.state.allows(next),
+@@ -150,11 +211,22 @@ impl Entry {
+             if next.finished() {
+                 state.commands = None;
+             }
+-            let snapshot = state.session.clone();
+-            // Publish before releasing the session lock so a concurrent rename cannot
+-            // enqueue newer metadata ahead of this lifecycle snapshot.
+-            let _ = self.updates.send(snapshot.clone());
+-            (snapshot, next.finished() && !state.output.is_empty())
++            // Queue snapshots in state-transition order. PTY ownership and exit
++            // bookkeeping must continue even when persistence cannot accept a write.
++            let update = LifecycleUpdate {
++                entry: Arc::clone(self),
++                snapshot: state.session.clone(),
++                rename_ack: None,
++            };
++            let queue_failure = self.updates.try_send(update).err().map(queue_error);
++            if let Some(message) = queue_failure {
++                state.persistence_error = Some(message);
++            }
++            (
++                state.session.id.clone(),
++                next.finished() && !state.output.is_empty(),
++                queue_failure,
++            )
+         };
+         if track_ended {
+             let evicted = {
+@@ -173,11 +245,26 @@ impl Entry {
+                 oldest.output = VecDeque::new();
+             }
+         }
+-        tracing::debug!(id = %snapshot.id, ?next, "Terminal state changed");
++        if let Some(message) = queue_failure {
++            tracing::warn!(id = %id, %message, "Queue terminal lifecycle");
++        }
++        tracing::debug!(id = %id, ?next, "Terminal state changed");
+         self.changed.notify_waiters();
+         Ok(())
+     }
+ 
++    fn session(&self, report_persistence: bool) -> Session {
++        let state = self.state.lock().unwrap();
++        let mut session = state.session.clone();
++        if report_persistence && let Some(message) = state.persistence_error {
++            session.error = Some(match session.error {
++                Some(error) => format!("{error}. {message}"),
++                None => message.into(),
++            });
++        }
++        session
++    }
++
+     fn append(&self, bytes: &[u8]) {
+         {
+             let mut state = self.state.lock().unwrap();
+@@ -229,27 +316,48 @@ impl Default for ScopeManager {
+     }
+ }
+ 
++#[derive(Default)]
++struct Supervisors {
++    active: AtomicUsize,
++    unreaped: AtomicUsize,
++    finished: Notify,
++}
++
++struct SupervisorGuard(Arc<Supervisors>);
++
++impl Drop for SupervisorGuard {
++    fn drop(&mut self) {
++        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
++            self.0.finished.notify_waiters();
++        }
++    }
++}
++
+ pub struct Engine {
+     sessions: Mutex<HashMap<String, Arc<Entry>>>,
+-    updates: async_mpsc::UnboundedSender<Session>,
++    updates: async_mpsc::Sender<LifecycleUpdate>,
+     manager: ScopeManager,
++    shutdown_requested: Arc<AtomicBool>,
++    supervisors: Arc<Supervisors>,
+     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+ }
+ 
+ impl Engine {
+-    pub fn new(history: Vec<Session>) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
++    pub fn new(history: Vec<Session>) -> (Self, async_mpsc::Receiver<LifecycleUpdate>) {
+         Self::with_scope_manager(history, ScopeManager::default())
+     }
+ 
+     pub fn with_scope_manager(
+         history: Vec<Session>,
+         manager: ScopeManager,
+-    ) -> (Self, async_mpsc::UnboundedReceiver<Session>) {
+-        let (updates, rx) = async_mpsc::unbounded_channel();
++    ) -> (Self, async_mpsc::Receiver<LifecycleUpdate>) {
++        let (updates, rx) = async_mpsc::channel(LIFECYCLE_QUEUE_CAPACITY);
+         let engine = Self {
+             sessions: Mutex::new(HashMap::new()),
+             updates,
+             manager,
++            shutdown_requested: Arc::default(),
++            supervisors: Arc::default(),
+             ended_output: Arc::default(),
+         };
+         for session in history {
+@@ -264,6 +372,7 @@ impl Engine {
+             Arc::new(Entry {
+                 state: Mutex::new(State {
+                     session,
++                    persistence_error: None,
+                     commands: None,
+                     output: VecDeque::new(),
+                     offset: 0,
+@@ -306,8 +415,12 @@ impl Engine {
+     }
+ 
+     pub fn fail_registration(&self, id: &str) -> Result<()> {
++        self.reject_registration(id, "Could not save the session before launch")
++    }
++
++    pub fn reject_registration(&self, id: &str, reason: &str) -> Result<()> {
+         self.entry(id)?.transition(SessionState::Failed, |session| {
+-            session.error = Some("Could not save the session before launch".into());
++            session.error = Some(reason.into());
+         })
+     }
+ 
+@@ -322,10 +435,19 @@ impl Engine {
+         };
+         let worker = Arc::clone(&entry);
+         let manager = self.manager.clone();
++        let shutdown_requested = Arc::clone(&self.shutdown_requested);
++        self.supervisors.active.fetch_add(1, Ordering::AcqRel);
++        // A failed thread spawn drops the closure and releases its reservation.
++        let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
+         match std::thread::Builder::new()
+             .name("devdeck-pty".into())
+-            .spawn(move || pty::run(&worker, &launch, &manager, &rx))
+-        {
++            .spawn(move || {
++                if !pty::run(&worker, &launch, &manager, &rx, &shutdown_requested) {
++                    // Record before the guard drops so supervisor waiters observe it.
++                    supervisor.0.unreaped.fetch_add(1, Ordering::AcqRel);
++                }
++                drop(supervisor);
++            }) {
+             Ok(handle) => {
+                 *entry.supervisor.lock().unwrap() = Some(handle);
+                 Ok(())
+@@ -334,7 +456,7 @@ impl Engine {
+                 entry.transition(SessionState::Failed, |session| {
+                     session.error = Some(error.to_string());
+                 })?;
+-                Err(error.into())
++                Err(error).context("Spawn terminal supervisor")
+             }
+         }
+     }
+@@ -353,32 +475,67 @@ impl Engine {
+     }
+ 
+     pub fn list(&self) -> Vec<Session> {
++        self.list_sessions(true)
++    }
++
++    /// Returns raw snapshots for the final database write at shutdown.
++    pub fn persistence_snapshots(&self) -> Vec<Session> {
++        self.list_sessions(false)
++    }
++
++    fn list_sessions(&self, report_persistence: bool) -> Vec<Session> {
+         let mut sessions: Vec<_> = self
+             .sessions
+             .lock()
+             .unwrap()
+             .values()
+-            .map(|entry| entry.state.lock().unwrap().session.clone())
++            .map(|entry| entry.session(report_persistence))
+             .collect();
+         sessions.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+         sessions
+     }
+ 
+     pub fn session(&self, id: &str) -> Result<Session> {
+-        Ok(self.entry(id)?.state.lock().unwrap().session.clone())
++        Ok(self.entry(id)?.session(true))
+     }
+ 
++    /// Waits up to two seconds for a commit acknowledgement. An accepted rename
++    /// may still commit after a timeout. Call outside the writer's async executor.
+     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+         validate_name(name)?;
+         let entry = self.entry(id)?;
+-        let mut state = entry.state.lock().unwrap();
+-        ensure!(
+-            state.session.state != SessionState::Creating,
+-            "Terminal is being saved"
+-        );
+-        state.session.name = name.trim().into();
+-        let _ = self.updates.send(state.session.clone());
+-        Ok(())
++        let (ack, result) = mpsc::sync_channel(1);
++        {
++            let state = entry.state.lock().unwrap();
++            ensure!(
++                state.session.state != SessionState::Creating,
++                "Terminal is being saved"
++            );
++            let mut snapshot = state.session.clone();
++            snapshot.name = name.trim().into();
++            self.updates
++                .try_send(LifecycleUpdate {
++                    entry: Arc::clone(&entry),
++                    snapshot,
++                    rename_ack: Some(ack),
++                })
++                .map_err(|error| anyhow::anyhow!(queue_error(error)))?;
++        }
++        match result.recv_timeout(RENAME_ACK_TIMEOUT) {
++            Ok(result) => result,
++            Err(error) => {
++                let message = match error {
++                    mpsc::RecvTimeoutError::Timeout => {
++                        "Terminal persistence is degraded: timed out acknowledging the rename"
++                    }
++                    mpsc::RecvTimeoutError::Disconnected => {
++                        "Terminal persistence is degraded: closed before acknowledging the rename"
++                    }
++                };
++                entry.state.lock().unwrap().persistence_error = Some(message);
++                Err(error).context(message)
++            }
++        }
+     }
+ 
+     /// Returns after the full frame has been written to the PTY master.
+@@ -402,6 +559,32 @@ impl Engine {
+         self.send(id, Operation::Stop).await
+     }
+ 
++    /// Signals all supervisors independently of their bounded command queues.
++    pub fn request_shutdown(&self) {
++        self.shutdown_requested.store(true, Ordering::Release);
++    }
++
++    pub fn has_active_supervisors(&self) -> bool {
++        self.supervisors.active.load(Ordering::Acquire) != 0
++    }
++
++    /// Number of finished sessions whose process scope could not be confirmed stopped.
++    pub fn unreaped_scopes(&self) -> usize {
++        self.supervisors.unreaped.load(Ordering::Acquire)
++    }
++
++    /// Waits for active supervisors to finish. Call after closing launch admission.
++    pub async fn wait_for_supervisors(&self) {
++        loop {
++            // notify_waiters also wakes a Notified created before its first poll.
++            let finished = self.supervisors.finished.notified();
++            if !self.has_active_supervisors() {
++                return;
++            }
++            finished.await;
++        }
++    }
++
+     pub async fn read(&self, id: &str, offset: u64) -> Result<Output> {
+         let entry = self.entry(id)?;
+         let waiting = entry.changed.notified();
+@@ -485,6 +668,26 @@ fn now() -> u64 {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn supervisor_status_does_not_wait_for_session_locks() {
++        let (engine, _) = Engine::new(Vec::new());
++        let session = engine
++            .register("registered", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .unwrap();
++        let entry = engine.entry(&session.id).unwrap();
++        std::thread::scope(|scope| {
++            let sessions = engine.sessions.lock().unwrap();
++            let state = entry.state.lock().unwrap();
++            let (send, receive) = mpsc::channel();
++            let engine = &engine;
++            scope.spawn(move || send.send(engine.has_active_supervisors()).unwrap());
++            let active = receive.recv_timeout(Duration::from_secs(1));
++            drop(state);
++            drop(sessions);
++            assert!(!active.expect("supervisor status waited for a session lock"));
++        });
++    }
++
+     #[test]
+     fn terminal_state_transitions_require_successful_start() {
+         use SessionState::*;
+@@ -514,7 +717,7 @@ mod tests {
+             let id = session.id.clone();
+             let engine_ref = &engine;
+             let barrier = Arc::new(std::sync::Barrier::new(3));
+-            std::thread::scope(|scope| {
++            let last = std::thread::scope(|scope| {
+                 let transition_barrier = Arc::clone(&barrier);
+                 scope.spawn(move || {
+                     transition_barrier.wait();
+@@ -528,16 +731,82 @@ mod tests {
+                     engine_ref.rename(&id, "renamed").unwrap();
+                 });
+                 barrier.wait();
++                let first = updates.blocking_recv().unwrap();
++                first.complete(Ok(()));
++                let last = updates.blocking_recv().unwrap();
++                let snapshot = last.snapshot();
++                last.complete(Ok(()));
++                snapshot
+             });
+-
+-            let _first = updates.try_recv().unwrap();
+-            let last = updates.try_recv().unwrap();
+             let current = engine.session(&session.id).unwrap();
+             assert_eq!(last.state, current.state);
+             assert_eq!(last.name, current.name);
+         }
+     }
+ 
++    #[test]
++    fn rename_times_out_while_commit_acknowledgement_is_pending() {
++        let mut session = Session::new("original", Launch::shell("/tmp".into(), "/bin/sh".into()));
++        session.state = SessionState::Exited;
++        let (engine, mut updates) = Engine::new(vec![session.clone()]);
++        std::thread::scope(|scope| {
++            let (returned, result) = mpsc::sync_channel(1);
++            let engine = &engine;
++            let id = &session.id;
++            scope.spawn(move || {
++                let _ = returned.send(engine.rename(id, "pending"));
++            });
++            let update = updates.blocking_recv().unwrap();
++            let rename = result.recv_timeout(Duration::from_millis(2500));
++            drop(update);
++            assert!(
++                rename
++                    .unwrap()
++                    .unwrap_err()
++                    .to_string()
++                    .contains("timed out")
++            );
++        });
++        let current = engine.session(&session.id).unwrap();
++        assert_eq!(current.name, "original");
++        assert!(current.error.unwrap().contains("degraded"));
++    }
++
++    #[test]
++    fn full_lifecycle_queue_rejects_rename_and_reports_unqueued_exit() {
++        let (engine, mut updates) = Engine::new(Vec::new());
++        let session = engine
++            .register("original", Launch::shell("/tmp".into(), "/bin/sh".into()))
++            .unwrap();
++        let entry = engine.entry(&session.id).unwrap();
++        entry.transition(SessionState::Starting, |_| {}).unwrap();
++        entry.transition(SessionState::Running, |_| {}).unwrap();
++        let mut queued = 2;
++        while queued < 128 {
++            let other = engine
++                .register("other", Launch::shell("/tmp".into(), "/bin/sh".into()))
++                .unwrap();
++            let other = engine.entry(&other.id).unwrap();
++            other.transition(SessionState::Starting, |_| {}).unwrap();
++            other.transition(SessionState::Running, |_| {}).unwrap();
++            other.transition(SessionState::Exited, |_| {}).unwrap();
++            queued += 3;
++        }
++        assert_eq!(queued, 128);
++        let error = engine.rename(&session.id, "rejected").unwrap_err();
++        assert!(error.to_string().contains("queue is full"));
++        entry.transition(SessionState::Exited, |_| {}).unwrap();
++        let current = engine.session(&session.id).unwrap();
++        assert_eq!(current.name, "original");
++        assert_eq!(current.state, SessionState::Exited);
++        assert!(current.error.unwrap().contains("queue is full"));
++        assert_eq!((0..128).filter(|_| updates.try_recv().is_ok()).count(), 128);
++        assert!(matches!(
++            updates.try_recv(),
++            Err(async_mpsc::error::TryRecvError::Empty)
++        ));
++    }
++
+     #[test]
+     fn single_append_larger_than_limit_keeps_only_newest_bytes() {
+         let (engine, _) = Engine::new(Vec::new());
+diff --git a/crates/terminal-engine/src/pty.rs b/crates/terminal-engine/src/pty.rs
+index 10910ae..8d52b5f 100644
+--- a/crates/terminal-engine/src/pty.rs
++++ b/crates/terminal-engine/src/pty.rs
+@@ -7,6 +7,7 @@ use std::{
+     process::{Command as Process, Stdio},
+     sync::{
+         Arc,
++        atomic::{AtomicBool, Ordering},
+         mpsc::{Receiver, RecvTimeoutError},
+     },
+     time::{Duration, Instant},
+@@ -75,14 +76,26 @@ impl PendingInput {
+     }
+ }
+ 
++/// Supervises one session. Returns `false` when a spawned process scope could not be
++/// confirmed stopped, so the caller cannot treat the session's processes as gone.
+ pub(super) fn run(
+     entry: &Arc<Entry>,
+     launch: &Launch,
+     manager: &ScopeManager,
+     commands: &Receiver<Command>,
+-) {
++    shutdown_requested: &AtomicBool,
++) -> bool {
+     let mut input = PendingInput::default();
+-    let result = supervise(entry, launch, manager, commands, &mut input);
++    let mut spawned = false;
++    let result = supervise(
++        entry,
++        launch,
++        manager,
++        commands,
++        shutdown_requested,
++        &mut input,
++        &mut spawned,
++    );
+     input.fail("Terminal closed before input delivery");
+     if let Err(error) = result {
+         let state = entry.state.lock().unwrap().session.state;
+@@ -92,10 +105,18 @@ pub(super) fn run(
+             SessionState::Lost
+         };
+         let unit = scope_unit(entry);
+-        reap_scope(manager, &unit);
++        let reaped = match reap_scope(manager, &unit) {
++            Ok(()) => true,
++            Err(reap) => {
++                tracing::error!(%reap, "Terminal scope could not be stopped");
++                !spawned
++            }
++        };
+         tracing::warn!(?next, "Terminal supervisor failed");
+         let _ = entry.transition(next, |session| session.error = Some(error.to_string()));
++        return reaped;
+     }
++    true
+ }
+ 
+ /// Name of the transient systemd user scope that owns this session's process tree.
+@@ -173,7 +194,8 @@ fn scope_kill(manager: &ScopeManager, unit: &str, signal: &str) -> Result<()> {
+ }
+ 
+ /// Stops the scope and waits for systemd to remove it, so descendants cannot outlive the session.
+-fn reap_scope(manager: &ScopeManager, unit: &str) {
++/// A scope that is not loaded holds no processes and counts as stopped.
++fn reap_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
+     let _ = Process::new(&manager.ctl)
+         .args([
+             "--user",
+@@ -187,12 +209,17 @@ fn reap_scope(manager: &ScopeManager, unit: &str) {
+         .stdout(Stdio::null())
+         .stderr(Stdio::null())
+         .status();
+-    let _ = Process::new(&manager.ctl)
++    let output = Process::new(&manager.ctl)
+         .args(["--user", "stop", unit])
+         .stdin(Stdio::null())
+         .stdout(Stdio::null())
+-        .stderr(Stdio::null())
+-        .status();
++        .stderr(Stdio::piped())
++        .output()
++        .context("Stop terminal scope")?;
++    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not loaded") {
++        return Ok(());
++    }
++    ensure_success(output, "Stop terminal scope")
+ }
+ 
+ fn supervise(
+@@ -200,7 +227,9 @@ fn supervise(
+     launch: &Launch,
+     manager: &ScopeManager,
+     commands: &Receiver<Command>,
++    shutdown_requested: &AtomicBool,
+     input: &mut PendingInput,
++    spawned: &mut bool,
+ ) -> Result<()> {
+     require_user_manager(manager)?;
+     let unit = scope_unit(entry);
+@@ -234,6 +263,7 @@ fn supervise(
+         .slave
+         .spawn_command(builder)
+         .context("Launch terminal executable")?;
++    *spawned = true;
+     drop(pair.slave);
+     let pid = child.process_id();
+     if let Err(error) = wait_for_scope(manager, &unit) {
+@@ -268,6 +298,9 @@ fn supervise(
+             }
+             return finish(entry, manager, &unit, exit, stopping.is_some());
+         }
++        if stopping.is_none() && shutdown_requested.load(Ordering::Acquire) {
++            begin_stop(entry, manager, &unit, &mut stopping, input)?;
++        }
+         if let Some(deadline) = stopping
+             && Instant::now() >= deadline
+         {
+@@ -303,15 +336,7 @@ fn supervise(
+         };
+         let result = match command.operation {
+             Operation::Stop if stopping.is_some() => Ok(()),
+-            Operation::Stop => {
+-                let result = scope_kill(manager, &unit, "SIGHUP");
+-                if result.is_ok() {
+-                    entry.transition(SessionState::Terminating, |_| {})?;
+-                    stopping = Some(Instant::now() + Duration::from_millis(800));
+-                    input.fail("Terminal is closing");
+-                }
+-                result
+-            }
++            Operation::Stop => begin_stop(entry, manager, &unit, &mut stopping, input),
+             _ if stopping.is_some() => Err(anyhow::anyhow!("Terminal is closing")),
+             Operation::Input(_) if eof => Err(anyhow::anyhow!("Terminal input is closed")),
+             Operation::Input(bytes) => {
+@@ -325,6 +350,20 @@ fn supervise(
+     }
+ }
+ 
++fn begin_stop(
++    entry: &Arc<Entry>,
++    manager: &ScopeManager,
++    unit: &str,
++    stopping: &mut Option<Instant>,
++    input: &mut PendingInput,
++) -> Result<()> {
++    scope_kill(manager, unit, "SIGHUP")?;
++    entry.transition(SessionState::Terminating, |_| {})?;
++    *stopping = Some(Instant::now() + Duration::from_millis(800));
++    input.fail("Terminal is closing");
++    Ok(())
++}
++
+ fn size(cols: u16, rows: u16) -> PtySize {
+     PtySize {
+         rows,
+@@ -376,7 +415,7 @@ fn finish(
+     stopped: bool,
+ ) -> Result<()> {
+     // Reap before publishing the final state so no scope descendant survives a finished session.
+-    reap_scope(manager, unit);
++    reap_scope(manager, unit)?;
+     let next = if stopped {
+         SessionState::Terminated
+     } else {
+diff --git a/crates/terminal-engine/tests/scope.rs b/crates/terminal-engine/tests/scope.rs
+index 29e2d49..312020f 100644
+--- a/crates/terminal-engine/tests/scope.rs
++++ b/crates/terminal-engine/tests/scope.rs
+@@ -24,7 +24,11 @@ async fn unavailable_user_manager_refuses_before_launch() {
+     let (engine, _) = Engine::with_scope_manager(vec![], manager);
+     let session = engine.register("refused", shell()).unwrap();
+     engine.start(&session.id).unwrap();
++    timeout(Duration::from_secs(2), engine.wait_for_supervisors())
++        .await
++        .expect("failed launch leaked a supervisor");
+     engine.join(&session.id).await.unwrap();
++    assert!(!engine.has_active_supervisors());
+     let session = engine.session(&session.id).unwrap();
+     assert_eq!(session.state, SessionState::Failed);
+     assert!(session.pid.is_none());
+diff --git a/docs/development/terminal-foundation.md b/docs/development/terminal-foundation.md
+index 4213303..53e020b 100644
+--- a/docs/development/terminal-foundation.md
++++ b/docs/development/terminal-foundation.md
+@@ -10,6 +10,16 @@ The DevDeck master specification defines Fedora Linux, local persistence, a real
+ 
+ Process ownership comes from the child handle created by DevDeck. Terminal output stays in memory. Session restart starts a fresh process with a new session ID so readers can never confuse old and new output.
+ 
++Session metadata keeps a database record version separate from the JSON payload. Migration 0002 marks existing rows as version 1; new writes use version 2. Recovery supports both, marks supported non-finished records `Lost`, and skips malformed, inconsistent, or unsupported records without deleting them or blocking valid history. Recovery updates happen in one transaction, and a failed batch write rolls back as a unit. Terminal output remains in memory and is not restored after restart.
++
++Migration 0002 is forward-safe and preserves existing data. Database upgrades are one-way. An older binary's default SQLx migrator rejects a database that records migration 2 with `VersionMissing`, so executable downgrade is unsupported.
++
++Startup keeps every newly recovered `Lost` record and the newest 50 previously completed records in the engine. The Rust history API reads older pages of up to 50 valid completed records directly from SQLite, ordered by creation time and ID. Incompatible rows remain in the database and do not count toward the page size.
++
++The lifecycle writer accepts up to 128 queued updates. Rename reports success after SQLite commits. If the acknowledgement takes more than two seconds, rename returns an error and marks persistence degraded in the session status. An accepted rename may still commit after the caller times out. Process supervision continues during queue saturation and write failures.
++
++Graceful shutdown closes launch admission and signals every terminal supervisor before waiting for them to finish cleanup. An initial SQLite write may still finish, but that launch cannot spawn after admission closes. Session settling, the lifecycle drain, snapshot collection, and the final transaction share one five-second deadline. When the drain runs out of time, shutdown returns an error and the writer completes its current write with its actual result. The writer cancels queued updates and marks their sessions as degraded. A later shutdown waits for the writer to finish before collecting final snapshots. Unfinished records remain available for recovery on restart.
++
+ ## Process scope ownership (TASK-007)
+ 
+ - Each session runs as the PTY job of `systemd-run --user --scope --unit=devdeck-<session-id>`, so the scope keeps the controlling terminal and every descendant lands in one unit.
