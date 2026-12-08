@@ -10,6 +10,14 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 ~02:40 (supervises everything below) — PAUSED, máy đã tắt
+- **Tóm tắt (VI):** Đêm nay đã hoàn thành TASK-010, TASK-012 và TASK-013 (cả ba DONE theo quyết định của owner, đã tích hợp và push). TASK-014 dừng ở PAUSE: gate PASS nhưng còn 1 finding SECURITY (946) cần owner chọn đánh đổi, xem `CURRENT_DECISION_REQUEST.md`. Runner đã dừng (stop marker), máy được tắt theo quy tắc ban đêm.
+- TASK-014: BLOCKED 2/6. Candidate (chưa chấp nhận) ở `task-014/candidate-attempt-2.UNACCEPTED.patch`. Lượt 1 tự thêm `libc`/`linux-raw-sys` và sửa `Cargo.lock`; lượt 2 đã bỏ (không còn thay đổi dependency).
+- Thứ tự tiếp theo sau quyết định: TASK-014 (nếu A/B), rồi TASK-015, TASK-016, TASK-018, TASK-020 ... Acceptance đã đóng băng cho 010, 012–016, 018, 020–023; phải viết cho 024–029 trước lượt đầu của chúng.
+- **Quy tắc ban đêm của owner (2026-12-09):** không hỏi trực tiếp hay chờ owner trả lời; luôn giữ một lệnh chờ chạy nền; gặp PAUSE thì ghi CURRENT_DECISION_REQUEST, rồi chạy quy trình tắt máy (stop marker → chờ lượt đang chạy → `systemctl --user stop devdeck-development` → kiểm tra tiến trình → commit + quét secret + push hai nhánh → cập nhật handoff → `systemctl poweroff`). Không tắt máy khi đang chờ reset quota, khi còn lượt đang chạy, hoặc khi có lần push thất bại.
+- Để resume: tạo một Claude Code session mới từ file này. Xoá `<state>/stop` rồi chạy runner bằng lệnh `systemd-run` có trong tài liệu (`docs/development/autonomous-harness.md`), sau đó lặp lại mẫu next-attempt (chạy runner, đặt lại `stop` sau khi một lượt bắt đầu, chờ unit dừng).
+- Lỗi native trên host: dùng DOM click trong WebDriver (Xft.dpi 124 làm click theo toạ độ trúng nhầm). Cần DISPLAY=:0, tauri-driver và WebKitWebDriver.
+
 ## Update 2026-12-09 ~00:50 (supervises everything below) — autonomous loop
 - Standing owner policy (2026-12-08): runner loop, one-round rule, +1 self-grant at 6/6, host-only native verification, pause only on the listed conditions. Runner driven one attempt at a time with the `stop` marker (`/tmp/.../next-attempt.sh` pattern: start with the documented `systemd-run` command, re-arm `stop` after the attempt starts).
 - Harness: default edit model `gpt-6.2-sol` (`50b8770`, owner request; coordinator digest `d4197b75…` registered, HARNESS-004 event).

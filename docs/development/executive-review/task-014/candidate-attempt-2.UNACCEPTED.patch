@@ -1,0 +1,1455 @@
+diff --git a/apps/desktop/src-tauri/permissions/workspace.toml b/apps/desktop/src-tauri/permissions/workspace.toml
+index 2a7fd7a..98607f0 100644
+--- a/apps/desktop/src-tauri/permissions/workspace.toml
++++ b/apps/desktop/src-tauri/permissions/workspace.toml
+@@ -15,5 +15,6 @@ commands.allow = [
+     "project_list",
+     "project_register",
+     "project_discover",
++    "project_git_status",
+     "project_launch",
+ ]
+diff --git a/apps/desktop/src-tauri/src/ipc_tests.rs b/apps/desktop/src-tauri/src/ipc_tests.rs
+index e995722..5ad42dd 100644
+--- a/apps/desktop/src-tauri/src/ipc_tests.rs
++++ b/apps/desktop/src-tauri/src/ipc_tests.rs
+@@ -224,7 +224,10 @@ fn native_shutdown_waits_for_a_pending_rename_and_releases_ownership() {
+ 
+ #[test]
+ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
+-    use devdeck_core::projects::{Discovery, Project};
++    use devdeck_core::{
++        git::GitInspection,
++        projects::{Discovery, Project},
++    };
+ 
+     let database = Database::new();
+     let app = database.host();
+@@ -238,6 +241,7 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
+         ("project_list", "{}"),
+         ("project_register", &path_arg),
+         ("project_discover", &root_arg),
++        ("project_git_status", r#"{"id":"1"}"#),
+         ("project_launch", r#"{"id":"1"}"#),
+     ] {
+         let error = invoke(&other, command, args).unwrap_err();
+@@ -263,6 +267,14 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
+         .deserialize()
+         .unwrap();
+     assert!(created.available);
++    let id = format!(r#"{{"id":"{}"}}"#, created.id);
++    let error = invoke(&main, "project_git_status", r#"{"id":"../project"}"#).unwrap_err();
++    assert!(error.contains("Invalid project ID"), "{error}");
++    let git: GitInspection = invoke(&main, "project_git_status", &id)
++        .unwrap()
++        .deserialize()
++        .unwrap();
++    assert_eq!(git, GitInspection::NotRepository);
+     std::fs::remove_dir(&path).unwrap();
+     let listed: Vec<Project> = invoke(&main, "project_list", "{}")
+         .unwrap()
+@@ -272,7 +284,11 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
+     assert_eq!(listed[0].id, created.id);
+     assert_eq!(listed[0].path, created.path);
+     assert!(!listed[0].available);
+-    let id = format!(r#"{{"id":"{}"}}"#, created.id);
++    let git: GitInspection = invoke(&main, "project_git_status", &id)
++        .unwrap()
++        .deserialize()
++        .unwrap();
++    assert_eq!(git, GitInspection::DirectoryUnavailable);
+     let error = invoke(&main, "project_launch", &id).unwrap_err();
+     assert!(
+         error.contains("Project directory is unavailable"),
+diff --git a/apps/desktop/src-tauri/src/main.rs b/apps/desktop/src-tauri/src/main.rs
+index f2d8cce..3c8ab85 100644
+--- a/apps/desktop/src-tauri/src/main.rs
++++ b/apps/desktop/src-tauri/src/main.rs
+@@ -71,6 +71,18 @@ async fn project_discover(
+         .map_err(readable)
+ }
+ 
++#[tauri::command]
++async fn project_git_status(
++    core: State<'_, Core>,
++    id: String,
++) -> CommandResult<devdeck_core::git::GitInspection> {
++    let core = core.read().await;
++    active_core(&core)?
++        .project_git_status(&id)
++        .await
++        .map_err(readable)
++}
++
+ #[tauri::command]
+ async fn project_launch(core: State<'_, Core>, id: String) -> CommandResult<Session> {
+     let core = core.read().await;
+@@ -192,6 +204,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+         project_list,
+         project_register,
+         project_discover,
++        project_git_status,
+         project_launch,
+     ])
+ }
+diff --git a/apps/desktop/src/Projects.tsx b/apps/desktop/src/Projects.tsx
+index 26d70e1..bd20d8d 100644
+--- a/apps/desktop/src/Projects.tsx
++++ b/apps/desktop/src/Projects.tsx
+@@ -1,11 +1,66 @@
+ import { useEffect, useRef, useState, type FormEvent } from 'react';
+-import { desktop, errorMessage, projectApi, type Project, type Session } from './terminal-api';
++import { desktop, errorMessage, projectApi, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
+ 
+ type Discovery = Awaited<ReturnType<typeof projectApi.discover>>;
+ 
++const gitMessages = {
++  notRepository: 'No Git working tree is rooted at this directory.',
++  directoryUnavailable: 'Project directory is unavailable.',
++  timedOut: 'Git status timed out.',
++  outputLimit: 'Git status exceeded the output limit.',
++  failed: 'Could not inspect this project with Git.',
++};
++
++const gitChangeNames: Record<string, string> = {
++  A: 'added', M: 'modified', D: 'deleted', R: 'renamed', C: 'copied', T: 'type changed',
++};
++
++function gitChangeLabel(change: GitChange) {
++  if (change.kind === 'untracked') return 'Untracked';
++  if (change.kind === 'conflicted') return 'Conflicted';
++  const [index, worktree] = change.code;
++  return [
++    index !== '.' && `Staged (${gitChangeNames[index] ?? index})`,
++    worktree !== '.' && `Unstaged (${gitChangeNames[worktree] ?? worktree})`,
++  ].filter(Boolean).join(', ');
++}
++
++const pathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
++
++function gitPath(bytes: number[]) {
++  try {
++    return JSON.stringify(pathDecoder.decode(Uint8Array.from(bytes)));
++  } catch {
++    return `"${bytes.map(byte => byte >= 32 && byte < 127
++      ? JSON.stringify(String.fromCharCode(byte)).slice(1, -1)
++      : `\\x${byte.toString(16).padStart(2, '0')}`).join('')}"`;
++  }
++}
++
++function ProjectGitStatus({ result }: { result: GitInspection }) {
++  if (result.kind !== 'ready') return <p role="status">{gitMessages[result.kind]}</p>;
++  const { head, upstream, changes } = result.status;
++  const branch = head.kind === 'detached' ? `Detached HEAD at ${head.commit.slice(0, 12)}`
++    : head.kind === 'unborn' ? `${head.branch} (unborn branch)` : head.branch;
++  return <>
++    <p role="status">{branch} · {changes.length ? `${changes.length} changed ${changes.length === 1 ? 'path' : 'paths'}` : 'Clean'}</p>
++    <p>{upstream ? <>Upstream <bdi>{upstream.branch}</bdi> · {
++      upstream.ahead === null || upstream.behind === null ? 'Divergence unavailable'
++        : `Ahead ${upstream.ahead}, behind ${upstream.behind}`}</> : 'No upstream'}</p>
++    {changes.length > 0 && <ul className="project-git-changes" aria-label="Changed files">
++      {changes.map((change, index) => <li key={index}>
++        {gitChangeLabel(change)}{' '}
++        {change.originalPath && <><code><bdi>{gitPath(change.originalPath)}</bdi></code> → </>}
++        <code><bdi>{gitPath(change.path)}</bdi></code>
++      </li>)}
++    </ul>}
++  </>;
++}
++
+ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void }) {
+   const [projects, setProjects] = useState<Project[] | null>(null);
+   const [discovery, setDiscovery] = useState<Discovery | null>(null);
++  const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
+   const [busy, setBusy] = useState(desktop);
+   const [error, setError] = useState('');
+   const mounted = useRef(false);
+@@ -24,6 +79,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
+ 
+   async function refresh() {
+     setProjects(null);
++    setGit(null);
+     await run(async () => setProjects(await projectApi.list()));
+   }
+ 
+@@ -74,8 +130,18 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
+                   if (mounted.current) onLaunch(session);
+                 })}>Open terminal</button>
+             : <span className="state-label unavailable">Directory unavailable</span>}
++          {project.available && <button type="button" disabled={busy} aria-label={`Git status for ${project.path}`}
++            onClick={() => void run(async () => {
++              setGit(null);
++              const result = await projectApi.gitStatus(project.id);
++              if (mounted.current) setGit({ path: project.path, result });
++            })}>Git status</button>}
+         </li>)}
+       </ul>}
++      {git && <section aria-labelledby="project-git-heading">
++        <h3 id="project-git-heading">Git status for {git.path}</h3>
++        <ProjectGitStatus result={git.result} />
++      </section>}
+     </section>
+     <section className="panel project-panel" aria-labelledby="project-register-heading">
+       <h2 id="project-register-heading">Register a directory</h2>
+diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
+index 1db54be..9df07c3 100644
+--- a/apps/desktop/src/styles.css
++++ b/apps/desktop/src/styles.css
+@@ -254,3 +254,4 @@ dialog form { gap: 1rem; }
+ .project-actions { justify-content: space-between; }
+ .project-paths { padding-inline-start: 0; list-style: none; }
+ .project-paths li { padding-block: 6px; overflow-wrap: anywhere; }
++.project-git-changes { max-height: 24rem; overflow: auto; overflow-wrap: anywhere; }
+diff --git a/apps/desktop/src/terminal-api.ts b/apps/desktop/src/terminal-api.ts
+index 23c22a7..d21322c 100644
+--- a/apps/desktop/src/terminal-api.ts
++++ b/apps/desktop/src/terminal-api.ts
+@@ -80,9 +80,25 @@ export interface Project {
+   available: boolean;
+ }
+ 
++export interface GitChange {
++  kind: 'tracked' | 'conflicted' | 'untracked';
++  code: string;
++  path: number[];
++  originalPath: number[] | null;
++}
++
++export type GitInspection =
++  | { kind: 'notRepository' | 'directoryUnavailable' | 'timedOut' | 'outputLimit' | 'failed' }
++  | { kind: 'ready'; status: {
++      head: { kind: 'branch' | 'unborn'; branch: string } | { kind: 'detached'; commit: string };
++      upstream: { branch: string; ahead: number | null; behind: number | null } | null;
++      changes: GitChange[];
++    } };
++
+ export const projectApi = {
+   list: () => invoke<Project[]>('project_list'),
+   register: (path: string) => invoke<Project>('project_register', { path }),
+   discover: (root: string) => invoke<{ paths: string[]; truncated: boolean }>('project_discover', { root }),
++  gitStatus: (id: string) => invoke<GitInspection>('project_git_status', { id }),
+   launch: (id: string) => invoke<Session>('project_launch', { id }),
+ };
+diff --git a/apps/desktop/tests/shell.spec.ts b/apps/desktop/tests/shell.spec.ts
+index ae9c19e..5a903a0 100644
+--- a/apps/desktop/tests/shell.spec.ts
++++ b/apps/desktop/tests/shell.spec.ts
+@@ -673,6 +673,13 @@ test('TASK-013 projects show loading, empty, errors and stale paths and confirm
+               if (args.path !== project.path) throw new Error('Incorrect path');
+               state = 'ready';
+               return project;
++            case 'project_git_status':
++              if (args.id !== project.id) throw new Error('Incorrect ID');
++              return { kind: 'ready', status: {
++                head: { kind: 'branch', branch: 'main' },
++                upstream: { branch: 'origin/main', ahead: 2, behind: 1 },
++                changes: [{ kind: 'untracked', code: '??', path: [45, 120, 10, 255], originalPath: null }],
++              } };
+             case 'project_launch':
+               if (args.id !== project.id) throw new Error('Incorrect ID');
+               state = 'stale';
+@@ -702,6 +709,11 @@ test('TASK-013 projects show loading, empty, errors and stale paths and confirm
+   await expect(confirm).toBeVisible();
+   await expect(list.getByText('No registered projects.')).toBeVisible();
+   await confirm.click();
++  await list.getByRole('button', { name: 'Git status for /work/example' }).click();
++  const git = list.getByRole('region', { name: 'Git status for /work/example' });
++  await expect(git.getByRole('status')).toHaveText('main · 1 changed path');
++  await expect(git.getByText('Upstream origin/main · Ahead 2, behind 1')).toBeVisible();
++  await expect(git.getByRole('list', { name: 'Changed files' })).toContainText('Untracked "-x\\x0a\\xff"');
+   const launch = list.getByRole('button', { name: 'Open terminal for /work/example' });
+   await launch.click();
+   await expect(list.getByRole('alert')).toHaveText('Project directory is unavailable');
+diff --git a/crates/app-core/Cargo.toml b/crates/app-core/Cargo.toml
+index 4cdedc1..db5b662 100644
+--- a/crates/app-core/Cargo.toml
++++ b/crates/app-core/Cargo.toml
+@@ -9,7 +9,7 @@ anyhow.workspace = true
+ devdeck-persistence = { path = "../persistence" }
+ devdeck-terminal = { path = "../terminal-engine" }
+ serde.workspace = true
+-tokio.workspace = true
++tokio = { workspace = true, features = ["io-util", "process"] }
+ tracing.workspace = true
+ zbus = "6"
+ 
+diff --git a/crates/app-core/src/git.rs b/crates/app-core/src/git.rs
+new file mode 100644
+index 0000000..1e8982d
+--- /dev/null
++++ b/crates/app-core/src/git.rs
+@@ -0,0 +1,598 @@
++//! Read-only inspection of registered projects using Git's porcelain v2 format.
++use crate::{App, projects::revalidate};
++use anyhow::{Context, Result};
++use devdeck_terminal::directory::{descriptor_path, open_canonical_directory};
++use serde::{Deserialize, Serialize};
++use std::{
++    collections::BTreeSet,
++    ffi::{OsStr, OsString},
++    future::Future,
++    io,
++    os::unix::ffi::OsStrExt,
++    path::{Component, Path, PathBuf},
++    process::{ExitStatus, Stdio},
++    time::Duration,
++};
++use tokio::{
++    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
++    process::{Child, ChildStdout, Command},
++    time::{Instant, timeout},
++};
++
++const GIT: &str = "/usr/bin/git";
++const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
++const EMPTY_SHA256_TREE: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
++const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
++const OUTPUT_LIMIT: usize = 256 * 1024;
++const ERROR_LIMIT: usize = 8 * 1024;
++
++#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
++#[serde(tag = "kind", rename_all = "camelCase")]
++pub enum GitInspection {
++    Ready { status: GitStatus },
++    NotRepository,
++    DirectoryUnavailable,
++    TimedOut,
++    OutputLimit,
++    Failed,
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
++pub struct GitStatus {
++    pub head: GitHead,
++    pub upstream: Option<GitUpstream>,
++    pub changes: Vec<GitChange>,
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
++#[serde(tag = "kind", rename_all = "camelCase")]
++pub enum GitHead {
++    Unborn { branch: String },
++    Detached { commit: String },
++    Branch { branch: String },
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
++pub struct GitUpstream {
++    pub branch: String,
++    pub ahead: Option<u64>,
++    pub behind: Option<u64>,
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct GitChange {
++    pub kind: GitChangeKind,
++    /// Porcelain XY, where X is the index state and Y is the worktree state.
++    pub code: String,
++    /// Repository-relative path bytes, including names that are not UTF-8.
++    pub path: Vec<u8>,
++    pub original_path: Option<Vec<u8>>,
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub enum GitChangeKind {
++    Tracked,
++    Conflicted,
++    Untracked,
++}
++
++impl App {
++    pub async fn project_git_status(&self, id: &str) -> Result<GitInspection> {
++        let project = self.registered_project(id).await?;
++        let directory = tokio::task::spawn_blocking(move || {
++            let path = revalidate(&project.path)?;
++            open_canonical_directory(&path).context("Open project directory")
++        })
++        .await
++        .context("Check project directory")?;
++        let Ok(directory) = directory else {
++            return Ok(GitInspection::DirectoryUnavailable);
++        };
++        Ok(inspect(&descriptor_path(&directory)).await)
++    }
++}
++
++fn git_command(directory: &Path) -> Command {
++    let mut command = Command::new(GIT);
++    command
++        .current_dir(directory)
++        .env_clear()
++        .env("LC_ALL", "C")
++        .env("GIT_CONFIG_NOSYSTEM", "1")
++        .env("GIT_CONFIG_GLOBAL", "/dev/null")
++        // Keep inspection inside the registered working tree, without Git's
++        // usual discovery of a repository in an ancestor directory.
++        .env("GIT_DIR", ".git")
++        .env("GIT_WORK_TREE", ".")
++        .env("GIT_OPTIONAL_LOCKS", "0")
++        .env("GIT_TERMINAL_PROMPT", "0")
++        .env("GIT_NO_LAZY_FETCH", "1")
++        .env("GIT_ALLOW_PROTOCOL", "")
++        .env("GIT_ATTR_NOSYSTEM", "1")
++        .arg(format!("--attr-source={EMPTY_TREE}"))
++        .args([
++            "--no-pager",
++            "-c",
++            "core.fsmonitor=false",
++            "-c",
++            "core.untrackedCache=false",
++            "-c",
++            "core.attributesFile=/dev/null",
++            "-c",
++            "status.submoduleSummary=false",
++        ])
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .kill_on_drop(true);
++    command
++}
++
++async fn inspect(directory: &Path) -> GitInspection {
++    match read_status(directory, Instant::now() + STATUS_TIMEOUT).await {
++        Ok(status) => GitInspection::Ready { status },
++        Err(outcome) => outcome,
++    }
++}
++
++fn filter_names(output: &[u8]) -> impl Iterator<Item = &[u8]> {
++    output.split(|byte| *byte == 0).filter_map(|key| {
++        let name = key.strip_prefix(b"filter.")?;
++        let end = name.iter().rposition(|byte| *byte == b'.')?;
++        Some(&name[..end])
++    })
++}
++
++fn status_command(directory: &Path, filters: &BTreeSet<Vec<u8>>) -> Command {
++    let mut command = git_command(directory);
++    // Git propagates these -c settings to the status calls it makes in submodules.
++    for name in filters {
++        for setting in [".clean=", ".smudge=", ".process=", ".required=false"] {
++            let mut key = OsString::from("filter.");
++            key.push(OsStr::from_bytes(name));
++            key.push(setting);
++            command.arg("-c").arg(key);
++        }
++    }
++    command.args([
++        "status",
++        "--porcelain=v2",
++        "--branch",
++        "--ahead-behind",
++        "-z",
++        "--untracked-files=all",
++        "--ignore-submodules=none",
++    ]);
++    command
++}
++
++fn gitlink_command(directory: &Path, empty_tree: &str) -> Command {
++    let mut command = git_command(directory);
++    command.args([
++        "diff",
++        "--cached",
++        "--raw",
++        "-z",
++        "--no-ext-diff",
++        "--no-textconv",
++        "--no-renames",
++        "--no-relative",
++        "--ignore-submodules=none",
++        empty_tree,
++        "--",
++    ]);
++    command
++}
++
++async fn inspection_filters(
++    directory: &Path,
++    deadline: Instant,
++) -> Result<(bool, BTreeSet<Vec<u8>>), GitInspection> {
++    let mut filters = BTreeSet::new();
++    let mut directories = vec![PathBuf::from(directory)];
++    let mut detached = false;
++    while let Some(repo) = directories.pop() {
++        let (exit, _, stderr) = run_git(
++            git_command(&repo).args(["symbolic-ref", "-q", "HEAD"]),
++            deadline,
++            read_output,
++        )
++        .await?;
++        match exit.code() {
++            Some(0 | 1) => {
++                if repo == directory {
++                    detached = exit.code() == Some(1);
++                }
++            }
++            _ if stderr.starts_with(b"fatal: not a git repository") => {
++                if repo == directory {
++                    return Err(GitInspection::NotRepository);
++                }
++                // A gitlink may have no initialized worktree.
++                continue;
++            }
++            _ => return Err(GitInspection::Failed),
++        }
++        // Status checks dirty gitlinks with Git subprocesses that read their own
++        // config and info/attributes. Collect their driver names before status.
++        let (mut exit, mut links, stderr) = run_git(
++            &mut gitlink_command(&repo, EMPTY_TREE),
++            deadline,
++            read_gitlinks,
++        )
++        .await?;
++        if !exit.success() && stderr.starts_with(b"fatal: bad revision") {
++            (exit, links, _) = run_git(
++                &mut gitlink_command(&repo, EMPTY_SHA256_TREE),
++                deadline,
++                read_gitlinks,
++            )
++            .await?;
++        }
++        if !exit.success() {
++            return Err(GitInspection::Failed);
++        }
++        let (exit, config, stderr) = run_git(
++            git_command(&repo).args([
++                "config",
++                "--null",
++                "--name-only",
++                "--get-regexp",
++                r"^filter\.",
++            ]),
++            deadline,
++            read_output,
++        )
++        .await?;
++        if !exit.success() && !(exit.code() == Some(1) && stderr.is_empty()) {
++            return Err(GitInspection::Failed);
++        }
++        for name in filter_names(&config) {
++            if name.contains(&b'=') {
++                return Err(GitInspection::Failed);
++            }
++            filters.insert(name.to_vec());
++        }
++        for path in links
++            .split(|byte| *byte == 0)
++            .filter(|path| !path.is_empty())
++        {
++            let path = Path::new(OsStr::from_bytes(path));
++            if !path
++                .components()
++                .all(|component| matches!(component, Component::Normal(_)))
++            {
++                return Err(GitInspection::Failed);
++            }
++            let child = repo.join(path);
++            match tokio::fs::symlink_metadata(&child).await {
++                Ok(metadata) if metadata.is_dir() => directories.push(child),
++                Ok(_) => (),
++                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
++                Err(_) => return Err(GitInspection::Failed),
++            }
++        }
++    }
++    Ok((detached, filters))
++}
++
++async fn read_status(directory: &Path, deadline: Instant) -> Result<GitStatus, GitInspection> {
++    let (detached, filters) = inspection_filters(directory, deadline).await?;
++    let (exit, output, stderr) = run_git(
++        &mut status_command(directory, &filters),
++        deadline,
++        read_output,
++    )
++    .await?;
++    if !exit.success() {
++        return Err(if stderr.starts_with(b"fatal: not a git repository") {
++            GitInspection::NotRepository
++        } else {
++            GitInspection::Failed
++        });
++    }
++    parse_status(&output, detached).ok_or(GitInspection::Failed)
++}
++
++async fn run_git<F: Future<Output = io::Result<Vec<u8>>>>(
++    command: &mut Command,
++    deadline: Instant,
++    read_stdout: impl FnOnce(ChildStdout) -> F,
++) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), GitInspection> {
++    let remaining = deadline.saturating_duration_since(Instant::now());
++    if remaining.is_zero() {
++        return Err(GitInspection::TimedOut);
++    }
++    let mut child = command.spawn().map_err(|_| GitInspection::Failed)?;
++    capture(&mut child, remaining, read_stdout)
++        .await
++        .map_err(|error| match error.kind() {
++            io::ErrorKind::TimedOut => GitInspection::TimedOut,
++            io::ErrorKind::FileTooLarge => GitInspection::OutputLimit,
++            _ => GitInspection::Failed,
++        })
++}
++
++async fn capture<F: Future<Output = io::Result<Vec<u8>>>>(
++    child: &mut Child,
++    deadline: Duration,
++    read_stdout: impl FnOnce(ChildStdout) -> F,
++) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
++    let stdout = child.stdout.take().expect("Git stdout is piped");
++    let stderr = child.stderr.take().expect("Git stderr is piped");
++    let result = timeout(deadline, async {
++        tokio::try_join!(
++            child.wait(),
++            read_stdout(stdout),
++            read_limited(stderr, ERROR_LIMIT)
++        )
++    })
++    .await
++    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
++
++    if result.is_err() {
++        // Signal only the child we spawned. Bound reaping even if a filesystem
++        // operation has left the process stuck in an uninterruptible kernel wait.
++        let _ = child.start_kill();
++        let _ = timeout(Duration::from_millis(250), child.wait()).await;
++    }
++    result
++}
++
++async fn read_output(pipe: ChildStdout) -> io::Result<Vec<u8>> {
++    read_limited(pipe, OUTPUT_LIMIT).await
++}
++
++async fn read_limited(pipe: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
++    let mut bytes = Vec::new();
++    pipe.take((limit + 1) as u64)
++        .read_to_end(&mut bytes)
++        .await?;
++    if bytes.len() > limit {
++        return Err(io::ErrorKind::FileTooLarge.into());
++    }
++    Ok(bytes)
++}
++
++async fn read_gitlinks(pipe: ChildStdout) -> io::Result<Vec<u8>> {
++    let mut reader = BufReader::new(pipe);
++    let mut header = Vec::new();
++    let mut paths = Vec::new();
++    loop {
++        header.clear();
++        if (&mut reader).take(256).read_until(0, &mut header).await? == 0 {
++            return Ok(paths);
++        }
++        if !header.ends_with(b"\0") {
++            return Err(io::ErrorKind::InvalidData.into());
++        }
++        // Raw entries consist of a mode/object header and one NUL-terminated
++        // path because rename detection is disabled. Keep only gitlink paths.
++        let path = if header.split(|byte| *byte == b' ').nth(1) == Some(b"160000") {
++            &mut paths
++        } else {
++            header.clear();
++            &mut header
++        };
++        let budget = OUTPUT_LIMIT - path.len() + 1;
++        let length = (&mut reader)
++            .take(budget as u64)
++            .read_until(0, path)
++            .await?;
++        if path.len() > OUTPUT_LIMIT {
++            return Err(io::ErrorKind::FileTooLarge.into());
++        }
++        if length == 0 || !path.ends_with(b"\0") {
++            return Err(io::ErrorKind::InvalidData.into());
++        }
++    }
++}
++
++fn parse_status(output: &[u8], detached: bool) -> Option<GitStatus> {
++    let mut oid = None;
++    let mut branch = None;
++    let mut upstream = None;
++    let mut divergence = None;
++    let mut changes = Vec::new();
++    let mut records = output.strip_suffix(b"\0")?.split(|byte| *byte == 0);
++
++    while let Some(record) = records.next() {
++        if let Some(value) = record.strip_prefix(b"# branch.oid ") {
++            oid = Some(value);
++        } else if let Some(value) = record.strip_prefix(b"# branch.head ") {
++            branch = Some(value);
++        } else if let Some(value) = record.strip_prefix(b"# branch.upstream ") {
++            upstream = Some(text(value));
++        } else if let Some(value) = record.strip_prefix(b"# branch.ab ") {
++            let (ahead, behind) = std::str::from_utf8(value).ok()?.split_once(' ')?;
++            divergence = Some((
++                ahead.strip_prefix('+')?.parse().ok()?,
++                behind.strip_prefix('-')?.parse().ok()?,
++            ));
++        } else if !record.starts_with(b"# ") {
++            changes.push(parse_change(record, &mut records)?);
++        }
++    }
++
++    let head = match (oid?, branch?, detached) {
++        (b"(initial)", branch, _) => GitHead::Unborn {
++            branch: text(branch),
++        },
++        // The literal branch name and detached HEAD have the same field value.
++        (oid, b"(detached)", true) => GitHead::Detached { commit: text(oid) },
++        (_, branch, _) => GitHead::Branch {
++            branch: text(branch),
++        },
++    };
++    let upstream = upstream.map(|branch| GitUpstream {
++        branch,
++        ahead: divergence.map(|(ahead, _)| ahead),
++        behind: divergence.map(|(_, behind)| behind),
++    });
++    Some(GitStatus {
++        head,
++        upstream,
++        changes,
++    })
++}
++
++fn parse_change<'a>(
++    record: &'a [u8],
++    records: &mut impl Iterator<Item = &'a [u8]>,
++) -> Option<GitChange> {
++    let (kind, fields) = match record.first()? {
++        b'?' => (GitChangeKind::Untracked, 2),
++        b'1' => (GitChangeKind::Tracked, 9),
++        b'2' => (GitChangeKind::Tracked, 10),
++        b'u' => (GitChangeKind::Conflicted, 11),
++        _ => return None,
++    };
++    // A type-2 entry's destination ends the current record. Its source is
++    // the next NUL field, regardless of which bytes start that field.
++    let original_path = if record.starts_with(b"2 ") {
++        Some(records.next()?.to_vec())
++    } else {
++        None
++    };
++    let mut parts = record.splitn(fields, |byte| *byte == b' ');
++    parts.next()?;
++    let field = parts.next()?;
++    let (code, path) = if kind == GitChangeKind::Untracked {
++        ("??".into(), field)
++    } else {
++        let submodule = parts.next()?;
++        let code = if field.get(1) == Some(&b'.')
++            && submodule.starts_with(b"S")
++            && submodule.get(1..) != Some(b"...")
++        {
++            format!("{}M", char::from(*field.first()?))
++        } else {
++            text(field)
++        };
++        (code, parts.nth(fields - 4)?)
++    };
++    Some(GitChange {
++        kind,
++        code,
++        path: path.to_vec(),
++        original_path,
++    })
++}
++
++fn text(bytes: &[u8]) -> String {
++    String::from_utf8_lossy(bytes).into_owned()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn status_invokes_read_only_porcelain_with_helper_overrides() {
++        let filters = BTreeSet::from([b"fixture.driver".to_vec()]);
++        let command = status_command(Path::new("/project with spaces"), &filters);
++        let command = command.as_std();
++        assert_eq!(command.get_program(), GIT);
++        assert_eq!(
++            command.get_current_dir(),
++            Some(Path::new("/project with spaces"))
++        );
++        assert_eq!(
++            command.get_args().collect::<Vec<_>>(),
++            [
++                "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
++                "--no-pager",
++                "-c",
++                "core.fsmonitor=false",
++                "-c",
++                "core.untrackedCache=false",
++                "-c",
++                "core.attributesFile=/dev/null",
++                "-c",
++                "status.submoduleSummary=false",
++                "-c",
++                "filter.fixture.driver.clean=",
++                "-c",
++                "filter.fixture.driver.smudge=",
++                "-c",
++                "filter.fixture.driver.process=",
++                "-c",
++                "filter.fixture.driver.required=false",
++                "status",
++                "--porcelain=v2",
++                "--branch",
++                "--ahead-behind",
++                "-z",
++                "--untracked-files=all",
++                "--ignore-submodules=none"
++            ]
++        );
++        for name in ["GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT"] {
++            assert_eq!(
++                command.get_envs().find(|(key, _)| *key == name),
++                Some((OsStr::new(name), Some(OsStr::new("0"))))
++            );
++        }
++    }
++
++    #[test]
++    fn submodule_dirtiness_marks_the_worktree_modified_without_changing_the_index_code() {
++        let mut records = std::iter::empty();
++        let change = parse_change(
++            b"1 A. S..U 000000 160000 160000 000 123 sub module",
++            &mut records,
++        )
++        .unwrap();
++        assert_eq!(change.code, "AM");
++        assert_eq!(change.path, b"sub module");
++    }
++
++    #[test]
++    fn copy_consumes_exactly_one_original_path_field() {
++        let status = parse_status(
++            concat!(
++                "# branch.oid 123\0# branch.head main\0",
++                "2 C. N... 100644 100644 100644 123 123 C100 -new path\n\0",
++                "# branch.head not a header\0? following file\0",
++            )
++            .as_bytes(),
++            false,
++        )
++        .unwrap();
++        assert_eq!(
++            status.head,
++            GitHead::Branch {
++                branch: "main".into()
++            }
++        );
++        assert_eq!(status.changes.len(), 2);
++        assert_eq!(status.changes[0].code, "C.");
++        assert_eq!(status.changes[0].path, b"-new path\n");
++        assert_eq!(
++            status.changes[0].original_path.as_deref(),
++            Some(b"# branch.head not a header".as_slice())
++        );
++        assert_eq!(status.changes[1].path, b"following file");
++    }
++
++    #[tokio::test]
++    async fn deadline_kills_and_reaps_the_owned_child() {
++        let mut child = Command::new("/usr/bin/sleep")
++            .arg("30")
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .kill_on_drop(true)
++            .spawn()
++            .unwrap();
++        let error = capture(&mut child, Duration::from_millis(40), read_output)
++            .await
++            .unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
++        let exit = child.try_wait().unwrap().expect("child must be reaped");
++        use std::os::unix::process::ExitStatusExt;
++        assert_eq!(exit.signal(), Some(9), "sleep must exit via SIGKILL");
++    }
++}
+diff --git a/crates/app-core/src/lib.rs b/crates/app-core/src/lib.rs
+index e2c61b9..a854212 100644
+--- a/crates/app-core/src/lib.rs
++++ b/crates/app-core/src/lib.rs
+@@ -1,3 +1,4 @@
++pub mod git;
+ pub mod media;
+ pub mod projects;
+ 
+diff --git a/crates/app-core/src/projects.rs b/crates/app-core/src/projects.rs
+index bb8e7d8..f0a1b94 100644
+--- a/crates/app-core/src/projects.rs
++++ b/crates/app-core/src/projects.rs
+@@ -74,16 +74,20 @@ impl App {
+     }
+ 
+     pub(super) async fn project_directory(&self, id: &str) -> Result<PathBuf> {
++        let project = self.registered_project(id).await?;
++        tokio::task::spawn_blocking(move || revalidate(&project.path))
++            .await
++            .context("Check project directory")?
++    }
++
++    pub(super) async fn registered_project(&self, id: &str) -> Result<ProjectRecord> {
+         ensure!(
+             !id.is_empty() && id.len() <= 19 && id.bytes().all(|byte| byte.is_ascii_digit()),
+             "Invalid project ID"
+         );
+         let key: i64 = id.parse().context("Invalid project ID")?;
+         ensure!(key > 0 && !id.starts_with('0'), "Invalid project ID");
+-        let project = self.store.project(key).await?.context("Unknown project")?;
+-        tokio::task::spawn_blocking(move || revalidate(&project.path))
+-            .await
+-            .context("Check project directory")?
++        self.store.project(key).await?.context("Unknown project")
+     }
+ }
+ 
+@@ -108,7 +112,7 @@ fn canonical_directory(path: &Path) -> Result<String> {
+     Ok(path)
+ }
+ 
+-fn revalidate(path: &str) -> Result<PathBuf> {
++pub(super) fn revalidate(path: &str) -> Result<PathBuf> {
+     let canonical = validate_path(path)
+         .and_then(canonical_directory)
+         .context("Project directory is unavailable")?;
+diff --git a/crates/app-core/tests/git.rs b/crates/app-core/tests/git.rs
+new file mode 100644
+index 0000000..e2f275d
+--- /dev/null
++++ b/crates/app-core/tests/git.rs
+@@ -0,0 +1,416 @@
++use devdeck_core::{
++    App,
++    git::{GitChangeKind, GitHead, GitInspection, GitStatus},
++};
++use std::{
++    ffi::OsStr,
++    fs,
++    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
++    path::Path,
++    process::Command,
++};
++
++fn git(path: &Path, args: &[&str]) -> String {
++    let output = Command::new("/usr/bin/git")
++        .current_dir(path)
++        .env_clear()
++        .env("GIT_CONFIG_NOSYSTEM", "1")
++        .env("GIT_CONFIG_GLOBAL", "/dev/null")
++        .env("GIT_AUTHOR_NAME", "Fixture")
++        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
++        .env("GIT_COMMITTER_NAME", "Fixture")
++        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
++        .args(args)
++        .output()
++        .unwrap();
++    assert!(
++        output.status.success(),
++        "{args:?}: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    String::from_utf8(output.stdout).unwrap().trim().into()
++}
++
++fn init(path: &Path) {
++    git(path, &["init", "--initial-branch=main", "--template="]);
++}
++
++fn stage(path: &Path, name: &str) {
++    git(path, &["update-index", "--add", "--", name]);
++}
++
++fn snapshot(path: &Path, message: &str, parent: Option<&str>) -> String {
++    let tree = git(path, &["write-tree"]);
++    let mut args = vec!["commit-tree", &tree, "-m", message];
++    if let Some(parent) = parent {
++        args.extend(["-p", parent]);
++    }
++    git(path, &args)
++}
++
++async fn project(app: &App, path: &Path) -> String {
++    app.register_project(path.to_str().unwrap())
++        .await
++        .unwrap()
++        .id
++}
++
++async fn status(app: &App, id: &str) -> GitStatus {
++    let result = app.project_git_status(id).await.unwrap();
++    let GitInspection::Ready { status } = result else {
++        panic!("{result:?}");
++    };
++    status
++}
++
++#[tokio::test]
++async fn reports_unborn_detached_and_local_upstream_divergence() {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let repo = root.path().join("repo");
++    fs::create_dir(&repo).unwrap();
++    init(&repo);
++    let id = project(&app, &repo).await;
++
++    let unborn = status(&app, &id).await;
++    assert_eq!(
++        unborn.head,
++        GitHead::Unborn {
++            branch: "main".into()
++        }
++    );
++    assert!(unborn.upstream.is_none());
++    assert!(unborn.changes.is_empty());
++
++    let base = snapshot(&repo, "base", None);
++    let local = snapshot(&repo, "local", Some(&base));
++    let upstream = snapshot(&repo, "upstream", Some(&base));
++    git(&repo, &["update-ref", "refs/heads/main", &local]);
++    assert!(status(&app, &id).await.upstream.is_none());
++    git(
++        &repo,
++        &["update-ref", "refs/remotes/origin/upstream", &upstream],
++    );
++    git(
++        &repo,
++        &[
++            "config",
++            "remote.origin.fetch",
++            "+refs/heads/*:refs/remotes/origin/*",
++        ],
++    );
++    git(&repo, &["config", "branch.main.remote", "origin"]);
++    git(
++        &repo,
++        &["config", "branch.main.merge", "refs/heads/upstream"],
++    );
++    let result = status(&app, &id).await;
++    assert_eq!(
++        result.head,
++        GitHead::Branch {
++            branch: "main".into()
++        }
++    );
++    let divergence = result.upstream.unwrap();
++    assert_eq!(divergence.branch, "origin/upstream");
++    assert_eq!((divergence.ahead, divergence.behind), (Some(1), Some(1)));
++
++    git(&repo, &["update-ref", "refs/heads/(detached)", &base]);
++    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/(detached)"]);
++    assert_eq!(
++        status(&app, &id).await.head,
++        GitHead::Branch {
++            branch: "(detached)".into()
++        }
++    );
++
++    git(&repo, &["update-ref", "--no-deref", "HEAD", &base]);
++    let detached = status(&app, &id).await;
++    assert_eq!(detached.head, GitHead::Detached { commit: base });
++    assert!(detached.upstream.is_none());
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn classifies_dirty_entries_and_preserves_nul_delimited_filename_bytes() {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let repo = root.path().join("repo");
++    fs::create_dir(&repo).unwrap();
++    init(&repo);
++    for name in ["modify", "delete", "source name\n", "conflict"] {
++        fs::write(repo.join(name), name).unwrap();
++        stage(&repo, name);
++    }
++    let base = snapshot(&repo, "base", None);
++    git(&repo, &["update-ref", "refs/heads/main", &base]);
++
++    fs::write(repo.join("modify"), "staged contents").unwrap();
++    stage(&repo, "modify");
++    fs::write(repo.join("modify"), "unstaged contents, different length").unwrap();
++    fs::remove_file(repo.join("delete")).unwrap();
++    let destination = "-renamed\nfile";
++    fs::rename(repo.join("source name\n"), repo.join(destination)).unwrap();
++    stage(&repo, destination);
++    git(
++        &repo,
++        &["update-index", "--force-remove", "--", "source name\n"],
++    );
++    let unusual = b"-untracked file\n\xff";
++    fs::write(repo.join(OsStr::from_bytes(unusual)), "").unwrap();
++
++    let blob = git(&repo, &["rev-parse", "HEAD:conflict"]);
++    let input = format!(
++        "0 {}\tconflict\n100644 {blob} 1\tconflict\n100644 {blob} 2\tconflict\n100644 {blob} 3\tconflict\n",
++        "0".repeat(blob.len())
++    );
++    let mut command = Command::new("/usr/bin/git")
++        .current_dir(&repo)
++        .env_clear()
++        .args(["update-index", "--index-info"])
++        .stdin(std::process::Stdio::piped())
++        .spawn()
++        .unwrap();
++    std::io::Write::write_all(&mut command.stdin.take().unwrap(), input.as_bytes()).unwrap();
++    assert!(command.wait().unwrap().success());
++
++    let result = status(&app, &project(&app, &repo).await).await;
++    let change = |path: &[u8]| {
++        result
++            .changes
++            .iter()
++            .find(|change| change.path == path)
++            .unwrap()
++    };
++    assert_eq!(result.changes.len(), 5);
++    assert_eq!(change(b"modify").code, "MM");
++    assert_eq!(change(b"delete").code, ".D");
++    assert_eq!(change(b"conflict").code, "UU");
++    assert_eq!(change(b"conflict").kind, GitChangeKind::Conflicted);
++    assert_eq!(change(unusual).code, "??");
++    assert_eq!(change(unusual).kind, GitChangeKind::Untracked);
++    let rename = change(destination.as_bytes());
++    assert_eq!(rename.code, "R.");
++    assert_eq!(
++        rename.original_path.as_deref(),
++        Some(b"source name\n".as_slice())
++    );
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn reports_output_limit_for_a_large_working_tree() {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let repo = root.path().join("repo");
++    fs::create_dir(&repo).unwrap();
++    init(&repo);
++    let prefix = "f".repeat(245);
++    for i in 0..1100 {
++        fs::write(repo.join(format!("{prefix}{i}")), "").unwrap();
++    }
++    let id = project(&app, &repo).await;
++    assert_eq!(
++        app.project_git_status(&id).await.unwrap(),
++        GitInspection::OutputLimit
++    );
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn reports_timeout_when_git_blocks_opening_the_index() {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let repo = root.path().join("repo");
++    fs::create_dir(&repo).unwrap();
++    init(&repo);
++    assert!(
++        Command::new("/usr/bin/mkfifo")
++            .arg(repo.join(".git/index"))
++            .status()
++            .unwrap()
++            .success()
++    );
++    let id = project(&app, &repo).await;
++    let outcome = tokio::time::timeout(
++        std::time::Duration::from_secs(5),
++        app.project_git_status(&id),
++    )
++    .await
++    .expect("inspection must finish before the outer deadline")
++    .unwrap();
++    assert_eq!(outcome, GitInspection::TimedOut);
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn distinguishes_non_repositories_stale_paths_and_invalid_ids() {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let plain = root.path().join("directory");
++    fs::create_dir(&plain).unwrap();
++    let id = project(&app, &plain).await;
++    assert_eq!(
++        app.project_git_status(&id).await.unwrap(),
++        GitInspection::NotRepository
++    );
++    fs::remove_dir(&plain).unwrap();
++    std::os::unix::fs::symlink(root.path(), &plain).unwrap();
++    assert_eq!(
++        app.project_git_status(&id).await.unwrap(),
++        GitInspection::DirectoryUnavailable
++    );
++    assert!(app.project_git_status("../directory").await.is_err());
++    assert!(app.project_git_status("9223372036854775807").await.is_err());
++    app.close().await.unwrap();
++}
++
++fn configure_helpers(repo: &Path, required: bool) {
++    // info/attributes takes precedence even with a tree as the attribute source.
++    let attributes = "clean filter=fixture.clean\nprocess filter=fixture.process\n";
++    fs::write(repo.join(".gitattributes"), attributes).unwrap();
++    let info = Path::new(&git(repo, &["rev-parse", "--absolute-git-dir"])).join("info");
++    fs::create_dir_all(&info).unwrap();
++    fs::write(info.join("attributes"), attributes).unwrap();
++    for name in ["clean", "process"] {
++        fs::write(repo.join(name), "before").unwrap();
++        stage(repo, name);
++        // A size change would let Git report this path without hashing it.
++        fs::write(repo.join(name), "after!").unwrap();
++    }
++    for (key, marker) in [
++        ("filter.fixture.clean.clean", "clean-ran"),
++        ("filter.fixture.process.process", "process-ran"),
++        ("core.fsmonitor", "monitor-ran"),
++    ] {
++        let command = format!("./{}", marker.replace("-ran", "-helper"));
++        let script = repo.join(&command);
++        fs::write(&script, format!("#!/bin/sh\ntouch {marker}\nexit 1\n")).unwrap();
++        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
++        git(repo, &["config", key, &command]);
++    }
++    if required {
++        for key in [
++            "filter.fixture.clean.required",
++            "filter.fixture.process.required",
++        ] {
++            git(repo, &["config", key, "true"]);
++        }
++    }
++}
++
++fn assert_no_helpers_ran(repo: &Path) {
++    for marker in ["clean-ran", "process-ran", "monitor-ran"] {
++        assert!(!repo.join(marker).exists(), "{marker} was created");
++    }
++}
++
++async fn assert_read_only_without_helpers(required: bool) {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let repo = root.path().join("repo");
++    fs::create_dir(&repo).unwrap();
++    init(&repo);
++    configure_helpers(&repo, required);
++
++    let index = repo.join(".git/index");
++    let before = (
++        fs::read(&index).unwrap(),
++        fs::metadata(&index).unwrap().modified().unwrap(),
++    );
++    let lock = repo.join(".git/index.lock");
++    fs::write(&lock, b"held by another process").unwrap();
++    let result = status(&app, &project(&app, &repo).await).await;
++    for path in [b"clean".as_slice(), b"process"] {
++        assert!(
++            result
++                .changes
++                .iter()
++                .any(|change| change.path == path && change.code == "AM")
++        );
++    }
++    assert_no_helpers_ran(&repo);
++    assert_eq!(fs::read(lock).unwrap(), b"held by another process");
++    assert_eq!(
++        before,
++        (
++            fs::read(&index).unwrap(),
++            fs::metadata(&index).unwrap().modified().unwrap()
++        )
++    );
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn inspection_leaves_the_index_unchanged_and_blocks_configured_helpers() {
++    assert_read_only_without_helpers(false).await;
++}
++
++#[tokio::test]
++async fn inspection_succeeds_with_required_filters_without_running_helpers() {
++    assert_read_only_without_helpers(true).await;
++}
++
++#[tokio::test]
++async fn unchanged_gitlink_reports_dirty_submodule_without_running_helpers() {
++    let root = tempfile::tempdir().unwrap();
++    let app = App::open(&root.path().join("data")).await.unwrap();
++    let repo = root.path().join("repo");
++    let sub = repo.join("sub module");
++    fs::create_dir_all(&sub).unwrap();
++    init(&repo);
++    let modules = repo.join(".git/modules");
++    fs::create_dir(&modules).unwrap();
++    git(
++        &sub,
++        &[
++            "init",
++            "--initial-branch=main",
++            "--template=",
++            "--separate-git-dir",
++            modules.join("sub").to_str().unwrap(),
++        ],
++    );
++    for name in ["clean", "process"] {
++        fs::write(sub.join(name), "before").unwrap();
++        stage(&sub, name);
++    }
++    let commit = snapshot(&sub, "submodule base", None);
++    git(&sub, &["update-ref", "refs/heads/main", &commit]);
++    fs::write(
++        repo.join(".gitmodules"),
++        "[submodule \"sub\"]\n\tpath = sub module\n\turl = ./sub module\n",
++    )
++    .unwrap();
++    stage(&repo, ".gitmodules");
++    git(
++        &repo,
++        &[
++            "update-index",
++            "--add",
++            "--cacheinfo",
++            "160000",
++            &commit,
++            "sub module",
++        ],
++    );
++    let base = snapshot(&repo, "parent base", None);
++    git(&repo, &["update-ref", "refs/heads/main", &base]);
++    let id = project(&app, &repo).await;
++    assert!(status(&app, &id).await.changes.is_empty());
++
++    fs::write(sub.join("untracked"), "only an untracked file").unwrap();
++    let result = status(&app, &id).await;
++    assert_eq!(result.changes.len(), 1);
++    assert_eq!(result.changes[0].path, b"sub module");
++    assert_eq!(result.changes[0].code, ".M");
++    fs::remove_file(sub.join("untracked")).unwrap();
++
++    configure_helpers(&sub, true);
++    let result = status(&app, &id).await;
++    assert_eq!(result.changes.len(), 1);
++    assert_eq!(result.changes[0].path, b"sub module");
++    assert_eq!(result.changes[0].code, ".M");
++    assert_no_helpers_ran(&sub);
++    app.close().await.unwrap();
++}
+diff --git a/docs/development/projects.md b/docs/development/projects.md
+index ec05d74..dd73047 100644
+--- a/docs/development/projects.md
++++ b/docs/development/projects.md
+@@ -7,3 +7,11 @@ Discovery lists immediate subdirectories of a chosen root for explicit registrat
+ The Projects view rechecks availability when opened or refreshed. Launch and restart revalidate the registered path and reject a missing directory, a non-directory, or a path redirected by a symlink. The PTY child changes into the open directory, then checks that the registered path still resolves to the same device and inode before executing systemd-run. A rename or replacement during launch fails with a stale-directory error.
+ 
+ Run `python3 tools/devdeck_verify/task-013-native.py` on Fedora with an active systemd user manager, an X11 or XWayland display with an EWMH window manager, `xprop`, `tauri-driver`, `WebKitWebDriver`, and installed desktop dependencies. It verifies discovery and confirmation, the real PTY working directory, unavailable state after removal, and scope cleanup through the production WebView.
++
++## Git status
++
++Register the root of a Git working tree and choose **Git status** to inspect its current branch, upstream divergence and changed paths. Divergence uses local tracking refs. The two porcelain status positions describe index and worktree changes. The view also shows untracked paths and conflicts. Changes inside an initialized submodule appear as a modification to the submodule path in the parent. Register a submodule separately to inspect individual files.
++
++Inspection runs Fedora's `/usr/bin/git` with optional locks, prompts, lazy fetches, filesystem monitors, and the untracked cache disabled. Git uses an empty attribute tree and overrides configured filters in the parent and initialized submodules before reading status. The inspection has a three-second deadline and limits status output to 256 KiB and diagnostics per command to 8 KiB. Paths retain their original bytes through IPC.
++
++Run `python3 tools/devdeck_verify/task-014-native.py` with the same Fedora desktop prerequisites and Git to verify the Projects view calls the native command and displays an unborn branch and an untracked filename containing a newline.
+diff --git a/tools/devdeck_verify/task-014-native.py b/tools/devdeck_verify/task-014-native.py
+new file mode 100644
+index 0000000..766651f
+--- /dev/null
++++ b/tools/devdeck_verify/task-014-native.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python3
++"""Verify the Git status action in the Fedora WebView on a disposable repository."""
++
++from importlib import import_module
++from pathlib import Path
++from shutil import which
++import json
++import signal
++import subprocess
++import sys
++
++sys.dont_write_bytecode = True
++native = import_module("task-010-native")
++projects = import_module("task-013-native")
++
++
++def exercise(driver, directory, _units, binary, display, main_title, *, deadline_case):
++    app_pid, window = native.open_app(driver, directory, binary, display, main_title)
++    other = native.until(lambda: display.for_pid(app_pid, native.OTHER_TITLE), "Fixture window missing")
++    display.close(other)
++    native.until(lambda: not display.for_pid(app_pid, native.OTHER_TITLE), "Fixture window did not close")
++
++    repo = directory / "git-status"
++    repo.mkdir()
++    subprocess.run(
++        ["/usr/bin/git", "init", "--initial-branch=main", "--template="],
++        cwd=repo,
++        env={"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
++        check=True,
++    )
++    (repo / "-untracked\nfile").touch()
++    projects.click(driver, projects.PROJECTS)
++    native.until(
++        lambda: driver.script("return document.body.innerText.includes('No registered projects.');"),
++        "Project list did not load",
++    )
++    driver.script("""
++const form = document.querySelector('[aria-labelledby="project-register-heading"] form');
++form.elements.namedItem('path').value = arguments[0];
++form.requestSubmit();
++""", str(repo.resolve()))
++    projects.click(driver, "//button[not(@disabled)][@aria-label='Git status for " + str(repo.resolve()) + "']")
++    native.until(
++        lambda: driver.script("""
++const section = document.querySelector('[aria-labelledby="project-git-heading"]');
++return section?.innerText.includes('main (unborn branch)')
++    && section.innerText.includes('No upstream')
++    && section.querySelector('[aria-label="Changed files"] code')?.textContent === arguments[0];
++""", '"-untracked\\nfile"'),
++        "The WebView did not display the unborn branch and escaped filename",
++    )
++
++    display.close(window)
++    exit_path = directory / "app.exit"
++    native.until(exit_path.is_file, "App did not exit after the native window closed")
++    native.require(exit_path.read_text().split()[0] == "0", "App failed to shut down cleanly")
++
++
++def main():
++    for tool in ("cargo", "node", "npm", "/usr/bin/git", "tauri-driver", "WebKitWebDriver", "systemctl", "xprop"):
++        native.require(which(tool), f"Missing native prerequisite: {tool}")
++    display = native.XWindow()
++    native.scopes()
++    subprocess.run(["npm", "run", "build"], cwd=native.DESKTOP, check=True)
++    metadata = json.loads(native.command("cargo", "metadata", "--offline", "--locked", "--no-deps",
++                                         "--format-version", "1"))
++    build_root = Path(metadata["target_directory"])
++    build_root.mkdir(parents=True, exist_ok=True)
++    with native.scratch_directory(dir=build_root) as directory:
++        binary, title = native.build_native(directory, offline=True)
++        native.run_native(binary, display, title, deadline_case=False, exercise=exercise)
++    print("TASK-014 NATIVE PASS")
++
++
++if __name__ == "__main__":
++    def interrupted(_signal, _frame):
++        raise RuntimeError("Native scenario interrupted")
++
++    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
++    signal.signal(signal.SIGTERM, interrupted)
++    signal.signal(signal.SIGINT, interrupted)
++    try:
++        main()
++    except Exception as error:
++        sys.exit(f"TASK-014 NATIVE FAIL: {error}")
