@@ -31,3 +31,4 @@ Notes:
 - TASK-017 review FOLLOW-UP event 837 (`docs/development/mpris.md:18` names `App::open`; the bus test uses `App::open_with_media`): owner TASK-028 (docs), no separate entry.
 - TASK-030 review FOLLOW-UPs 794 and 813 (A2 test should await `App::close()`) became BLOCKING event 820; event 822 (A9 row cites the wrong test). Both are fixed in the pending TASK-030 supervisor candidate awaiting an owner budget decision.
 - TASK-030 accepted by owner decision (2026-12-08): its open entries move to TASK-025. Final review FOLLOW-UPs 854 and 855 confirm BL-016 and BL-017 remain open (the PID assertion fixed only the marker timing in the lease test).
+- BL-005 and BL-007 to BL-009 (owner TASK-030) are closed by the TASK-030 integration `0c311ec`: each has a fix and a named test in `docs/development/acceptance/TASK-030-mutants.md`, and the final review raised none of them again.
