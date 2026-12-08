@@ -2,14 +2,20 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { Copy, Eraser, Search } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { ClipboardPaste, Copy, Eraser, Search } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { errorMessage, finished, terminalApi, type Session } from './terminal-api';
 
 const INPUT_CHUNK_SIZE = 8192;
 const READ_RETRY_DELAY_MS = 1000;
+const inputQueues = new Map<string, Promise<void>>();
 
-export function TerminalView({ session, onError }: { session: Session; onError: (error: string) => void }) {
+export function TerminalView({ session, onError, focusOtherPane }: {
+  session: Session;
+  onError: (error: string) => void;
+  focusOtherPane?: () => void;
+}) {
+  const hintId = useId();
   const searchButton = useRef<HTMLButtonElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
@@ -18,7 +24,10 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
   const sessionFinished = useRef(finished(session.state));
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const focusOtherPaneRef = useRef(focusOtherPane);
+  focusOtherPaneRef.current = focusOtherPane;
   const sendInput = useRef<(bytes: Uint8Array) => void>(() => {});
+  const pasteClipboard = useRef<() => void>(() => {});
   const fitTerminal = useRef<() => void>(() => {});
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState('');
@@ -49,7 +58,8 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
     term.loadAddon(fit);
     term.loadAddon(find);
     term.open(host.current);
-    term.textarea?.setAttribute('aria-describedby', 'terminal-keyboard-hint');
+    term.textarea?.setAttribute('aria-label', 'Terminal input');
+    term.textarea?.setAttribute('aria-describedby', hintId);
     const updateMotion = () => { term.options.cursorBlink = !motion.matches; };
     motion.addEventListener('change', updateMotion);
     terminal.current = term;
@@ -59,49 +69,75 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelRetry: (() => void) | undefined;
-    let inputQueue = Promise.resolve();
     let resizeQueue = Promise.resolve();
     let lastSize = '';
     const write = (data: string | Uint8Array) => new Promise<void>(resolve => term.write(data, resolve));
     sendInput.current = bytes => {
-      if (!live.current || !bytes.length) return;
-      inputQueue = inputQueue.then(async () => {
-        for (let index = 0; !disposed && live.current && index < bytes.length; index += INPUT_CHUNK_SIZE) {
-          await terminalApi.input(session.id, bytes.subarray(index, index + INPUT_CHUNK_SIZE));
+      if (disposed || !live.current || !bytes.length) return;
+      const id = session.id;
+      // An accepted write outlives its view, including all bracketed paste frames.
+      // Reopening this session queues new input behind the accepted write.
+      const pending: Promise<void> = (inputQueues.get(id) ?? Promise.resolve()).then(async () => {
+        for (let index = 0; index < bytes.length; index += INPUT_CHUNK_SIZE) {
+          await terminalApi.input(id, bytes.subarray(index, index + INPUT_CHUNK_SIZE));
         }
-      }).catch(error => { if (!disposed && live.current) onErrorRef.current(errorMessage(error)); });
+      }).catch(error => {
+        onErrorRef.current(`Terminal input interrupted: ${errorMessage(error)}`);
+      }).finally(() => {
+        if (inputQueues.get(id) === pending) inputQueues.delete(id);
+      });
+      inputQueues.set(id, pending);
     };
     const encode = new TextEncoder();
     term.onData(data => sendInput.current(encode.encode(data)));
     term.onBinary(data => {
       sendInput.current(Uint8Array.from(data, char => char.charCodeAt(0)));
     });
-    term.attachCustomKeyEventHandler(event => {
-      if (event.key === 'F6' && !event.altKey && event.ctrlKey && !event.metaKey && !event.shiftKey) {
-        if (event.type === 'keydown') {
-          event.preventDefault();
-          searchButton.current?.focus();
+    pasteClipboard.current = () => {
+      if (!live.current) return;
+      if (!navigator.clipboard) {
+        onErrorRef.current('Use the system paste shortcut to paste into the terminal.');
+        return;
+      }
+      // xterm handles bracketed paste and sends the result through onData.
+      void navigator.clipboard.readText().then(text => {
+        if (disposed || !live.current) {
+          onErrorRef.current('Paste interrupted before any input was sent.');
+          return;
         }
-        return false;
+        term.paste(text);
+      }).catch(error => onErrorRef.current(errorMessage(error)));
+    };
+    term.attachCustomKeyEventHandler(event => {
+      if (event.key === 'F6' && !event.altKey && event.ctrlKey && !event.metaKey) {
+        const moveFocus = event.shiftKey ? focusOtherPaneRef.current : () => searchButton.current?.focus();
+        if (moveFocus && event.type === 'keydown') {
+          event.preventDefault();
+          moveFocus();
+        }
+        if (moveFocus) return false;
       }
       if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey || !navigator.clipboard) return true;
-      if (event.code === 'KeyC') {
-        void navigator.clipboard.writeText(term.getSelection()).catch(error => onErrorRef.current(errorMessage(error)));
+      if (event.code === 'KeyC' && term.hasSelection()) {
+        event.preventDefault();
+        void navigator.clipboard.writeText(term.getSelection())
+          .catch(error => { if (!disposed) onErrorRef.current(errorMessage(error)); });
         return false;
       }
       if (event.code === 'KeyV' && live.current) {
-        void navigator.clipboard.readText().then(text => { if (!disposed) term.paste(text); })
-          .catch(error => onErrorRef.current(errorMessage(error)));
+        event.preventDefault();
+        pasteClipboard.current();
         return false;
       }
       return true;
     });
     const resize = () => {
       if (disposed || !element.clientWidth || !element.clientHeight) return;
-      fit.fit();
-      const cols = Math.min(1000, term.cols);
-      const rows = Math.min(1000, term.rows);
-      if (!(cols >= 1 && rows >= 1)) return;
+      const proposed = fit.proposeDimensions();
+      if (!proposed || !(proposed.cols >= 1 && proposed.rows >= 1)) return;
+      const cols = Math.min(1000, proposed.cols);
+      const rows = Math.min(1000, proposed.rows);
+      if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
       const dimensions = `${cols}x${rows}`;
       if (live.current && dimensions !== lastSize) {
         lastSize = dimensions;
@@ -161,19 +197,20 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
       search.current = null;
       fitTerminal.current = () => {};
       sendInput.current = () => {};
+      pasteClipboard.current = () => {};
       observer.disconnect();
       motion.removeEventListener('change', updateMotion);
       term.dispose();
     };
-  }, [session.id]);
+  }, [hintId, session.id]);
 
-  function find(value: string) {
+  function find(value: string, previous = false) {
     setQuery(value);
     if (!value) {
       search.current?.clearDecorations();
       setFound(true);
     } else {
-      setFound(search.current?.findNext(value) ?? false);
+      setFound((previous ? search.current?.findPrevious(value) : search.current?.findNext(value)) ?? false);
     }
   }
 
@@ -189,14 +226,18 @@ export function TerminalView({ session, onError }: { session: Session; onError: 
           else void navigator.clipboard.writeText(selection).catch(error => onError(errorMessage(error)));
         }
       }}><Copy size={16} /></button>
+      <button className="icon-button" aria-label="Paste into terminal" disabled={session.state !== 'running'}
+        onClick={() => pasteClipboard.current()}><ClipboardPaste size={16} /></button>
       <button className="icon-button" aria-label="Clear terminal display" onClick={() => terminal.current?.clear()}><Eraser size={16} /></button>
     </div>
     {searching && <form className="terminal-search" onSubmit={event => { event.preventDefault(); find(query); }}>
       <input autoFocus aria-label="Find in terminal" placeholder="Find in terminal" value={query} onChange={event => find(event.target.value)} />
+      <button type="button" disabled={!query} onClick={() => find(query, true)}>Previous match</button>
       <button type="submit" disabled={!query}>Next match</button>
       <span role="status">{found ? '' : 'No match'}</span>
     </form>}
-    <p className="terminal-hint muted" id="terminal-keyboard-hint">Press Ctrl+F6 to move focus from terminal input to the toolbar.</p>
-    <div className="terminal-screen" ref={host} />
+    <p className="terminal-hint muted" id={hintId}>Press Ctrl+F6 to focus the toolbar.{focusOtherPane &&
+      ' Press Ctrl+Shift+F6 to focus the other pane.'}</p>
+    <div className="terminal-screen"><div className="terminal-grid" ref={host} /></div>
   </>;
 }

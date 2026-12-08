@@ -1,0 +1,11 @@
+# Terminal Workspace verification
+
+The Terminal destination opens with one pane. **Split terminal** adds a second pane, and the **Terminal split position** slider resizes both panes. The session list targets the focused pane. Selecting a session already on screen activates its pane. Overview displays the focused pane from the same workspace.
+
+**Close pane** releases the view. The session list can reopen the session and replay its retained output. **Close terminal** stops the managed shell after confirmation. Search supports previous and next matches. Clipboard paste uses xterm's normal input handling and sends consecutive 8 KiB frames to the original session, even after closing or switching the pane. An input failure is shown in the workspace. Press Ctrl+F6 to focus the terminal toolbar. When split, press Ctrl+Shift+F6 to focus the other pane's selector, then Tab through its controls to terminal input.
+
+**Terminal history** reads the first 50 completed records from IPC. **Load more history** sends the last record as the next cursor. When a session finishes within the loaded range, History refreshes its loaded pages and retries on later list polls until the committed record is available. Reopening history refreshes the first page.
+
+With the locked local dependencies and Chromium available, run `npm run build` and `npm test` from `apps/desktop`. The named TASK-012 cases in `tests/shell.spec.ts` check geometry, pane selection, replay, search, clipboard, keyboard operation, durable rename failure and history pagination. From the repository root, `tools/devdeck_verify/task-012.py` runs dependency-free pane selection assertions using Node and two offline Tauri IPC tests using the locked Cargo cache.
+
+Run `tools/devdeck_verify/task-012-native.py` separately on Fedora with the locked build dependencies, `tauri-driver`, `WebKitWebDriver`, an X11 or XWayland display with an EWMH window manager, `xprop`, and an active systemd user manager. It uses the isolated TASK-010 WebView fixture and the production UI to select an exited session from History and restart it. It checks that the original ID remains exited, a different ID runs the same launch, and output from the new PTY appears in the workspace pane before the app shuts down.

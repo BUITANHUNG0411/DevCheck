@@ -380,7 +380,7 @@ def deadline_close(driver, conn, db, app_pid, window, display, directory, sessio
             "DevDeck exited without committing the submitted rename and final terminal state")
 
 
-def scenario(driver, directory, units, binary, display, main_title, *, deadline_case):
+def open_app(driver, directory, binary, display, main_title):
     pid_path = directory / "app.pid"
     exit_path = directory / "app.exit"
     launcher = directory / "launch-devdeck"
@@ -409,6 +409,12 @@ return location.protocol === 'tauri:' && !!window.__TAURI_INTERNALS__?.invoke
 """), "Embedded DevDeck frontend did not load")
     app_pid = int(pid_path.read_text().split()[0])
     window = until(lambda: display.for_pid(app_pid, main_title), "Could not find the main native window")
+    return app_pid, window
+
+
+def scenario(driver, directory, units, binary, display, main_title, *, deadline_case):
+    app_pid, window = open_app(driver, directory, binary, display, main_title)
+    exit_path = directory / "app.exit"
     other = until(lambda: display.for_pid(app_pid, OTHER_TITLE), "Could not find the non-main native window")
     terminal_processes = []
     if not deadline_case:
@@ -569,7 +575,7 @@ def cleanup_native(cleanup, driver, process, directory, units):
         cleanup(f"stop {unit}", lambda: command("systemctl", "--user", "stop", unit))
 
 
-def run_native(binary, display, main_title, *, deadline_case):
+def run_native(binary, display, main_title, *, deadline_case, exercise=scenario):
     with scratch_directory() as directory:
         env = os.environ.copy()
         for variable, folder in (("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"),
@@ -602,7 +608,7 @@ def run_native(binary, display, main_title, *, deadline_case):
                         return False
 
                 until(ready, "tauri-driver or WebKitWebDriver did not become ready")
-                scenario(driver, directory, units, binary, display, main_title, deadline_case=deadline_case)
+                exercise(driver, directory, units, binary, display, main_title, deadline_case=deadline_case)
             except Exception:
                 def show_diagnostics():
                     logs.seek(0)
@@ -618,7 +624,7 @@ def run_native(binary, display, main_title, *, deadline_case):
                 cleanup("native session", lambda: cleanup_native(cleanup, driver, process, directory, units))
 
 
-def build_native(directory):
+def build_native(directory, *, offline=False):
     assets = directory / "dist"
     subprocess.run(["node", "--input-type=module", "-e", """
 import { build } from 'vite';
@@ -648,7 +654,8 @@ await build({
         "app": {"windows": [*windows, {"label": "other", "title": OTHER_TITLE}]},
     }
     target = directory / "cargo"
-    subprocess.run(["cargo", "build", "--locked", "-p", "devdeck-desktop",
+    cargo_options = ["--offline"] if offline else []
+    subprocess.run(["cargo", "build", "--locked", *cargo_options, "-p", "devdeck-desktop",
                     "--features", "custom-protocol", "--target-dir", str(target)], cwd=ROOT,
                    env={**os.environ, "TAURI_CONFIG": json.dumps(overlay)}, check=True)
     binary = target / "debug/devdeck-desktop"

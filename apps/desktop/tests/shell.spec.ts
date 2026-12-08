@@ -265,3 +265,382 @@ test('terminal input remains ordered and complete while output replay is pending
   await page.evaluate(() => (window as typeof window & { __releaseReplay: () => void }).__releaseReplay());
   await expect(terminal.locator('.xterm-rows')).toContainText('replayed output');
 });
+
+const workspaceSessions: Session[] = ['Alpha', 'Beta', 'Gamma'].map(name => ({
+  id: name.toLowerCase(),
+  name,
+  state: 'running',
+  launch: { executable: '/bin/sh', args: [], cwd: '/workspace', kind: 'shell', projectId: null, agentId: null },
+  pid: null, processGroup: null, createdAt: 0, lastActivity: 0, exitCode: null, exitSignal: null, error: null,
+}));
+
+type WorkspaceCall = { command: string; args: { id?: string; name?: string; cols?: number; rows?: number; bytes?: number[]; after?: Session | null } };
+interface WorkspaceMock {
+  calls: WorkspaceCall[];
+  clipboard: string;
+  settleRename: (error?: string) => void;
+  deferList: boolean;
+  releaseList?: () => void;
+  releasePostCreateList?: () => void;
+  deferInput: boolean;
+  releaseInput?: () => void;
+  finish: (id: string) => void;
+  commitExit: (id: string) => void;
+}
+type WorkspaceWindow = typeof window & { workspaceMock: WorkspaceMock };
+
+async function mockWorkspace(page: import('@playwright/test').Page, history: Session[] = [], fillGrid = false) {
+  await page.addInitScript(({ sessions, history, fillGrid }) => {
+    const mock: WorkspaceMock = {
+      calls: [], clipboard: '', settleRename: () => {}, deferList: false, deferInput: false,
+      finish: id => { sessions.find(session => session.id === id)!.state = 'exited'; },
+      commitExit: id => { history.unshift(sessions.find(session => session.id === id)!); },
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: async (text: string) => { mock.clipboard = text; },
+        readText: async () => mock.clipboard,
+      },
+    });
+    Object.assign(window, {
+      isTauri: true,
+      workspaceMock: mock,
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string, args: WorkspaceCall['args']) => {
+          mock.calls.push({ command, args });
+          if (command === 'terminal_list') {
+            const list = structuredClone([...sessions, ...history.filter(item =>
+              !sessions.some(session => session.id === item.id))]);
+            if (mock.deferList) {
+              mock.deferList = false;
+              await new Promise<void>(resolve => { mock.releaseList = resolve; });
+            } else if (mock.releaseList && list.some(session => session.id === 'new')) {
+              await new Promise<void>(resolve => { mock.releasePostCreateList = resolve; });
+            }
+            return list;
+          }
+          if (command === 'terminal_history') {
+            const start = args.after ? history.findIndex(session => session.id === args.after?.id) + 1 : 0;
+            return history.slice(start, start + 50);
+          }
+          if (command === 'terminal_rename') {
+            await new Promise<void>((resolve, reject) => {
+              mock.settleRename = error => error ? reject(new Error(error)) : resolve();
+            });
+            const session = sessions.find(session => session.id === args.id);
+            if (session) session.name = args.name ?? '';
+            return;
+          }
+          if (command === 'terminal_create') {
+            const session = { ...sessions[0], id: 'new', name: args.name ?? '' };
+            sessions.push(session);
+            return session;
+          }
+          if (command === 'terminal_resize') return;
+          if (command === 'terminal_input') {
+            if (mock.deferInput) {
+              mock.deferInput = false;
+              await new Promise<void>(resolve => { mock.releaseInput = resolve; });
+            }
+            return;
+          }
+          if (command === 'terminal_read') {
+            const output = fillGrid ? 'X'.repeat(4000) + '\r\n'
+              : `Output for ${args.id}\r\nneedle first\r\n\r\nNEEDLE second\r\n\x1b[?2004h`;
+            const bytes = new TextEncoder().encode(output);
+            const frame = new Uint8Array(9 + bytes.length);
+            frame[8] = 1;
+            frame.set(bytes, 9);
+            return frame.buffer;
+          }
+          if (command === 'media_now_playing') return { kind: 'ready', track: null };
+          throw new Error('Unexpected command: ' + command);
+        },
+      },
+    });
+  }, { sessions: workspaceSessions, history, fillGrid });
+
+  await page.goto(appUrl);
+  const terminal = page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Terminal', exact: true });
+  await terminal.focus();
+  await page.keyboard.press('Enter');
+}
+
+test('TASK-012 A1 fits and sends both visible grids on window and split resize', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await mockWorkspace(page, [], true);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  await page.getByRole('button', { name: 'Split terminal' }).click();
+  await page.getByRole('button', { name: /Beta/ }).click();
+
+  async function dimensions() {
+    return page.evaluate(() => ['alpha', 'beta'].map((id, pane) => {
+      const region = document.querySelector(`[aria-label="Terminal pane ${pane + 1}"]`)!;
+      const screen = region.querySelector('.xterm-screen')!.getBoundingClientRect();
+      const host = region.querySelector('.terminal-screen')!;
+      const style = getComputedStyle(host);
+      const width = host.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const { calls } = (window as WorkspaceWindow).workspaceMock;
+      const size = calls.filter(call => call.command === 'terminal_resize' && call.args.id === id).at(-1)?.args;
+      const renderedRows = [...region.querySelectorAll('.xterm-rows > div')];
+      // The fixture prints a run of single-column glyphs that wraps at the visible edge.
+      const renderedCols = Math.max(0, ...renderedRows.map(row => row.textContent?.match(/^X+$/)?.[0].length ?? 0));
+      return {
+        cols: size?.cols ?? 0,
+        rows: size?.rows ?? 0,
+        renderedRows: renderedRows.length,
+        renderedCols,
+        width: screen.width,
+        available: width,
+      };
+    }));
+  }
+
+  type Grid = Awaited<ReturnType<typeof dimensions>>[number];
+  const fits = ({ cols, rows, renderedCols, renderedRows, width, available }: Grid) =>
+    cols > 0 && rows > 0 && cols === renderedCols && rows === renderedRows
+    && width <= available + 1 && available - width < width / renderedCols + 18;
+  await expect.poll(async () => (await dimensions()).every(fits)).toBe(true);
+  const original = await dimensions();
+  const split = page.getByRole('slider', { name: 'Terminal split position' });
+  await split.focus();
+  await page.keyboard.press('End');
+  await expect.poll(async () => {
+    const [left, right] = await dimensions();
+    return fits(left) && fits(right) && left.cols > original[0].cols && right.cols < original[1].cols
+      && Math.abs(left.width / left.cols - right.width / right.cols) < 0.1;
+  }).toBe(true);
+  const resized = await dimensions();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await expect.poll(async () => (await dimensions()).every((grid, i) =>
+    fits(grid) && grid.cols > resized[i].cols && grid.rows > resized[i].rows)).toBe(true);
+});
+
+test('TASK-012 A2 A3 A7 selects one pane per session and reopens retained output by keyboard', async ({ page }) => {
+  await mockWorkspace(page);
+  const row = (name: string) => page.getByRole('button', { name: new RegExp(name) });
+  async function activate(button: ReturnType<typeof row>) {
+    await button.focus();
+    await page.keyboard.press('Enter');
+  }
+  await activate(row('Alpha'));
+  await activate(page.getByRole('button', { name: 'Split terminal' }));
+  await activate(row('Beta'));
+  const first = page.getByRole('region', { name: 'Terminal pane 1' });
+  const second = page.getByRole('region', { name: 'Terminal pane 2' });
+  await expect(first.locator('.xterm-rows')).toContainText('Output for alpha');
+  await expect(second.locator('.xterm-rows')).toContainText('Output for beta');
+  await activate(row('Alpha'));
+  await expect(first.locator('.xterm-rows')).toContainText('Output for alpha');
+  await expect(second.locator('.xterm-rows')).toContainText('Output for beta');
+  await expect(row('Alpha')).toHaveAttribute('aria-pressed', 'true');
+  await activate(first.getByRole('button', { name: 'Close pane' }));
+  await expect(first).toBeHidden();
+  await expect(second.getByRole('button', { name: 'Select pane 2' })).toBeFocused();
+  await expect(row('Alpha')).toBeVisible();
+  await expect(second.locator('.xterm-rows')).toContainText('Output for beta');
+  await activate(page.getByRole('button', { name: 'Split terminal' }));
+  await activate(row('Alpha'));
+  await expect(first.locator('.xterm-rows')).toContainText('Output for alpha');
+  await expect(second.locator('.xterm-rows')).toContainText('Output for beta');
+  expect(await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_stop'))).toEqual([]);
+
+  await activate(second.getByRole('button', { name: 'Select pane 2' }));
+  await activate(row('Gamma'));
+  await expect(first.locator('.xterm-rows')).toContainText('Output for alpha');
+  await expect(second.locator('.xterm-rows')).toContainText('Output for gamma');
+  const nav = page.getByRole('navigation', { name: 'Workspace' });
+  await activate(nav.getByRole('button', { name: 'Overview', exact: true }));
+  await expect(page.locator('.xterm-rows:visible')).toHaveCount(1);
+  await expect(page.locator('.xterm-rows:visible')).toContainText('Output for gamma');
+  await activate(nav.getByRole('button', { name: 'Terminal', exact: true }));
+  await expect(first.locator('.xterm-rows')).toContainText('Output for alpha');
+  await expect(second.locator('.xterm-rows')).toContainText('Output for gamma');
+});
+
+test('TASK-012 A2 a pre-create list response cannot replace the selected session', async ({ page }) => {
+  await mockWorkspace(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  await page.evaluate(() => { (window as WorkspaceWindow).workspaceMock.deferList = true; });
+  await page.waitForFunction(() => !!(window as WorkspaceWindow).workspaceMock.releaseList);
+  await page.getByRole('button', { name: 'New terminal', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'New terminal' });
+  await dialog.getByRole('textbox', { name: 'Session name' }).fill('Fresh shell');
+  await dialog.getByRole('button', { name: 'Create terminal' }).click();
+  const pane = page.getByRole('region', { name: 'Terminal pane 1' });
+  await expect(pane.locator('.xterm-rows')).toContainText('Output for new');
+  await page.evaluate(async () => {
+    const mock = (window as WorkspaceWindow).workspaceMock;
+    mock.releaseList?.();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await expect(page.getByRole('button', { name: /Fresh shell/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(pane.locator('.xterm-rows')).toContainText('Output for new');
+  await page.evaluate(() => {
+    const mock = (window as WorkspaceWindow).workspaceMock;
+    mock.releaseList = undefined;
+    mock.releasePostCreateList?.();
+  });
+});
+
+test('TASK-012 A7 reaches the second xterm from the first with keyboard navigation', async ({ page }) => {
+  await mockWorkspace(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  await page.getByRole('button', { name: 'Split terminal' }).click();
+  await page.getByRole('button', { name: /Beta/ }).click();
+  const first = page.getByRole('region', { name: 'Terminal pane 1' });
+  const second = page.getByRole('region', { name: 'Terminal pane 2' });
+  const input = (pane: typeof first) => pane.getByRole('textbox', { name: 'Terminal input' });
+
+  await page.getByRole('slider', { name: 'Terminal split position' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(first.getByRole('button', { name: 'Select pane 1' })).toBeFocused();
+  for (let i = 0; i < 8; i++) await page.keyboard.press('Tab');
+  await expect(input(first)).toBeFocused();
+  await page.keyboard.press('Control+Shift+F6');
+  await expect(second.getByRole('button', { name: 'Select pane 2' })).toBeFocused();
+  for (let i = 0; i < 8; i++) await page.keyboard.press('Tab');
+  await expect(input(second)).toBeFocused();
+  await page.keyboard.press('x');
+  await expect.poll(() => page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_input').map(call => call.args)))
+    .toEqual([{ id: 'beta', bytes: [120] }]);
+});
+
+test('TASK-012 A4 A5 searches retained output and copies and pastes through bounded input', async ({ page }) => {
+  await mockWorkspace(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  const pane = page.getByRole('region', { name: 'Terminal pane 1' });
+  await expect(pane.locator('.xterm-rows')).toContainText('NEEDLE second');
+  await pane.getByRole('textbox', { name: 'Terminal input' }).focus();
+  await page.keyboard.press('Control+F6');
+  await expect(pane.getByRole('button', { name: 'Search terminal output' })).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  const search = pane.getByRole('textbox', { name: 'Find in terminal' });
+  await expect(search).toBeFocused();
+  await search.fill('needle');
+  const clipboard = () => page.evaluate(() => (window as WorkspaceWindow).workspaceMock.clipboard);
+  const copy = pane.getByRole('button', { name: 'Copy terminal selection' });
+  await copy.click();
+  await expect.poll(clipboard).toMatch(/^(needle|NEEDLE)$/);
+  const firstMatch = await clipboard();
+  const nextMatch = firstMatch === 'needle' ? 'NEEDLE' : 'needle';
+  await search.focus();
+  await page.keyboard.press('Enter');
+  await copy.click();
+  await expect.poll(clipboard).toBe(nextMatch);
+  await pane.getByRole('button', { name: 'Previous match' }).click();
+  await copy.click();
+  await expect.poll(clipboard).toBe(firstMatch);
+  await search.fill('missing phrase');
+  await expect(pane.getByText('No match', { exact: true })).toBeVisible();
+
+  const payload = 'é🦊text'.repeat(9000);
+  await page.evaluate(text => { (window as WorkspaceWindow).workspaceMock.clipboard = text; }, payload);
+  await pane.getByRole('button', { name: 'Paste into terminal' }).click();
+  const bracketed = `\x1b[200~${payload}\x1b[201~`;
+  const bytes = new TextEncoder().encode(bracketed);
+  const input = () => page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_input').map(call => call.args));
+  await expect.poll(async () => (await input()).reduce((sum, call) => sum + (call.bytes?.length ?? 0), 0)).toBe(bytes.length);
+  const frames = await input();
+  expect(frames.length).toBeGreaterThan(1);
+  expect(frames.every(call => call.id === 'alpha' && call.bytes!.length <= 64 * 1024)).toBe(true);
+  expect(new TextDecoder().decode(Uint8Array.from(frames.flatMap(call => call.bytes!)))).toBe(bracketed);
+});
+
+test('TASK-012 A5 completes a bracketed paste to its original session after the pane closes', async ({ page }) => {
+  await mockWorkspace(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  const first = page.getByRole('region', { name: 'Terminal pane 1' });
+  await expect(first.locator('.xterm-rows')).toContainText('NEEDLE second');
+  const payload = 'é🦊text'.repeat(9000);
+  await page.evaluate(text => {
+    const mock = (window as WorkspaceWindow).workspaceMock;
+    mock.clipboard = text;
+    mock.deferInput = true;
+  }, payload);
+  await first.getByRole('button', { name: 'Paste into terminal' }).click();
+  await page.waitForFunction(() => !!(window as WorkspaceWindow).workspaceMock.releaseInput);
+
+  const input = () => page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_input').map(call => call.args));
+  expect(await input()).toHaveLength(1);
+  await first.getByRole('button', { name: 'Close pane' }).click();
+  await expect(first.getByRole('textbox', { name: 'Terminal input' })).toHaveCount(0);
+  await page.getByRole('button', { name: /Beta/ }).click();
+  await expect(first.locator('.xterm-rows')).toContainText('Output for beta');
+  await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.releaseInput?.());
+
+  const bracketed = `\x1b[200~${payload}\x1b[201~`;
+  await expect.poll(async () => new TextDecoder().decode(Uint8Array.from(
+    (await input()).flatMap(call => call.bytes!),
+  ))).toBe(bracketed);
+  expect((await input()).every(call => call.id === 'alpha' && call.bytes!.length <= 64 * 1024)).toBe(true);
+});
+
+test('TASK-012 A8 keeps the rename dialog open through a failed commit and permits retry', async ({ page }) => {
+  await mockWorkspace(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  await page.getByRole('button', { name: 'Rename terminal' }).focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Rename terminal' });
+  const name = dialog.getByRole('textbox', { name: 'Session name' });
+  await expect(name).toBeFocused();
+  await name.fill('Renamed shell');
+  const save = dialog.getByRole('button', { name: 'Save name' });
+  await page.keyboard.press('Enter');
+  await expect(save).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.settleRename('Could not commit rename'));
+  await expect(dialog.getByRole('alert')).toHaveText('Could not commit rename');
+  await expect(name).toHaveValue('Renamed shell');
+  await expect(page.locator('.session-row').filter({ hasText: 'Alpha' })).toHaveText(/Alpha.*running/);
+  await save.click();
+  await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.settleRename());
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('button', { name: /Renamed shell/ })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('TASK-012 A9 loads completed history through the 50-record IPC cursor', async ({ page }) => {
+  const history: Session[] = Array.from({ length: 51 }, (_, index) => ({
+    ...workspaceSessions[0], id: `history-${index}`, name: `Completed ${index + 1}`, state: 'exited',
+    createdAt: 51 - index,
+  }));
+  await mockWorkspace(page, history);
+  await page.getByRole('button', { name: 'Terminal history' }).focus();
+  await page.keyboard.press('Enter');
+  const view = page.getByRole('region', { name: 'History' });
+  await expect(view.locator('.session-row')).toHaveCount(50);
+  await expect(view.getByRole('button', { name: /Completed 51/ })).toHaveCount(0);
+  await view.getByRole('button', { name: 'Load more history' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(view.locator('.session-row')).toHaveCount(51);
+  await expect(view.getByRole('button', { name: 'Load more history' })).toBeHidden();
+  expect(await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_history').map(call => call.args.after?.id ?? null)))
+    .toEqual([null, 'history-49']);
+  await view.getByRole('button', { name: /Completed 51/ }).click();
+  await expect(page.getByRole('button', { name: 'Restart terminal' })).toBeVisible();
+});
+
+test('TASK-012 History refreshes an open page when a running session exits and commits', async ({ page }) => {
+  await mockWorkspace(page);
+  const active = page.getByRole('region', { name: 'Active sessions' });
+  const history = page.getByRole('region', { name: 'History' });
+  await expect(active.getByRole('button', { name: /Alpha/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Terminal history' }).click();
+  await expect(history.getByText('No completed sessions')).toBeVisible();
+  await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.finish('alpha'));
+  await expect(active.getByRole('button', { name: /Alpha/ })).toHaveCount(0);
+  // The list can observe exit before SQLite commits it. Wait for that refresh
+  // to read an empty History page before making the durable record available.
+  await expect.poll(() => page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_history').length)).toBeGreaterThan(1);
+  await expect(history.getByText('No completed sessions')).toBeVisible();
+  await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.commitExit('alpha'));
+  await expect(history.getByRole('button', { name: /Alpha.*exited/ })).toBeVisible();
+});

@@ -227,3 +227,20 @@ dialog form { gap: 1rem; }
   .navigation { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dashboard { grid-template-columns: minmax(0, 1fr); }
 }
+
+.workspace-controls, .workspace-controls label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+.workspace-controls { justify-content: space-between; }
+.terminal-panes { display: grid; gap: 0.75rem; }
+.terminal-panes > .workbench { min-width: 0; }
+.workbench-header { flex-wrap: wrap; }
+.workbench-header .pane-actions, .terminal-tools { flex-wrap: wrap; }
+.pane-actions button[aria-pressed='true'] { border-color: var(--accent); }
+.terminal-screen { overflow: hidden; }
+.terminal-grid { width: 100%; height: 100%; }
+.terminal-path { flex: 1 1 6rem; min-width: 0; }
+.terminal-tools .icon-button { flex-shrink: 0; }
