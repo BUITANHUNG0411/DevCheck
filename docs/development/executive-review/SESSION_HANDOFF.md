@@ -10,6 +10,13 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-08 ~22:10 (supervises everything below)
+- Decision P executed (`EXECUTIVE_DECISION_P.md`). `devdeck/runner` @ `3f6deab` or later: H1 `72b819c` (registered, event 733; backup `journal-before-h1-upgrade-20261208T140626Z.db`), frozen list and backlog `016da73`, then runner checkpoints. `devdeck/implementation` @ `550ef9f` (rule line).
+- TASK-009: Codex mode S candidate `task-009/decisionP-codex-modeS.patch` (sha256 `e1597df2…`), host and runner gates PASS (60 tests), review = repair with 7 valid-basis BLOCKING findings. **BLOCKED 6/6, stop-loss.** +1 grant used (backup `journal-before-budget-grant-20261208T141544Z.db`, event row). Scratch: `claude-wp/t009-p/work`.
+- Runner service `devdeck-development` is a transient `systemd-run` unit (see `docs/development/autonomous-harness.md`). It has exited (no ready task). Do **not** run `systemctl --user reset-failed` expecting a restart; relaunch with the documented `systemd-run` command.
+- Runner ledger for reviewers: `<state>/task-009-findings.md` (F1–F19 and N1–N5 mapped to A-items; update it if TASK-009 is split).
+- Pending: owner decision Q/R in `CURRENT_DECISION_REQUEST.md` (Q changes `MASTER_PLAN`). Cleanup B1 must reuse H1. TASK-017 waits on TASK-009 (or on 009a under Q).
+
 ## Update 2026-12-08 ~21:00 (supervises everything below)
 - `devdeck/runner` @ `f726746` (pushed): harness C+D (`5f1b65c`, `cc3bfe9`), coordinator digest registered (HARNESS-004 event; journal backups `journal-before-*-20261208T201537.db`). Service `devdeck-development` is **stopped** (ended BLOCKED).
 - TASK-009: executive +2 grant used (backup + event row). B′ attempts 5 and 6 both rejected by review; **BLOCKED 6/6, parked**. Candidates, ledger and review export in `task-009/` (`bprime-attempt{5,6}-supervisor.patch`, `FINDINGS_LEDGER.md`, `BPRIME_REVIEWS.md`). B′ scratch worktree: `claude-wp/t009-b/work` (all gates PASS on attempt 6).

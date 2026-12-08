@@ -148,3 +148,10 @@ See `task-017/CANDIDATES.md`. In short: review findings across rounds were bound
 4. **Reducing review loops**: give the reviewer the accepted-findings list and an explicit instruction to classify new findings as *blocking against the acceptance criteria* vs. *follow-up* (already policy in `.claude/rules/delegation-review.md`; the runner's review prompt does not enforce it). Run host gates before each requeue. Group several fixes per review round.
 5. **Maximum autonomy**: C + D remove the two mechanical failure modes that currently need the supervisor. With TASK-009 unblocked, 17 tasks become schedulable.
 6. **Token economy**: avoid supervisor-side review loops (4 extra review sessions in round 1). Keep one runner review per verified candidate. Use Codex medium effort for edits and reserve high effort for security or concurrency reviews.
+
+## H. Decision P outcome (2026-12-08 ~22:10 UTC+7)
+
+- Harness H1 (frozen acceptance basis rule): `devdeck/runner` `72b819c`, registered (journal event 733, coordinator SHA-256 `72569516…`). Rule line added to `.claude/rules/delegation-review.md` and the `independent-review` skill on `devdeck/implementation` (`550ef9f`) and `devdeck/runner`. The larger cleanup item B1 must build on H1 rather than add a second blocking rule. The cleanup prompt file was not on disk, so this note stands in for it.
+- Frozen list: `docs/development/acceptance/TASK-009.md` v1 (`016da73`, sha256 `6ef8ade6…`); `docs/development/BACKLOG.md` (BL-001–BL-004).
+- Codex mode S: one run, implemented N1–N5 with five regression tests. Host and runner gates PASS (60 tests). +1 grant used.
+- Independent review: repair, 7 BLOCKING with valid bases (A4, A8, A9 ×3, A11, A13). Stop-loss reached: TASK-009 BLOCKED 6/6. Recommendation Q (split) is in `CURRENT_DECISION_REQUEST.md`.
