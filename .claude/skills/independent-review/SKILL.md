@@ -18,6 +18,6 @@ Use effort `high` for security-sensitive changes. Fallback when Codex cannot rev
 Task ID and acceptance criteria; base and candidate revisions; changed paths; deterministic check results; "inspect the actual diff and connected code; do not modify anything; return accept, repair or blocked".
 
 ## Standard
-Check correctness against acceptance criteria, security boundaries (IPC validation, path/argv handling, capability scope, process control), resource lifecycle, concurrency, regressions and test adequacy. Separate confirmed defects from suggestions. Only confirmed defects against requirements block. No style preferences, speculative optimisation or architecture redesign. No blocking findings → accept.
+Check correctness against acceptance criteria, security boundaries (IPC validation, path/argv handling, capability scope, process control), resource lifecycle, concurrency, regressions and test adequacy. Separate confirmed defects from suggestions. Only confirmed defects against requirements block. When `docs/development/acceptance/<TASK>.md` exists, only findings citing an item, a regression with the base behaviour named, or security block; everything else goes to `docs/development/BACKLOG.md`. No style preferences, speculative optimisation or architecture redesign. No blocking findings → accept.
 
 If neither reviewer is available, keep the candidate waiting. Never mark DONE without a review.
