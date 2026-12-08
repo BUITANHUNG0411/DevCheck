@@ -15,6 +15,7 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - Harness: default edit model `gpt-6.2-sol` (`50b8770`, owner request; coordinator digest `d4197b75…` registered, HARNESS-004 event).
 - Acceptance lists frozen for TASK-010 (v2, host scope), 012 (A8/A9 = UI halves of BL-001/BL-003), 013, 014, 015, 016, 018 (`cfb412b`, `2a7a910`).
 - TASK-010: **DONE by owner decision** (`9879be7`, backlog `aacd260`). Native WebView scenario `tools/devdeck_verify/task-010-native.sh` PASS on the host (needs DISPLAY, tauri-driver, WebKitWebDriver, user bus). Infra refunds: attempts 1-3 (native env), 1 (verifier npm). Security finding 888 fixed and re-reviewed FIXED.
+- TASK-012: **DONE by owner decision** (`7b2c56c`, backlog `c386f40`). Native verifier `task-012-native.py` PASS on host; it clicks through the DOM because the host's Xft.dpi 124 skews WebDriver coordinate clicks. Acceptance lists for TASK-020..023 frozen (`1467913`).
 - Next: TASK-013 (ready), then TASK-012, TASK-014, TASK-015, TASK-016, TASK-018, TASK-020 ... Before each, check `docs/development/acceptance/<TASK>.md` exists (write it for 020+).
 - Known: the runner's worker sandbox has no npm (frontend tests run only in the gate); Codex mode S scratch needs `target/tmp`, `target/cargo-home/registry` and `apps/desktop/node_modules` pre-created.
 
