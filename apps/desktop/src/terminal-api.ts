@@ -18,10 +18,38 @@ export interface Session {
 
 export const desktop = isTauri();
 
+export function decodeTerminalFrame(payload: ArrayBuffer | number[]) {
+  // Tauri's postMessage transport can return raw bytes as a JSON array.
+  let bytes = payload;
+  if (Array.isArray(payload)) {
+    for (const byte of payload) {
+      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+        throw new Error('Terminal returned an invalid output frame');
+      }
+    }
+    bytes = Uint8Array.from(payload).buffer;
+  }
+  if (!(bytes instanceof ArrayBuffer) || bytes.byteLength < 9) {
+    throw new Error('Terminal returned an invalid output frame');
+  }
+  const header = new DataView(bytes, 0, 9);
+  const finished = header.getUint8(8);
+  const offset = Number(header.getBigUint64(0, true));
+  if (finished > 1 || !Number.isSafeInteger(offset + (bytes.byteLength - 9))) {
+    throw new Error('Terminal returned an invalid output frame');
+  }
+  return {
+    offset,
+    finished: finished === 1,
+    bytes: new Uint8Array(bytes, 9),
+  };
+}
+
 export const finished = (state: SessionState) => ['exited', 'failed', 'terminated', 'lost'].includes(state);
 
 export const terminalApi = {
   list: () => desktop ? invoke<Session[]>('terminal_list') : Promise.resolve([]),
+  historyPage: (after: Session | null = null) => invoke<Session[]>('terminal_history', { after }),
   create: (name: string, cwd: string | null) => invoke<Session>('terminal_create', { name, cwd }),
   rename: (id: string, name: string) => invoke<void>('terminal_rename', { id, name }),
   restart: (id: string) => invoke<Session>('terminal_restart', { id }),
@@ -29,13 +57,8 @@ export const terminalApi = {
   input: (id: string, bytes: Uint8Array) => invoke<void>('terminal_input', { id, bytes: Array.from(bytes) }),
   resize: (id: string, cols: number, rows: number) => invoke<void>('terminal_resize', { id, cols, rows }),
   async read(id: string, offset: number) {
-    const bytes = await invoke<ArrayBuffer>('terminal_read', { id, offset });
-    const header = new DataView(bytes, 0, 9);
-    return {
-      offset: Number(header.getBigUint64(0, true)),
-      finished: header.getUint8(8) === 1,
-      bytes: new Uint8Array(bytes, 9),
-    };
+    const bytes = await invoke<ArrayBuffer | number[]>('terminal_read', { id, offset });
+    return decodeTerminalFrame(bytes);
   },
 };
 

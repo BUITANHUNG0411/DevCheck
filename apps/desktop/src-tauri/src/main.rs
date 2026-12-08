@@ -4,27 +4,37 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use tauri::{Manager, RunEvent, State, ipc::Response};
+use tauri::{Manager, RunEvent, Runtime, State, async_runtime::RwLock, ipc::Response};
 
 type CommandResult<T> = Result<T, String>;
+type Core = RwLock<Option<App>>;
+
+fn active_core(core: &Option<App>) -> CommandResult<&App> {
+    core.as_ref()
+        .ok_or_else(|| "DevDeck is shutting down".into())
+}
 
 fn readable(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
 #[tauri::command]
-fn terminal_list(app: State<'_, App>) -> Vec<Session> {
-    app.engine().list()
+async fn terminal_list(core: State<'_, Core>) -> CommandResult<Vec<Session>> {
+    let core = core.read().await;
+    Ok(active_core(&core)?.engine().list())
 }
 
 #[tauri::command]
-fn media_now_playing(app: State<'_, App>) -> devdeck_core::media::NowPlaying {
-    app.now_playing()
+async fn media_now_playing(
+    core: State<'_, Core>,
+) -> CommandResult<devdeck_core::media::NowPlaying> {
+    let core = core.read().await;
+    Ok(active_core(&core)?.now_playing())
 }
 
 #[tauri::command]
 async fn terminal_create(
-    app: State<'_, App>,
+    core: State<'_, Core>,
     name: String,
     cwd: Option<PathBuf>,
 ) -> CommandResult<Session> {
@@ -35,13 +45,17 @@ async fn terminal_create(
     let cwd = cwd
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .ok_or_else(|| "Enter a working directory".to_string())?;
-    app.launch(&name, Launch::shell(cwd, shell))
+    let core = core.read().await;
+    active_core(&core)?
+        .launch(&name, Launch::shell(cwd, shell))
         .await
         .map_err(readable)
 }
 
 #[tauri::command]
-async fn terminal_restart(app: State<'_, App>, id: String) -> CommandResult<Session> {
+async fn terminal_restart(core: State<'_, Core>, id: String) -> CommandResult<Session> {
+    let core = core.read().await;
+    let app = active_core(&core)?;
     let previous = app.engine().session(&id).map_err(readable)?;
     if !previous.state.finished() {
         return Err("Close the running terminal before restarting it".into());
@@ -52,41 +66,108 @@ async fn terminal_restart(app: State<'_, App>, id: String) -> CommandResult<Sess
 }
 
 #[tauri::command]
-fn terminal_rename(app: State<'_, App>, id: String, name: String) -> CommandResult<()> {
-    app.engine().rename(&id, &name).map_err(readable)
+async fn terminal_rename(core: State<'_, Core>, id: String, name: String) -> CommandResult<()> {
+    let core = core.read().await;
+    let app = active_core(&core)?;
+    app.rename(&id, &name).await.map_err(readable)
 }
 
 #[tauri::command]
-async fn terminal_stop(app: State<'_, App>, id: String) -> CommandResult<()> {
+async fn terminal_history(
+    core: State<'_, Core>,
+    after: Option<Session>,
+) -> CommandResult<Vec<Session>> {
+    let core = core.read().await;
+    let app = active_core(&core)?;
+    app.history_page(after.as_ref()).await.map_err(readable)
+}
+
+#[tauri::command]
+async fn terminal_stop(core: State<'_, Core>, id: String) -> CommandResult<()> {
+    let core = core.read().await;
+    let app = active_core(&core)?;
     app.engine().stop(&id).await.map_err(readable)
 }
 
 #[tauri::command]
-async fn terminal_input(app: State<'_, App>, id: String, bytes: Vec<u8>) -> CommandResult<()> {
+async fn terminal_input(core: State<'_, Core>, id: String, bytes: Vec<u8>) -> CommandResult<()> {
+    let core = core.read().await;
+    let app = active_core(&core)?;
     app.engine().input(&id, bytes).await.map_err(readable)
 }
 
 #[tauri::command]
 async fn terminal_resize(
-    app: State<'_, App>,
+    core: State<'_, Core>,
     id: String,
     cols: u16,
     rows: u16,
 ) -> CommandResult<()> {
+    let core = core.read().await;
+    let app = active_core(&core)?;
     app.engine().resize(&id, cols, rows).await.map_err(readable)
 }
 
 #[tauri::command]
-async fn terminal_read(app: State<'_, App>, id: String, offset: u64) -> CommandResult<Response> {
-    let output = app.engine().read(&id, offset).await.map_err(readable)?;
-    let mut frame = Vec::with_capacity(9 + output.bytes.len());
-    frame.extend(output.offset.to_le_bytes());
-    frame.push(u8::from(output.finished));
-    frame.extend(output.bytes);
-    Ok(Response::new(frame))
+async fn terminal_read(core: State<'_, Core>, id: String, offset: u64) -> CommandResult<Response> {
+    let core = core.read().await;
+    let output = active_core(&core)?
+        .engine()
+        .read(&id, offset)
+        .await
+        .map_err(readable)?;
+    Ok(Response::new(read_frame(
+        output.offset,
+        output.finished,
+        &output.bytes,
+    )))
+}
+
+fn read_frame(offset: u64, finished: bool, bytes: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(9 + bytes.len());
+    frame.extend(offset.to_le_bytes());
+    frame.push(u8::from(finished));
+    frame.extend(bytes);
+    frame
 }
 
 struct Exiting(AtomicBool);
+
+fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.invoke_handler(tauri::generate_handler![
+        terminal_list,
+        terminal_create,
+        terminal_restart,
+        terminal_rename,
+        terminal_history,
+        terminal_stop,
+        terminal_input,
+        terminal_resize,
+        terminal_read,
+        media_now_playing
+    ])
+}
+
+async fn finish_shutdown(core: &Core) -> anyhow::Result<()> {
+    // Keep the shared lock during shutdown so admitted calls can settle while
+    // App stops accepting launches and signals the supervisors.
+    let shutdown = match core.read().await.as_ref() {
+        Some(app) => app.shutdown().await,
+        None => return Ok(()),
+    };
+    tracing::debug!(?shutdown, "DevDeck bounded shutdown returned");
+    // Take ownership after the remaining IPC calls release their read guards.
+    // App::close waits for SQLite even if the bounded shutdown phase timed out.
+    let app = core.write().await.take();
+    let reconciliation = match app {
+        Some(app) => app.close().await,
+        None => Ok(()),
+    };
+    if let Err(error) = &reconciliation {
+        tracing::error!(%error, "Reconcile DevDeck persistence before exit");
+    }
+    shutdown.and(reconciliation)
+}
 
 fn main() {
     tracing_subscriber::fmt()
@@ -96,25 +177,14 @@ fn main() {
         )
         .with_writer(std::io::stderr)
         .init();
-    let application = tauri::Builder::default()
+    let application = with_commands(tauri::Builder::default())
         .manage(Exiting(AtomicBool::new(false)))
         .setup(|app| {
             let path = app.path().app_local_data_dir()?;
             let core = tauri::async_runtime::block_on(App::open(&path))?;
-            app.manage(core);
+            app.manage(Core::new(Some(core)));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            terminal_list,
-            terminal_create,
-            terminal_restart,
-            terminal_rename,
-            terminal_stop,
-            terminal_input,
-            terminal_resize,
-            terminal_read,
-            media_now_playing
-        ])
         .build(tauri::generate_context!());
     let application = match application {
         Ok(app) => app,
@@ -132,12 +202,33 @@ fn main() {
             if !app.state::<Exiting>().0.swap(true, Ordering::AcqRel) {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = app.state::<App>().shutdown().await {
-                        tracing::error!(%error, "Finish DevDeck shutdown");
-                    }
-                    app.exit(0);
+                    let code = match finish_shutdown(&app.state::<Core>()).await {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            tracing::error!(%error, "Finish DevDeck shutdown");
+                            1
+                        }
+                    };
+                    app.exit(code);
                 });
             }
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::read_frame;
+
+    #[test]
+    fn read_response_uses_little_endian_offset_finished_flag_and_raw_bytes() {
+        let frame = read_frame(0x0102_0304_0506_0708, true, &[0, 0xff, 0xc3]);
+        assert_eq!(&frame[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(frame[8], 1);
+        assert_eq!(&frame[9..], &[0, 0xff, 0xc3]);
+        assert_eq!(read_frame(0, false, &[]), [0; 9]);
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests;

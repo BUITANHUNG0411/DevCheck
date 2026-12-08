@@ -27,7 +27,7 @@ After recovery, one persistence actor task owned by `App` is the only writer of 
 - **Deadline at submission.** The actor collects snapshots on a blocking worker. It checks the drain deadline when it takes a request and again after snapshot collection, immediately before submitting the transaction.
 - **Bounded lifecycle retries.** When the FIFO is full, the session is marked degraded and gets one deferred slot. A session holds its terminal admission slot until the actor takes its deferred write, including after it finishes. This bounds deferred writes to 32 sessions. The actor services those writes in order ahead of the FIFO and reads each session's current state. PTY threads never wait for queue capacity or SQLite. A successful retry clears the degraded marker.
 - **Ownership lease.** Closing or dropping the `App` closes launch admission first. The actor holds `instance.lock` while admitted launches resolve and any starting supervisors pass the spawn path, then closes the queue and drains it before releasing the lease. `App::close` waits for that release.
-- **Rename.** The synchronous `Engine::rename` (used by the current desktop command) queues the write and returns without waiting for SQLite. `App::rename` waits up to two seconds for the commit and reports a failed or timed-out write to its caller; a timeout marks persistence degraded, and the accepted rename may still commit later.
+- **Rename.** The synchronous `Engine::rename` queues the write and returns without waiting for SQLite. The desktop command awaits `App::rename`. `App::rename` waits up to two seconds for the commit and reports a failed or timed-out write to its caller; a timeout marks persistence degraded, and the accepted rename may still commit later.
 
 Process supervision continues during queue saturation and write failures.
 
@@ -35,13 +35,17 @@ Process supervision continues during queue saturation and write failures.
 
 Graceful shutdown closes launch admission without I/O, signals every terminal supervisor to stop before awaiting any of them, then waits within one five-second deadline for pending launch tasks and supervisor cleanup (settling is capped at three seconds). It then queues the final batch behind every request already queued; the batch writes the current state of every resolved session. Shutdown returns `Ok` only if every launch resolved durably, every supervisor exited, every direct child was collected and its scope was stopped, and the final batch was acknowledged before the deadline. The deadline wins when both are ready. Otherwise it returns the degraded-persistence error. The actor stays alive to finish a write it already submitted, but submits no queued request after the first shutdown's deadline; a later shutdown's own final batch is submitted only before that shutdown's deadline. Unfinished records remain available for recovery on restart.
 
-### TASK-010 hand-offs
+### Desktop IPC and Fedora verification (TASK-010)
 
-These desktop changes are outside TASK-009's write scope and are owned by TASK-010:
+The main window has an application permission for the workspace commands. The capability grants no plugin permissions. Native exit awaits the five-second `App::shutdown` phase, then calls `App::close` to reconcile a submitted write and release the workspace lease. A transaction still in flight when shutdown reaches its deadline can delay process exit until SQLite resolves it. A shutdown or reconciliation error produces a nonzero exit status.
 
-- Make the rename IPC asynchronous and await `App::rename`, so the desktop reports the committed outcome.
-- On desktop exit, await `App::shutdown` and the actor's reconciliation of an in-flight write before the process exits.
-- Expose history paging (`App::history_page`) through IPC and the History view.
+Run `python3 tools/devdeck_verify/task-010.py` for the standalone offline gate. It checks the source contracts and runs the desktop Rust tests against the local Cargo registry. The coordinator's standard gate separately runs `npm run build` and `npm test` in `apps/desktop` using the installed dependencies and Playwright browser.
+
+Run `tools/devdeck_verify/task-010-native.sh` on Fedora with an active systemd user manager, an X11 or XWayland display with an EWMH window manager, `xprop`, `tauri-driver`, and `WebKitWebDriver`. The verifier builds the app in a temporary Cargo target with a Vite entry that imports the production terminal API and a Tauri window configuration that adds an `other` window under the app's capabilities. WebDriver drives the typed client in the WebView and checks that the workspace command is denied in `other`. The scenario uses temporary home and XDG data, config, cache, and state directories.
+
+The verifier measures a normal window-manager close and runs a second close with a SQLite write held past the shutdown deadline. It checks contention from another SQLite connection and observes the SQLite worker's wait state and the host's shutdown diagnostic, then checks the committed rename and terminal state at exit. WebDriver session deletion is reserved for cleanup because it can terminate the process directly.
+
+The native host and typed API support history paging and report durable rename failures. The React dialog and History view changes belong to TASK-012.
 
 ## Process scope ownership (TASK-007)
 

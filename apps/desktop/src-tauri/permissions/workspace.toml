@@ -1,0 +1,15 @@
+[[permission]]
+identifier = "allow-workspace"
+description = "Permit the local workspace to use terminal and media commands."
+commands.allow = [
+    "terminal_list",
+    "terminal_create",
+    "terminal_restart",
+    "terminal_rename",
+    "terminal_history",
+    "terminal_stop",
+    "terminal_input",
+    "terminal_resize",
+    "terminal_read",
+    "media_now_playing",
+]

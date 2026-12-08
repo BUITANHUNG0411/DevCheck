@@ -2,5 +2,5 @@
   "identifier": "main",
   "description": "Local DevDeck workspace IPC",
   "windows": ["main"],
-  "permissions": []
+  "permissions": ["allow-workspace"]
 }

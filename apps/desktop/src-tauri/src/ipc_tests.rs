@@ -1,0 +1,223 @@
+use super::{App, Core, finish_shutdown, with_commands};
+use std::{path::PathBuf, process::Command, time::Duration};
+use tauri::{
+    Manager, WebviewWindow, WebviewWindowBuilder,
+    async_runtime::{block_on, spawn},
+    ipc::InvokeBody,
+    test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder},
+    webview::InvokeRequest,
+};
+
+struct Database(PathBuf);
+
+impl Database {
+    fn new() -> Self {
+        let unique = devdeck_terminal::Session::new(
+            "test",
+            devdeck_terminal::Launch::shell("/tmp".into(), "/bin/sh".into()),
+        );
+        let path = std::env::temp_dir().join(format!("devdeck-ipc-{}", unique.id));
+        std::fs::create_dir(&path).unwrap();
+        let database = Self(path);
+        block_on(async { App::open(&database.0).await.unwrap().close().await.unwrap() });
+        database.sql(
+            r#"
+import json
+for index in range(51):
+    id = f'finished-{index:02}'
+    record = dict(id=id, name='original', state='exited', createdAt=index, lastActivity=index,
+                  launch=dict(executable='/bin/sh', args=[], cwd='/tmp', kind='shell'))
+    conn.execute("INSERT INTO terminal_sessions VALUES (?, 'exited', ?, ?, 2)",
+                 (id, index, json.dumps(record)))
+"#,
+        );
+        database
+    }
+
+    fn sql(&self, script: &str) {
+        let output = Command::new("python3")
+            .args(["-c", &format!(
+                "import sqlite3, sys\nconn = sqlite3.connect(sys.argv[1])\n{script}\nconn.commit()"
+            )])
+            .arg(self.0.join("devdeck.sqlite"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn window(&self, app: &tauri::App<MockRuntime>, label: &str) -> WebviewWindow<MockRuntime> {
+        WebviewWindowBuilder::new(app, label, Default::default())
+            .data_directory(self.0.join(label))
+            .build()
+            .unwrap()
+    }
+
+    fn host(&self) -> tauri::App<MockRuntime> {
+        let core = block_on(App::open(&self.0)).unwrap();
+        with_commands(mock_builder())
+            .manage(Core::new(Some(core)))
+            .build(tauri::generate_context!())
+            .unwrap()
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn invoke(
+    window: &WebviewWindow<MockRuntime>,
+    command: &str,
+    json: &str,
+) -> Result<tauri::ipc::InvokeResponseBody, String> {
+    get_ipc_response(
+        window,
+        InvokeRequest {
+            cmd: command.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: InvokeBody::Json(json.parse().unwrap()),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .map_err(|error| error.as_str().unwrap().into())
+}
+
+#[test]
+fn workspace_ipc_is_allowed_only_in_main_and_plugins_are_denied() {
+    let database = Database::new();
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    assert!(invoke(&main, "terminal_list", "{}").is_ok());
+    for (window, command) in [(&other, "terminal_list"), (&main, "plugin:window|close")] {
+        let err = invoke(window, command, "{}").unwrap_err();
+        assert!(err.contains("not allowed"), "{err}");
+    }
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
+
+#[test]
+fn rename_ipc_returns_sqlite_commit_failure_and_keeps_the_old_name() {
+    let database = Database::new();
+    database.sql(
+        r#"
+conn.executescript("""
+CREATE TABLE parent (id INTEGER PRIMARY KEY);
+CREATE TABLE child (parent INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+CREATE TRIGGER reject_rename AFTER UPDATE ON terminal_sessions
+WHEN json_extract(NEW.metadata, '$.name') = 'denied'
+BEGIN INSERT INTO child VALUES (1); END;
+""")
+"#,
+    );
+    let app = database.host();
+    let main = database.window(&app, "main");
+    invoke(
+        &main,
+        "terminal_rename",
+        r#"{"id":"finished-50","name":"saved"}"#,
+    )
+    .unwrap();
+    let error = invoke(
+        &main,
+        "terminal_rename",
+        r#"{"id":"finished-50","name":"denied"}"#,
+    )
+    .unwrap_err();
+    assert!(error.contains("FOREIGN KEY constraint failed"), "{error}");
+    let page: Vec<devdeck_terminal::Session> = invoke(&main, "terminal_history", "{}")
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(page[0].name, "saved");
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
+
+#[test]
+fn history_ipc_returns_fifty_records_then_uses_the_last_record_as_cursor() {
+    let database = Database::new();
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let response = invoke(&main, "terminal_history", r#"{"after":null}"#).unwrap();
+    let page: Vec<devdeck_terminal::Session> = response.clone().deserialize().unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>(),
+        (1..=50)
+            .rev()
+            .map(|index| format!("finished-{index:02}"))
+            .collect::<Vec<_>>()
+    );
+    let json = InvokeBody::Json(response.deserialize().unwrap());
+    let InvokeBody::Json(json) = json else {
+        panic!("Expected JSON history response")
+    };
+    let next: Vec<devdeck_terminal::Session> = invoke(
+        &main,
+        "terminal_history",
+        &format!(r#"{{"after":{}}}"#, json[49]),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].id, "finished-00");
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
+
+#[test]
+fn native_shutdown_waits_for_a_pending_rename_and_releases_ownership() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::thread;
+
+    let database = Database::new();
+    let app = database.host();
+    let mut writer_lock = Command::new("python3")
+        .args(["-c", "import sqlite3, sys\nconn = sqlite3.connect(sys.argv[1])\nconn.execute('BEGIN IMMEDIATE')\nprint('locked', flush=True)\nsys.stdin.read()"])
+        .arg(database.0.join("devdeck.sqlite"))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut ready = String::new();
+    BufReader::new(writer_lock.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "locked");
+    let main = database.window(&app, "main");
+    let handle = app.handle().clone();
+    thread::scope(|threads| {
+        let rename = threads.spawn(move || {
+            invoke(
+                &main,
+                "terminal_rename",
+                r#"{"id":"finished-50","name":"saved during close"}"#,
+            )
+        });
+        thread::sleep(Duration::from_millis(100));
+        let shutdown = spawn(async move { finish_shutdown(&handle.state::<Core>()).await });
+        thread::sleep(Duration::from_millis(100));
+        let waiting = !shutdown.inner().is_finished();
+        drop(writer_lock.stdin.take());
+        assert!(writer_lock.wait().unwrap().success());
+        rename.join().unwrap().unwrap();
+        block_on(shutdown).unwrap().unwrap();
+        assert!(waiting, "Shutdown finished while SQLite was locked");
+    });
+    block_on(async {
+        let reopened = App::open(&database.0).await.unwrap();
+        assert_eq!(
+            reopened.history_page(None).await.unwrap()[0].name,
+            "saved during close"
+        );
+        reopened.close().await.unwrap();
+    });
+}
