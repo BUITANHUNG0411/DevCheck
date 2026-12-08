@@ -8,8 +8,10 @@ rust-version.workspace = true
 anyhow.workspace = true
 devdeck-persistence = { path = "../persistence" }
 devdeck-terminal = { path = "../terminal-engine" }
+serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zbus = "6"
 
 [dev-dependencies]
 tempfile = "3"

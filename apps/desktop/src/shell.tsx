@@ -1,5 +1,6 @@
 import { Bot, Clock3, Folder, LayoutDashboard, Music2, Settings, TerminalSquare } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
+import { desktop, errorMessage, mediaApi, type NowPlaying } from './terminal-api';
 
 export const destinations = {
   Overview: LayoutDashboard,
@@ -98,7 +99,52 @@ function DashboardCard({ title, icon: Icon, children }: {
   </section>;
 }
 
-export function Dashboard({ terminals }: { terminals: ReactNode }) {
+export function useNowPlaying(): { status: NowPlaying | null; error: string } {
+  const [status, setStatus] = useState<NowPlaying | null>(desktop ? null : { kind: 'unavailable' });
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!desktop) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function poll() {
+      try {
+        const next = await mediaApi.nowPlaying();
+        if (cancelled) return;
+        setStatus(next);
+        setError('');
+      } catch (failure) {
+        if (cancelled) return;
+        setError(errorMessage(failure) || 'Unable to read playback state.');
+      }
+      if (!cancelled) timer = setTimeout(() => void poll(), 2000);
+    }
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, []);
+  return { status, error };
+}
+
+export function NowPlayingBody({ status, error }: { status: NowPlaying | null; error: string }) {
+  if (error) return <div role="status">
+    <p className="state-label failed">Error</p>
+    <p className="muted">{error}</p>
+  </div>;
+  if (!status) return <div role="status"><p className="state-label loading">Loading playback state…</p></div>;
+  if (status.kind === 'unavailable') return <div role="status">
+    <p className="state-label unavailable">Unavailable</p>
+    <p className="muted">Requires a desktop media connection.</p>
+  </div>;
+  if (!status.track) return <div role="status"><p className="state-label empty">No active player</p></div>;
+  return <div role="status">
+    <p><strong>{status.track.title || 'Untitled'}</strong></p>
+    <p className="muted">{status.track.artist || 'Unknown artist'} · {status.track.player || 'Unknown player'} · {status.track.state}</p>
+  </div>;
+}
+
+export function Dashboard({ terminals, nowPlaying }: { terminals: ReactNode; nowPlaying: ReactNode }) {
   return <div className="dashboard">
     <DashboardCard title="Active terminals" icon={TerminalSquare}>{terminals}</DashboardCard>
     <DashboardCard title="Recent projects" icon={Folder}>
@@ -109,9 +155,6 @@ export function Dashboard({ terminals }: { terminals: ReactNode }) {
       <p className="state-label unavailable">Unavailable</p>
       <p className="muted">Requires focus tracking.</p>
     </DashboardCard>
-    <DashboardCard title="Now playing" icon={Music2}>
-      <p className="state-label unavailable">Unavailable</p>
-      <p className="muted">Requires a desktop media connection.</p>
-    </DashboardCard>
+    <DashboardCard title="Now playing" icon={Music2}>{nowPlaying}</DashboardCard>
   </div>;
 }

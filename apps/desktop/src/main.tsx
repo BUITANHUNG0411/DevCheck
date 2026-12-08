@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { desktop, errorMessage, finished, terminalApi, type Session } from './terminal-api';
 import { TerminalView } from './TerminalView';
-import { Appearance, Dashboard, destinations, UnavailableView, useTheme, type Destination } from './shell';
+import { Appearance, Dashboard, destinations, NowPlayingBody, UnavailableView, useNowPlaying, useTheme, type Destination } from './shell';
 import './styles.css';
 
 type Dialog = 'create' | 'rename' | 'stop';
@@ -14,6 +14,7 @@ function App() {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(false);
   const theme = useTheme();
+  const media = useNowPlaying();
   const terminalPage = page === 'Overview' || page === 'Terminal';
   const [listStatus, setListStatus] = useState<ListStatus>({ kind: desktop ? 'loading' : 'unavailable' });
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -176,7 +177,7 @@ function App() {
           <h1 id="page-heading" ref={headingRef} tabIndex={-1}>{page}</h1>
           {terminalPage && <button className="primary" disabled={!desktop || busy} onClick={() => startDialog('create')}><Plus size={18} /> New terminal</button>}
         </section>
-        {page === 'Overview' && <Dashboard terminals={terminalStatus} />}
+        {page === 'Overview' && <Dashboard terminals={terminalStatus} nowPlaying={<NowPlayingBody {...media} />} />}
         {page === 'Terminal' && <div className="panel">{terminalStatus}</div>}
         {page === 'Settings' && <Appearance {...theme} />}
         {(page === 'Projects' || page === 'Focus' || page === 'Agents') && <UnavailableView page={page} />}

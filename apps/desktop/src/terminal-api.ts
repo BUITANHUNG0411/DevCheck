@@ -39,4 +39,14 @@ export const terminalApi = {
   },
 };
 
+export type NowPlaying =
+  | { kind: 'unavailable' }
+  | { kind: 'ready'; track: { player: string; title: string; artist: string; state: 'playing' | 'paused' | 'stopped' } | null };
+
+export const mediaApi = {
+  nowPlaying: () => desktop
+    ? invoke<NowPlaying>('media_now_playing')
+    : Promise.resolve<NowPlaying>({ kind: 'unavailable' }),
+};
+
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);

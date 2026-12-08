@@ -2,7 +2,7 @@
 
 TASK-011 adds Overview, Terminal, Projects, Focus, Agents, and Settings. Overview and Terminal share the existing session list and terminal view. Navigating away hides the active terminal while preserving its selection and output. Tab and Enter operate shell navigation. The skip link and view changes focus the destination heading. Ctrl+F6 returns focus from xterm input to the terminal toolbar.
 
-Settings stores the selected appearance in WebView local storage as `devdeck.theme`. System follows the OS color scheme. The terminal console uses its own dark palette and follows the OS reduced-motion preference for cursor blinking. The Overview uses terminal list results for its live count and distinguishes loading, an empty list, and list errors. Browser preview shows the terminal service as unavailable. Projects, Focus, Agents, and Now playing show unavailable states until their integrations are implemented.
+Settings stores the selected appearance in WebView local storage as `devdeck.theme`. System follows the OS color scheme. The terminal console uses its own dark palette and follows the OS reduced-motion preference for cursor blinking. The Overview uses terminal list results for its live count and distinguishes loading, an empty list, and list errors. Browser preview shows the terminal service as unavailable. Projects, Focus, and Agents show unavailable states until their integrations are implemented. Now playing reads MPRIS through the Rust backend (see [now-playing.md](now-playing.md)) and shows unavailable in browser preview.
 
 ## Verification
 

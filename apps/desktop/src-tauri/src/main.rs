@@ -18,6 +18,11 @@ fn terminal_list(app: State<'_, App>) -> Vec<Session> {
 }
 
 #[tauri::command]
+fn media_now_playing(app: State<'_, App>) -> devdeck_core::media::NowPlaying {
+    app.now_playing()
+}
+
+#[tauri::command]
 async fn terminal_create(
     app: State<'_, App>,
     name: String,
@@ -107,7 +112,8 @@ fn main() {
             terminal_stop,
             terminal_input,
             terminal_resize,
-            terminal_read
+            terminal_read,
+            media_now_playing
         ])
         .build(tauri::generate_context!());
     let application = match application {

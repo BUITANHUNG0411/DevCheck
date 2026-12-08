@@ -128,6 +128,7 @@ test('terminal status progresses from loading to empty, error, and recovery', as
       __TAURI_INTERNALS__: {
         invoke: async (command: string, args: unknown) => {
           if (command === 'terminal_resize') return;
+          if (command === 'media_now_playing') return { kind: 'ready', track: null };
           if (command === 'terminal_read') {
             // Frame: u64 LE offset, finished flag, then bytes. Output is served once at offset 0.
             const requested = (args as { offset: number }).offset;

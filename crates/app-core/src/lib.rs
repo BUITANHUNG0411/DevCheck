@@ -1,3 +1,5 @@
+pub mod media;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use devdeck_persistence::Store;
 use devdeck_terminal::{Engine, Launch, LifecycleQueue, Session};
@@ -30,6 +32,8 @@ pub struct App {
     /// Holds the ownership lease through launch resolution and the last write.
     persistence: actor::Handle,
     admission: Arc<watch::Sender<Admission>>,
+    /// `None` for an App assembled without a media monitor (tests).
+    media: Option<media::Monitor>,
 }
 
 /// Launch admission. `pending` counts launch tasks that have not resolved yet;
@@ -59,6 +63,12 @@ impl Drop for App {
 
 impl App {
     pub async fn open(data: &Path) -> Result<Self> {
+        Self::open_with_media(data, media::Monitor::start()).await
+    }
+
+    /// Opens with a caller-supplied media monitor, such as one bound to a private bus.
+    #[doc(hidden)]
+    pub async fn open_with_media(data: &Path, media: media::Monitor) -> Result<Self> {
         std::fs::create_dir_all(data).context("Create DevDeck data directory")?;
         let ownership = OpenOptions::new()
             .read(true)
@@ -71,7 +81,9 @@ impl App {
             .context("DevDeck already owns this data directory")?;
         let store = Store::open(&data.join("devdeck.sqlite")).await?;
         let (engine, changes) = Engine::new(store.recover().await?);
-        Ok(Self::assemble(store, Arc::new(engine), changes, ownership))
+        let mut app = Self::assemble(store, Arc::new(engine), changes, ownership);
+        app.media = Some(media);
+        Ok(app)
     }
 
     fn assemble(
@@ -87,11 +99,18 @@ impl App {
             engine,
             store,
             admission,
+            media: None,
         }
     }
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    pub fn now_playing(&self) -> media::NowPlaying {
+        self.media
+            .as_ref()
+            .map_or_else(media::NowPlaying::default, media::Monitor::current)
     }
 
     /// Closes launch admission and releases the data directory after launches resolve
@@ -152,6 +171,9 @@ impl App {
     async fn shutdown_before(&self, deadline: Instant) -> Result<()> {
         // No I/O before every live session has been told to stop.
         self.close_admission();
+        if let Some(media) = &self.media {
+            media.stop();
+        }
         self.persistence.set_drain_deadline(deadline);
         self.engine.request_shutdown();
         let mut admission = self.admission.subscribe();
