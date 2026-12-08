@@ -136,7 +136,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-014 | Git inspection | TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-015 | Environment and builds | TASK-012, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-016 | Focus and statistics | TASK-011, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-017 | Now playing | TASK-011 | TODO | Codex | Independent review requires repair: Outcome   TASK-017 needs repair before acceptance. The candidate covers multiple sources, reconnect, bus loss, and metadata sanitization, and records a Fedora run that observed two distinct Elisa tracks. Two findings remain.  1. High   Both absent-bus fixtures mutate `DBUS_SESSION_BUS_ADDRESS` |
+| TASK-017 | Now playing | TASK-011 | TODO | Codex | Independent review requires repair: 1. **Outcome**   TASK-017 needs repair. The private-bus tests cover multiple sources, reconnect, an absent bus, and sanitized metadata. The Fedora notes record two distinct Elisa track snapshots and a successful native Cargo check. Two selection defects remain.  2. **Changes**   None. This was |
 | TASK-018 | Interactive AI CLIs | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-019 | Development AGY canary | HARNESS-004 | DONE | Codex | Candidate checks and fresh review passed; evidence task-019-1-c18e8d25; integrated 6dad03580b17; TASK-019 validation exited zero |
 | TASK-020 | Shipped headless runner | TASK-010, TASK-013 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
