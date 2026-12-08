@@ -19,3 +19,5 @@ Rules for this list:
 | A5 | Clipboard: copy of the selection and paste into the terminal go through the input path with the 64 KiB per-call bound; paste larger than the bound is rejected or split explicitly, never silently truncated. |
 | A6 | Native restart (BL-004): restarting an ended session from the UI creates a new session ID through the native command and shows it in the workspace (native script on host). |
 | A7 | Keyboard: panes, the session list and dialogs are reachable and operable by keyboard with accessible labels. |
+| A8 | Rename dialog (BL-001, UI half): the dialog waits for the durable rename result and shows a commit failure instead of closing as success. |
+| A9 | History view (BL-003, UI half): it lists completed history through the paged IPC (50 per page) and loads further pages on request. |
