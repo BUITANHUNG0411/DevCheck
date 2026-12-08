@@ -1,4 +1,5 @@
 """Trusted build commands used by the development coordinator."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -106,9 +107,21 @@ def run_host_check(repo, command, *, rust=None):
                                       unit=f"devdeck-attempt-{uuid.uuid4().hex}", scratch=repo)
         result = (stdout + stderr).decode(errors="replace")
         if code:
-            lines = [line for line in result.splitlines()
-                     if re.search(r"error|fail|No tests|could not|not found|doesn.t exist", line, re.I)]
-            raise ValueError(f"Independent check exit {code}: {' '.join((lines or result.splitlines())[-8:])[:850]}")
+            raw = f"$ {' '.join(command)}\nexit {code}\n--- stdout\n".encode() + stdout + b"\n--- stderr\n" + stderr
+            streams = stdout.decode(errors="replace").splitlines() + stderr.decode(errors="replace").splitlines()
+            # Match diagnostic markers at line start, never words inside source or test text.
+            lines = [line for line in streams
+                     if re.match(r"\s*(?:(?i:error)(?:\[\w+\])?:|Diff in |test .+ \.\.\. FAILED|thread '.+' panicked|"
+                                 r"---- .+ ----|failures:|No tests|.*: (?:command )?not found)", line)]
+            message = (f"Independent check exit {code} ({command[-1][:120]}): "
+                       f"{' | '.join(lines[-8:])[:850] or 'no diagnostic marker matched; see raw log'}")
+            # Name the raw log after the stable message so repeated failures keep an identical note.
+            log = gate_root / f"failed-{hashlib.sha256(message.encode()).hexdigest()[:16]}.log"
+            try:
+                log.write_bytes(raw)
+            except OSError:
+                pass  # The gate failure stays authoritative; the note must not depend on log I/O.
+            raise ValueError(f"{message} [raw log {log.name}]")
         return result
 
 

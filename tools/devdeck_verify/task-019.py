@@ -19,7 +19,8 @@ def verify_fallback():
     check = Mock(side_effect=AssertionError("The offline dispatch check cannot run a worker gate"))
 
     def intercept_attempt(root, directory, db, selected, verify, scopes, provider):
-        if selected != task or provider is not coordinator.exec_codex:
+        if (selected != task or provider is not coordinator.dispatch
+                or coordinator.ROLE_ALLOWLIST != {"edit": ("codex",), "review": ("codex",)}):
             raise AssertionError("The development scheduler did not dispatch the task to Codex")
         coordinator.transition(db, selected.id, "DONE", "Synthetic dispatch observed")
 

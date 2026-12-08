@@ -4,6 +4,7 @@ import shutil
 from unittest.mock import Mock, patch
 from pathlib import Path
 import json
+import subprocess
 
 from tools.devdeck_harness import coordinator as h
 from tools.devdeck_harness import gates
@@ -11,9 +12,6 @@ from tools.devdeck_harness import gates
 
 class SchedulerTest(unittest.TestCase):
     def setUp(self):
-        h._CODEX_COOLDOWN_UNTIL = 0.0
-        h._AGY_COOLDOWN_UNTIL = 0.0
-        h._AGY_COOLDOWN_REASON = None
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -283,61 +281,6 @@ class SchedulerTest(unittest.TestCase):
         self.assertFalse((desktop / "node_modules").exists())
         self.assertFalse((desktop / "generated.txt").exists())
 
-    def test_extract_opencode_report_reads_text_events(self):
-        stream = "\n".join([
-            json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
-            json.dumps({"type": "text", "part": {"type": "text", "text": 'Example {"decision":"blocked","summary":"ignore"}\n{"decision":"implemented","summary":"ok"}'}}),
-            json.dumps({"type": "step_finish", "part": {"type": "step-finish"}}),
-        ]).encode()
-        self.assertEqual(h.extract_opencode_report(stream), {"decision": "implemented", "summary": "ok"})
-
-    def test_reviewer_uses_opencode_on_codex_quota_or_auth(self):
-        for kind in ("quota", "auth"):
-            h._CODEX_COOLDOWN_UNTIL = 0.0
-            err = ValueError(f'Codex did not produce a completed report: {{"classification": "{kind}"}}')
-            with patch.object(h, "exec_codex", side_effect=err), \
-                 patch.object(h, "_agy_available", return_value=False), \
-                 patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": kind}, {"provider": "opencode"})) as oc, \
-                 patch.object(h, "_opencode_available", return_value=True):
-                report, facts = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
-                self.assertEqual(report["summary"], kind)
-                self.assertEqual(facts["provider"], "opencode")
-                oc.assert_called_once()
-        # Cooldown skips dead Codex on immediate next call after auth/quota
-        with patch.object(h, "exec_codex", side_effect=AssertionError("cooldown should skip codex")), \
-             patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": "cooled"}, {"provider": "opencode"})), \
-             patch.object(h, "_opencode_available", return_value=True):
-            report, _ = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
-            self.assertEqual(report["summary"], "cooled")
-        h._CODEX_COOLDOWN_UNTIL = 0.0
-        other_error = ValueError('Codex did not produce a completed report: {"classification": "sandbox"}')
-        with patch.object(h, "exec_codex", side_effect=other_error), \
-             patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h, "exec_opencode") as oc:
-            with self.assertRaises(ValueError):
-                h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
-            oc.assert_not_called()
-
-    def test_denied_headless_tool_pauses_before_another_dispatch(self):
-        graph = {"TASK-001": self.graph["TASK-001"]}
-        envelope = json.dumps({"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command"}]})
-        with patch.object(h, "head", return_value="a" * 40), patch.object(h, "clone"), \
-             patch.object(h.shutil, "which", return_value="/agy"), \
-             patch.object(h, "invoke", return_value=(0, envelope.encode(), b"")) as invoke:
-            result = h.drive(self.root, self.root, self.db, graph, Mock(), scope=lambda _: (),
-                             provider=h.exec_agy, project=lambda *_: None)
-        self.assertEqual(result, "STOPPED")
-        self.assertTrue((self.root / "stop").exists())
-        self.assertEqual(h.state(self.db, "TASK-001")["status"], "INTERRUPTED")
-        invoke.assert_called_once()
-
-    def test_codex_reviewer_model(self):
-        with patch.object(h.shutil, "which", return_value="/bin/sh"):
-            args = h.codex_args(self.root, "review")
-        self.assertEqual(args[args.index("-m") + 1], "gpt-6-sol")
-        self.assertIn(('-c', 'model_reasoning_effort="xhigh"'), list(zip(args, args[1:])))
-
     def test_attempt_budget_and_terminal_scope(self):
         self.assertEqual(h.ATTEMPTS, 6)
         self.assertIn("apps/desktop/tests/", h.task_scope("TASK-008"))
@@ -371,179 +314,11 @@ class SchedulerTest(unittest.TestCase):
                            Mock(), ("allowed/",), provider)
         self.assertEqual(seen, ["repaired\n"])
 
-    def test_exec_agy_uses_headless_sandbox_and_validates_report(self):
-        schema = self.root / "schema.json"
-        schema.write_text(json.dumps(h.SCHEMA))
-        with patch.object(h.shutil, "which", return_value="/agy"), \
-             patch.object(h, "invoke", return_value=(0, json.dumps({"status": "SUCCESS", "response": '{"decision":"implemented","summary":"ok"}'}).encode(), b"")) as invoke:
-            report, facts = h.exec_agy(self.root, "do work", "edit", schema, self.root / "out", "unit", ("safe/",))
-        cmd = invoke.call_args.args[0]
-        self.assertIn("--sandbox", cmd)
-        self.assertIn("--model", cmd)
-        self.assertIn("gemini-4-hydrogen-xhigh", cmd)
-        self.assertNotIn("--effort", cmd)
-        self.assertIn("--dangerously-skip-permissions", cmd)
-        self.assertEqual(cmd[-2], "-p")
-        self.assertIn("Do not invoke Bash", cmd[-1])
-        self.assertTrue(cmd[-1].endswith("do work"))
-        self.assertEqual(invoke.call_args.kwargs["cwd"], self.root)
-        self.assertEqual(invoke.call_args.kwargs["scopes"], ("safe/",))
-        self.assertEqual(report["decision"], "implemented")
-        self.assertEqual(facts["provider"], "agy")
-
-    def test_agy_quota_falls_back_then_probe_controls_next_worker(self):
-        with patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "quota"}')), \
-             patch.object(h, "exec_opencode", return_value=({"decision":"implemented","summary":"done"}, {"provider":"opencode"})) as oc, \
-             patch.object(h, "probe_agy", return_value=True) as probe:
-            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-            self.assertEqual(report["decision"], "implemented")
-            self.assertEqual(facts["fallback_from"], "agy")
-            probe.assert_called_once()
-            with patch.object(h, "exec_agy", return_value=({"decision":"implemented","summary":"agy"}, {"provider":"agy"})) as agy:
-                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-                agy.assert_called_once()
-        h._AGY_COOLDOWN_UNTIL = 0.0
-
-    def test_double_quota_uses_codex_luna_only_for_edit(self):
-        quota = ValueError('Provider failed: {"classification": "quota"}')
-        with patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_agy", side_effect=quota), \
-             patch.object(h, "exec_opencode", side_effect=quota), \
-             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "done"}, {"provider": "codex"})) as codex, \
-             patch.object(h, "probe_agy", return_value=False):
-            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA,
-                                                 self.root / "r", "unit", ("safe/",))
-        self.assertEqual(report["decision"], "implemented")
-        self.assertEqual(facts["fallback_from"], "agy,opencode")
-        self.assertEqual(codex.call_args.args[2], "edit")
-        self.assertEqual(codex.call_args.args[6], ("safe/",))
-        self.assertEqual(codex.call_args.kwargs, {"model": "gpt-6-luna", "effort": "medium"})
-        with patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_agy") as agy, \
-             patch.object(h, "exec_opencode", side_effect=quota), \
-             patch.object(h, "probe_agy", return_value=False), \
-             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "again"}, {"provider": "codex"})) as codex:
-            h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-            agy.assert_not_called()
-            self.assertEqual(codex.call_args.kwargs["model"], "gpt-6-luna")
-
-    def test_generic_opencode_failure_does_not_use_codex_luna(self):
-        with patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "quota"}')), \
-             patch.object(h, "exec_opencode", side_effect=ValueError('OpenCode failed {"classification": "provider"}')), \
-             patch.object(h, "exec_codex") as codex:
-            with self.assertRaisesRegex(ValueError, "provider"):
-                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-            codex.assert_not_called()
-
-    def test_confirmed_opencode_quota_skips_unstartable_worker(self):
-        with patch.dict("os.environ", {"DEVDECK_OPENCODE_QUOTA_CONFIRMED": "1"}), \
-             patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "quota"}')), \
-             patch.object(h, "exec_opencode") as opencode, \
-             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "done"}, {"provider": "codex"})) as codex, \
-             patch.object(h, "probe_agy", return_value=False):
-            _, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA,
-                                            self.root / "r", "unit", ("safe/",))
-        opencode.assert_not_called()
-        self.assertEqual(facts["fallback_from"], "agy,opencode-confirmed-quota")
-        self.assertEqual(codex.call_args.kwargs, {"model": "gpt-6-luna", "effort": "medium"})
-
-    def test_opencode_balance_error_is_classified_before_truncation(self):
-        provider = json.dumps({"code": "insufficient_balance", "message": "x" * 400})
-        event = json.dumps({"type": "error", "error": {"data": {"message": provider}}}).encode()
-        with patch.object(h, "invoke", return_value=(1, event, b"")) as invoke:
-            with self.assertRaisesRegex(ValueError, '"classification": "quota"'):
-                h.exec_opencode(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-        command = invoke.call_args.args[0]
-        self.assertIn("/usr/bin/taskset", command)
-        self.assertLessEqual(len(command[command.index("-c") + 1].split(",")), 4)
-
-    def test_generic_opencode_output_cannot_claim_quota(self):
-        event = json.dumps({"type": "text", "part": {"text": "A tool mentioned quota then failed"}}).encode()
-        with patch.object(h, "invoke", return_value=(1, event, b"")):
-            with self.assertRaises(ValueError) as failure:
-                h.exec_opencode(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-        self.assertNotIn('"classification": "quota"', str(failure.exception))
-
-    def test_both_coding_providers_unavailable_is_reported(self):
-        with patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=False), \
-             patch.object(h, "exec_agy", side_effect=ValueError('AGY failed {"classification": "network"}')):
-            with self.assertRaisesRegex(ValueError, "Both coding providers unavailable"):
-                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-
-    def test_missing_workers_do_not_dispatch_unqualified_codex_edit(self):
-        with patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h, "_opencode_available", return_value=False), \
-             patch.object(h, "exec_codex") as codex:
-            with self.assertRaisesRegex(ValueError, "No authorized coding provider"):
-                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-            codex.assert_not_called()
-
-    def test_direct_codex_requires_both_confirmed_quotas(self):
-        with patch.dict("os.environ", {"DEVDECK_IMPLEMENTER": "codex",
-                                     "DEVDECK_AGY_QUOTA_CONFIRMED": "1",
-                                     "DEVDECK_OPENCODE_QUOTA_CONFIRMED": "1"}), \
-             patch.object(h, "exec_codex", return_value=({"decision": "implemented", "summary": "ok"}, {})) as codex:
-            h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-            self.assertEqual(codex.call_args.kwargs, {"model": "gpt-6-luna", "effort": "medium"})
-        with patch.dict("os.environ", {"DEVDECK_IMPLEMENTER": "codex",
-                                     "DEVDECK_AGY_QUOTA_CONFIRMED": "1",
-                                     "DEVDECK_OPENCODE_QUOTA_CONFIRMED": "0"}), \
-             patch.object(h, "exec_codex") as codex:
-            with self.assertRaisesRegex(ValueError, "both confirmed quotas"):
-                h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r", "unit")
-            codex.assert_not_called()
-
-    def test_agy_cannot_replace_independent_reviewer(self):
-        with self.assertRaisesRegex(ValueError, "reserved for implementation"):
-            h.exec_agy(self.root, "review", "review", h.SCHEMA, self.root / "r", "unit")
-
-    def test_reviewer_quota_uses_fresh_read_only_opencode_invocation(self):
-        err = ValueError('Codex did not produce a completed report: {"classification": "auth"}')
-        with patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_codex", side_effect=err), \
-             patch.object(h, "exec_opencode", return_value=({"decision":"accept","summary":"reviewed"}, {"provider":"opencode"})) as oc:
-            report, facts = h.exec_with_fallback(self.root, "read only", "review", h.SCHEMA,
-                                                 self.root / "r", "unit")
-        self.assertEqual(report["decision"], "accept")
-        self.assertEqual(facts["provider"], "opencode")
-        self.assertEqual(oc.call_args.args[2], "review")
-
-    def test_both_reviewers_quota_preserves_candidate(self):
-        quota = ValueError('Provider failed: {"classification": "quota"}')
-        with patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_codex", side_effect=quota), \
-             patch.object(h, "exec_opencode", side_effect=quota):
-            with self.assertRaises(h.ReviewUnavailable):
-                h.exec_with_fallback(self.root, "review", "review", h.SCHEMA,
-                                     self.root / "r", "unit")
-
-    def test_generic_codex_review_error_does_not_fallback(self):
-        err = ValueError('Codex did not produce a completed report: {"classification": "provider"}')
-        with patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_codex", side_effect=err), \
-             patch.object(h, "exec_opencode") as oc:
-            with self.assertRaises(ValueError):
-                h.exec_with_fallback(self.root, "read only", "review", h.SCHEMA,
-                                     self.root / "r", "unit")
-            oc.assert_not_called()
-
     def test_premature_environment_block_is_retried_before_blocking(self):
         graph = {"TASK-001": self.graph["TASK-001"]}
         provider = Mock(side_effect=[
-            ({"decision": "blocked", "summary": "cargo/rustc absent in checkout"}, {"provider": "opencode"}),
-            ({"decision": "blocked", "summary": "missing hardware device"}, {"provider": "opencode"}),
+            ({"decision": "blocked", "summary": "cargo/rustc absent in checkout"}, {"provider": "codex"}),
+            ({"decision": "blocked", "summary": "missing hardware device"}, {"provider": "codex"}),
         ])
         with patch.object(h, "head", return_value="a" * 40), \
              patch.object(h, "clone"):
@@ -563,35 +338,292 @@ class SchedulerTest(unittest.TestCase):
     def test_terminal_ui_change_has_frontend_gate(self):
         self.assertIn(8, gates.FRONTEND)
 
-    def test_service_stop_accepts_opencode_units_and_missing_codex_falls_back(self):
-        self.addCleanup(setattr, h, "_CODEX_COOLDOWN_UNTIL", 0.0)
-        with patch.object(h.subprocess, "run") as run_mock:
-            u = "devdeck-attempt-" + "a" * 32
-            for suffix in ("", "-oc", "-review", "-review-oc"):
-                h.service_stop(u + suffix)
-            self.assertEqual(run_mock.call_count, 4)
-        h._CODEX_COOLDOWN_UNTIL = 0.0
+    def test_select_provider_raises_for_unknown_mode(self):
+        for bad_mode in ("", "implement", "opencode", "admin", None, 123, []):
+            with self.assertRaises(ValueError):
+                h.select_provider(bad_mode)
+            with self.assertRaises(ValueError):
+                h.dispatch(self.root, "p", bad_mode, h.SCHEMA, self.root / "r", "unit")
+
+    def test_undeclared_provider_pair_is_denied(self):
+        self.assertEqual(h.ROLE_ALLOWLIST, {"edit": ("codex",), "review": ("codex",)})
+        for mode in ("edit", "review"):
+            self.assertEqual(h.select_provider(mode), "codex")
+            for provider in ("agy", "opencode", "claude", "haiku", ""):
+                with self.assertRaises(ValueError):
+                    h.select_provider(mode, provider)
+        for removed in ("exec_agy", "exec_opencode", "probe_agy", "exec_with_fallback"):
+            self.assertFalse(hasattr(h, removed), removed)
+
+    def test_codex_model_routing_per_role(self):
+        with patch.object(h.shutil, "which", return_value="/bin/sh"):
+            edit = h.codex_args(self.root, "edit", ("safe/",))
+            review = h.codex_args(self.root, "review")
+        pairs = lambda args: list(zip(args, args[1:]))
+        self.assertEqual(edit[edit.index("-m") + 1], "gpt-6-luna")
+        self.assertEqual(review[review.index("-m") + 1], "gpt-6.2-sol")
+        for args in (edit, review):
+            self.assertIn(("-c", 'model_reasoning_effort="medium"'), pairs(args))
+        self.assertTrue(any('"write"' in a for a in edit))
+        self.assertFalse(any('"write"' in a for a in review))
+
+    def test_dispatch_review_quota_auth_or_missing_binary_is_review_unavailable(self):
+        for kind in ("quota", "auth"):
+            err = ValueError(f'Codex did not produce a completed report: {{"classification": "{kind}"}}')
+            with patch.object(h, "exec_codex", side_effect=err):
+                with self.assertRaises(h.ReviewUnavailable):
+                    h.dispatch(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
         with patch.object(h, "exec_codex", side_effect=FileNotFoundError("codex")), \
-             patch.object(h, "_agy_available", return_value=False), \
-             patch.object(h.shutil, "which", return_value=None), \
-             patch.object(h, "exec_opencode", return_value=({"decision": "accept", "summary": "oc"}, {"provider": "opencode"})) as oc, \
-             patch.object(h, "_opencode_available", return_value=True):
-            report, _ = h.exec_with_fallback(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
-            self.assertEqual(report["summary"], "oc")
-            oc.assert_called_once()
+             patch.object(h.shutil, "which", return_value=None):
+            with self.assertRaises(h.ReviewUnavailable):
+                h.dispatch(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit")
 
+    def test_dispatch_review_is_read_only(self):
+        with patch.object(h, "exec_codex", return_value=({"decision": "accept", "summary": "ok"}, {})) as codex:
+            h.dispatch(self.root, "p", "review", h.SCHEMA, self.root / "r.json", "unit", ("crates/",))
+        self.assertEqual(codex.call_args.args[6], ())
 
-    def test_agy_permission_denied_falls_back_to_opencode(self):
-        self.addCleanup(setattr, h, "_AGY_COOLDOWN_UNTIL", 0.0)
-        h._AGY_COOLDOWN_UNTIL = 0.0
-        with patch.object(h, "_agy_available", return_value=True), \
-             patch.object(h, "_opencode_available", return_value=True), \
-             patch.object(h, "exec_agy", side_effect=h.WorkerPermissionDenied("denied")), \
-             patch.object(h, "exec_opencode", return_value=({"decision": "implemented", "summary": "oc"}, {"provider": "opencode"})) as oc:
-            report, facts = h.exec_with_fallback(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit")
-            self.assertEqual(report["summary"], "oc")
-            self.assertEqual(facts["fallback_from"], "agy")
-            oc.assert_called_once()
+    def test_dispatch_edit_never_switches_provider(self):
+        for kind in ("network", "schema", "provider", "sandbox"):
+            err = ValueError(f'Codex did not produce a completed report: {{"classification": "{kind}"}}')
+            with patch.object(h, "exec_codex", side_effect=err) as codex:
+                with self.assertRaises(ValueError) as caught:
+                    h.dispatch(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit", ("safe/",))
+                self.assertNotIsInstance(caught.exception, h.ProviderUnavailable)
+                codex.assert_called_once()
+        err = ValueError('Codex did not produce a completed report: {"classification": "quota"}')
+        with patch.object(h, "exec_codex", side_effect=err) as codex:
+            with self.assertRaises(h.ProviderUnavailable) as caught:
+                h.dispatch(self.root, "p", "edit", h.SCHEMA, self.root / "r.json", "unit", ("safe/",))
+            self.assertNotIsInstance(caught.exception, h.ReviewUnavailable)
+            codex.assert_called_once()
+
+    def test_codex_edit_quota_stops_runner_and_refunds_attempt(self):
+        graph = {"TASK-001": self.graph["TASK-001"], "TASK-003": self.graph["TASK-003"]}
+        provider = Mock(side_effect=h.ProviderUnavailable("Codex unavailable for edit: quota"))
+        with patch.object(h, "head", return_value="a" * 40), patch.object(h, "clone"), \
+             patch.object(h, "preserve_interrupted_edit", return_value=None):
+            result = h.drive(self.root, self.root, self.db, graph, Mock(), scope=lambda _: (),
+                             provider=provider, project=lambda *_: None)
+        self.assertEqual(result, "STOPPED")
+        self.assertTrue((self.root / "stop").exists())
+        provider.assert_called_once()
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("TODO", 0))
+        self.assertEqual(h.state(self.db, "TASK-003")["status"], "TODO")
+
+    def test_codex_quota_words_in_command_output_do_not_classify_failure(self):
+        schema = self.root / "schema.json"
+        schema.write_text(json.dumps(h.SCHEMA))
+        noisy = (b'{"type":"thread.started","thread_id":"t"}\n'
+                 b'{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"quota usage limit unauthorized"}}\n'
+                 b'{"type":"turn.failed","error":{"message":"stream disconnected: connection reset"}}\n')
+        with patch.object(h.shutil, "which", return_value="/bin/sh"), \
+             patch.object(h, "invoke", return_value=(1, noisy, b"")):
+            with self.assertRaises(ValueError) as caught:
+                h.exec_codex(self.root, "p", "edit", schema, self.root / "o.json", "unit", ("safe/",))
+        self.assertIn('"classification": "provider"', str(caught.exception))
+        final = noisy.replace(b"stream disconnected: connection reset", b"You've hit your usage limit")
+        with patch.object(h.shutil, "which", return_value="/bin/sh"), \
+             patch.object(h, "invoke", return_value=(1, final, b"")):
+            (self.root / "o.json").unlink(missing_ok=True)
+            with self.assertRaises(ValueError) as caught:
+                h.exec_codex(self.root, "p", "edit", schema, self.root / "o.json", "unit", ("safe/",))
+        self.assertIn('"classification": "quota"', str(caught.exception))
+        earlier = final.replace(b'{"type":"turn.failed"', b'{"type":"error","message":"usage limit"}\n{"type":"turn.failed"', 1)
+        earlier = earlier.replace(b"You've hit your usage limit", b"connection reset")
+        with patch.object(h.shutil, "which", return_value="/bin/sh"), \
+             patch.object(h, "invoke", return_value=(1, earlier, b"")):
+            (self.root / "o.json").unlink(missing_ok=True)
+            with self.assertRaises(ValueError) as caught:
+                h.exec_codex(self.root, "p", "edit", schema, self.root / "o.json", "unit", ("safe/",))
+        self.assertIn('"classification": "provider"', str(caught.exception))
+
+    def test_refunding_transition_is_atomic(self):
+        h.transition(self.db, "TASK-001", "IN_PROGRESS", "start")
+        self.db.execute("CREATE TRIGGER fail_event BEFORE INSERT ON events WHEN NEW.status='TODO' "
+                        "BEGIN SELECT RAISE(ABORT, 'crash'); END")
+        with self.assertRaises(Exception):
+            h.transition(self.db, "TASK-001", "TODO", "stopped", refund=True)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("IN_PROGRESS", 1))
+        self.db.execute("DROP TRIGGER fail_event")
+        h.transition(self.db, "TASK-001", "TODO", "stopped", refund=True)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("TODO", 0))
+
+    def test_service_stop_rejects_unknown_unit_names(self):
+        with patch.object(h.subprocess, "run") as run:
+            for name in ("devdeck-attempt-" + "a" * 32 + "-oc", "other", "devdeck-attempt-x"):
+                h.service_stop(name)
+            run.assert_not_called()
+            h.service_stop("devdeck-attempt-" + "a" * 32 + "-review")
+            run.assert_called_once()
+
+    def test_requeue_twice_is_rejected_without_state_change(self):
+        h.transition(self.db, "TASK-001", "BLOCKED", "evidence")
+        with self.db:
+            self.db.execute("UPDATE tasks SET attempts=4 WHERE id='TASK-001'")
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        before = [tuple(r) for r in self.db.execute("SELECT * FROM tasks ORDER BY id")]
+        events = self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        with self.assertRaises(ValueError):
+            h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT * FROM tasks ORDER BY id")], before)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], events)
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 4)
+
+    def test_host_check_failure_keeps_raw_log_and_rustfmt_diff(self):
+        out = (b"Diff in /w/crates/persistence/tests/recovery.rs:12:\n"
+               b"-    let path = root.path().join(\"write-failure.sqlite\");\n")
+        with patch.object(gates, "invoke", return_value=(1, out, b"")), \
+             patch.object(gates.Path, "home", return_value=self.root):
+            with self.assertRaises(ValueError) as caught:
+                gates.run_host_check(self.root, ["/bin/sh", "-ec", "cargo fmt --all -- --check"])
+        message = str(caught.exception)
+        self.assertIn("exit 1", message)
+        self.assertIn("cargo fmt --all -- --check", message)
+        self.assertIn("Diff in /w/crates/persistence/tests/recovery.rs", message)
+        self.assertNotIn("write-failure.sqlite", message)
+        logs = list((self.root / ".local/state/devdeck/host-gates").glob("failed-*.log"))
+        self.assertEqual(len(logs), 1)
+        with patch.object(gates, "invoke", return_value=(1, out, b"")), \
+             patch.object(gates.Path, "home", return_value=self.root):
+            with self.assertRaises(ValueError) as again:
+                gates.run_host_check(self.root, ["/bin/sh", "-ec", "cargo fmt --all -- --check"])
+        self.assertEqual(str(again.exception), message)
+        timed = out + b"test result: FAILED. finished in 0.42s\n"
+        with patch.object(gates, "invoke", return_value=(1, timed, b"")), \
+             patch.object(gates.Path, "home", return_value=self.root):
+            with self.assertRaises(ValueError) as timing:
+                gates.run_host_check(self.root, ["/bin/sh", "-ec", "cargo fmt --all -- --check"])
+        self.assertEqual(str(timing.exception), message)
+        for run in (b"Error: boom\nFinished in 1.0s\n", b"Error: boom\nFinished in 2.5s\n"):
+            with patch.object(gates, "invoke", return_value=(1, run, b"")), \
+                 patch.object(gates.Path, "home", return_value=self.root):
+                with self.assertRaises(ValueError) as caught:
+                    gates.run_host_check(self.root, ["/bin/sh", "-ec", "npm test"])
+            self.assertIn("Error: boom", str(caught.exception))
+            self.assertNotIn("Finished", str(caught.exception))
+        with patch.object(gates, "invoke", return_value=(1, b"Finished in 3s\n", b"")), \
+             patch.object(gates.Path, "home", return_value=self.root), \
+             patch.object(gates.Path, "write_bytes", side_effect=OSError(28, "No space")):
+            with self.assertRaises(ValueError) as caught:
+                gates.run_host_check(self.root, ["/bin/sh", "-ec", "npm test"])
+        self.assertIn("no diagnostic marker matched", str(caught.exception))
+        with patch.object(gates, "invoke", return_value=(1, b"Finished in 4s\n", b"")), \
+             patch.object(gates.Path, "home", return_value=self.root):
+            with self.assertRaises(ValueError) as written:
+                gates.run_host_check(self.root, ["/bin/sh", "-ec", "npm test"])
+        self.assertEqual(str(written.exception), str(caught.exception))
+        self.assertIn("write-failure.sqlite", logs[0].read_text())
+
+    def test_requeue_blocked_task_preserves_attempts_and_audits_event(self):
+        h.transition(self.db, "TASK-001", "BLOCKED", "retain this evidence")
+        before = self.db.execute("SELECT COUNT(*) FROM events WHERE task='TASK-001'").fetchone()[0]
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"], row["evidence"]), ("TODO", 0, "retain this evidence"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE task='TASK-001'").fetchone()[0], before + 1)
+
+    def test_requeue_rejects_duplicate_ids_without_writes(self):
+        h.transition(self.db, "TASK-001", "BLOCKED", "evidence")
+        before = self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        with self.assertRaises(ValueError):
+            h.requeue_tasks(self.db, self.graph, ["TASK-001", "TASK-001"])
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "BLOCKED")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], before)
+
+    def test_requeue_rolls_back_if_status_changes_during_transaction(self):
+        h.transition(self.db, "TASK-001", "BLOCKED", "evidence")
+        self.db.execute("CREATE TRIGGER flip_status BEFORE UPDATE OF status ON tasks "
+                        "WHEN NEW.id='TASK-001' BEGIN SELECT RAISE(IGNORE); END")
+        before = self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        with self.assertRaises(ValueError):
+            h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        self.assertEqual(h.state(self.db, "TASK-001")["status"], "BLOCKED")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], before)
+
+    def test_requeue_event_retains_candidate_and_patch_across_transition(self):
+        h.transition(self.db, "TASK-001", "BLOCKED", "evidence", base="a" * 40,
+                     candidate="b" * 40, patch="/attempt/change.patch", unit="attempt")
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        detail = self.db.execute("SELECT detail FROM events WHERE task='TASK-001' ORDER BY rowid DESC").fetchone()[0]
+        self.assertIn("candidate=" + "b" * 40, detail)
+        self.assertIn("patch=/attempt/change.patch", detail)
+        h.transition(self.db, "TASK-001", "IN_PROGRESS", "resume")
+        self.assertIn("candidate=" + "b" * 40, self.db.execute(
+            "SELECT detail FROM events WHERE task='TASK-001' ORDER BY rowid DESC LIMIT 2").fetchall()[1][0])
+
+    def test_requeue_validates_all_tasks_before_writing(self):
+        h.transition(self.db, "TASK-001", "BLOCKED", "evidence")
+        before = [tuple(row) for row in self.db.execute("SELECT id,status,evidence,attempts FROM tasks ORDER BY id")]
+        for ids in (["TASK-001", "UNKNOWN-999"], ["TASK-001", "TASK-002"]):
+            with self.assertRaises(ValueError):
+                h.requeue_tasks(self.db, self.graph, ids)
+            self.assertEqual([tuple(row) for row in self.db.execute("SELECT id,status,evidence,attempts FROM tasks ORDER BY id")], before)
+        with self.db:
+            self.db.execute("UPDATE tasks SET status='BLOCKED', attempts=? WHERE id='TASK-003'", (h.ATTEMPTS,))
+        before = [tuple(row) for row in self.db.execute("SELECT id,status,evidence,attempts FROM tasks ORDER BY id")]
+        with self.assertRaises(ValueError):
+            h.requeue_tasks(self.db, self.graph, ["TASK-001", "TASK-003"])
+        self.assertEqual([tuple(row) for row in self.db.execute("SELECT id,status,evidence,attempts FROM tasks ORDER BY id")], before)
+
+    def test_codex_edit_and_review_are_distinct_invocations(self):
+        schema = self.root / "schema.json"
+        schema.write_text(json.dumps(h.SCHEMA))
+        events = b'{"type":"turn.completed"}\n'
+        calls = []
+        def fake_invoke(command, **kwargs):
+            calls.append(kwargs["unit"])
+            kwargs["writable_output"].write_text('{"decision":"implemented","summary":"ok"}')
+            return 0, events, b""
+        with patch.object(h.shutil, "which", return_value="/bin/sh"), patch.object(h, "invoke", side_effect=fake_invoke):
+            for mode, unit in (("edit", "devdeck-attempt-" + "a" * 32), ("review", "devdeck-attempt-" + "a" * 32 + "-review")):
+                output = self.root / (mode + ".json")
+                output.unlink(missing_ok=True)
+                h.exec_codex(self.root, "p", mode, schema, output, unit, ("safe/",))
+        self.assertEqual(calls[0], "devdeck-attempt-" + "a" * 32)
+        self.assertEqual(calls[1], calls[0] + "-review")
+
+    def test_codex_args_scopes_edit_write_and_keeps_review_read_only(self):
+        with patch.object(h.shutil, "which", return_value="/bin/sh"):
+            args = h.codex_args(self.root, "edit", allowed=("allowed/", "single/file.txt"))
+            fs_arg = next(arg for arg in args if arg.startswith("permissions.devdeck.filesystem="))
+            self.assertIn(f'{json.dumps(str(self.root / "allowed"))}="write"', fs_arg)
+            self.assertIn(f'{json.dumps(str(self.root / "single"))}="write"', fs_arg)
+            self.assertIn('":root"="deny"', fs_arg)
+            args = h.codex_args(self.root, "review", allowed=("allowed/", "single/file.txt"))
+            fs_arg = next(arg for arg in args if arg.startswith("permissions.devdeck.filesystem="))
+            self.assertNotIn('"write"', fs_arg)
+            self.assertIn('permissions.devdeck.extends=":read-only"', args)
+            self.assertIn('approval_policy="never"', args)
+            self.assertIn("permissions.devdeck.network.enabled=false", args)
+
+    def test_exec_codex_passes_scopes_only_for_edit_mode(self):
+        schema = self.root / "schema.json"
+        schema.write_text(json.dumps(h.SCHEMA))
+        events = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            json.dumps({"type": "turn.completed"}),
+        ]).encode()
+        output = self.root / "out.json"
+
+        def fake_invoke(*_, **__):
+            __["writable_output"].write_text(json.dumps({"decision": "accept", "summary": "ok"}))
+            return 0, events, b""
+
+        with patch.object(h.shutil, "which", return_value="/bin/sh"), \
+             patch.object(h, "invoke", side_effect=fake_invoke) as invoke_mock:
+            h.exec_codex(self.root, "p", "edit", schema, output, "unit", scopes=("allowed/",))
+        self.assertEqual(invoke_mock.call_args.kwargs["scopes"], ("allowed/",))
+        self.assertIs(invoke_mock.call_args.kwargs["atomic_parent_scopes"], True)
+        review_output = self.root / "review.json"
+        with patch.object(h.shutil, "which", return_value="/bin/sh"), \
+             patch.object(h, "invoke", side_effect=fake_invoke) as invoke_mock:
+            h.exec_codex(self.root, "p", "review", schema, review_output, "unit-review", scopes=("allowed/",))
+        self.assertEqual(invoke_mock.call_args.kwargs["scopes"], ())
+        self.assertIs(invoke_mock.call_args.kwargs["atomic_parent_scopes"], False)
 
 
 if __name__ == "__main__":
