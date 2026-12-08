@@ -65,7 +65,7 @@ def preflight(root, key):
         run_check(root, ["/bin/sh", "-ec", command], frontend=frontend_runtime(root))
 
 
-def run_host_check(repo, command, *, rust=None):
+def run_host_check(repo, command, *, rust=None, rustfmt_check=False):
     gate_root = Path.home() / ".local/state/devdeck/host-gates"
     gate_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="devdeck-host-gate-", dir=gate_root) as tmp:
@@ -106,6 +106,10 @@ def run_host_check(repo, command, *, rust=None):
         code, stdout, stderr = invoke([*env_args, *command], timeout=1200,
                                       unit=f"devdeck-attempt-{uuid.uuid4().hex}", scratch=repo)
         result = (stdout + stderr).decode(errors="replace")
+        # The rustfmt check alone, judged on its complete output: exit 1, diffs on stdout,
+        # and no error line on either stream (parse failures report `error`).
+        formatting = (rustfmt_check and code == 1 and b"Diff in " in stdout
+                      and not re.search(rb"(?mi)^\s*error\b", stdout + stderr))
         if code:
             raw = f"$ {' '.join(command)}\nexit {code}\n--- stdout\n".encode() + stdout + b"\n--- stderr\n" + stderr
             streams = stdout.decode(errors="replace").splitlines() + stderr.decode(errors="replace").splitlines()
@@ -121,6 +125,8 @@ def run_host_check(repo, command, *, rust=None):
                 log.write_bytes(raw)
             except OSError:
                 pass  # The gate failure stays authoritative; the note must not depend on log I/O.
+            if formatting:
+                raise FormattingFailure(f"{message} [raw log {log.name}]")
             raise ValueError(f"{message} [raw log {log.name}]")
         return result
 
@@ -177,15 +183,14 @@ def verify(integration, repo, key):
     outcomes = []
     if number in RUST:
         if number >= 7:
-            try:
-                result = run_host_check(repo, ["/usr/bin/bash", "-ec",
-                    'cargo fmt --all -- --check; '
-                    'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
-                    'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
-            except ValueError as error:
-                if formatting_only(str(error)):
-                    raise FormattingFailure(str(error)) from error
-                raise
+            # Run the rustfmt check on its own first so a formatting-only failure is
+            # identified from that command's complete output. The full gate below is unchanged.
+            run_host_check(repo, ["/usr/bin/bash", "-ec", "cargo fmt --all -- --check"],
+                           rust=rust_toolchain(), rustfmt_check=True)
+            result = run_host_check(repo, ["/usr/bin/bash", "-ec",
+                'cargo fmt --all -- --check; '
+                'cargo clippy --locked --offline --jobs 2 --all-targets -- -D warnings; '
+                'cargo test --locked --offline --jobs 2 -- --test-threads=1'], rust=rust_toolchain())
         else:
             result = run_check(repo, ["/usr/bin/bash", "-ec",
                 'mkdir -p /tmp/cargo; cp -a /registry /tmp/cargo/registry; cargo fmt --all -- --check; '
@@ -216,23 +221,34 @@ def verify(integration, repo, key):
     return "; ".join(outcomes)
 
 
-def formatting_only(message):
-    """True when the Rust gate stopped at its first command, the rustfmt check.
-
-    The gate runs under `bash -e`, so clippy and the tests never ran; rustfmt --check exits 1 and
-    reports only `Diff in` markers, while clippy and test failures exit 101.
-    """
-    match = re.match(r"Independent check exit 1 \(cargo fmt --all -- --check;[^)]*\): (.*) \[raw log [^]]+\]$",
-                     message, re.S)
-    if not match:
-        return False
-    markers = [part.strip() for part in match[1].split(" | ") if part.strip()]
-    return bool(markers) and all(part.startswith("Diff in ") for part in markers)
+PATCH_BEGIN, PATCH_END = "--- devdeck rustfmt patch begin ---", "--- devdeck rustfmt patch end ---"
 
 
 def format_rust(repo):
-    """Run `cargo fmt --all` on a writable candidate checkout with the pinned offline toolchain."""
-    run_host_check(repo, ["/usr/bin/bash", "-ec", "cargo fmt --all"], rust=rust_toolchain())
+    """Return the `cargo fmt --all` diff for a candidate checkout.
+
+    rustfmt runs in the offline Bubblewrap sandbox on a private copy of the read-only
+    checkout, with the toolchain read-only and no host home or session bus. Only the
+    resulting diff leaves the sandbox; the coordinator validates it before applying it.
+    """
+    output = run_check(repo, ["/usr/bin/bash", "-ec",
+        'mkdir -p /tmp/cargo; cp -a /registry /tmp/cargo/registry; cp -a /repo /tmp/work; cd /tmp/work; '
+        'cargo fmt --all 1>&2; '
+        f'echo "{PATCH_BEGIN}"; git -c safe.directory=/tmp/work diff --binary; echo "{PATCH_END}"'],
+        rust=pinned_toolchain(repo))
+    match = re.search(re.escape(PATCH_BEGIN) + r"\n(.*?)" + re.escape(PATCH_END), output, re.S)
+    if not match:
+        raise ValueError("rustfmt normalisation produced no patch markers")
+    return match[1].encode()
+
+
+def pinned_toolchain(repo):
+    """The local toolchain, refused unless it is the channel pinned in rust-toolchain.toml."""
+    tool, registry = rust_toolchain()
+    pinned = re.search(r'^channel\s*=\s*"([^"]+)"', (repo / "rust-toolchain.toml").read_text(), re.M)
+    if not pinned or not tool.name.startswith(f"{pinned[1]}-"):
+        raise ValueError(f"Toolchain {tool.name} does not match the pinned rust-toolchain.toml channel")
+    return tool, registry
 
 
 def worker_toolchain(repo, key):
@@ -244,7 +260,7 @@ def worker_toolchain(repo, key):
     """
     if int(key.split("-")[1]) not in RUST:
         return None
-    tool, registry = rust_toolchain()
+    tool, registry = pinned_toolchain(repo)
     target = repo / "target"
     if target.exists() or target.is_symlink():
         raise ValueError("The worker checkout already has a target directory")

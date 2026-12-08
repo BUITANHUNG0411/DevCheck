@@ -12,6 +12,7 @@ import selectors
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -422,7 +423,16 @@ class ReviewRepairRequired(ValueError):
 
 
 class FormattingFailure(ValueError):
-    """The Rust gate failed at its first command, `cargo fmt --all -- --check`, and nothing else ran."""
+    """Only `cargo fmt --all -- --check` failed, judged from that command's complete output.
+
+    Matching uses the `formatting_only` attribute, not the class, because `python3 -m`
+    runs this module as `__main__` while gates.py imports the package module.
+    """
+    formatting_only = True
+
+
+def is_formatting_failure(error):
+    return getattr(error, "formatting_only", False) is True
 
 
 class WorkerStartupFailure(ValueError):
@@ -504,29 +514,33 @@ LEDGER_LIMIT = 12000
 
 
 def classify_review(review):
-    """Return (decision, blocking, follow_ups) from a review report.
+    """Validate a review report and return (decision, blocking, follow_ups).
 
-    repair requires at least one BLOCKING finding; an accept that lists a BLOCKING finding is a
-    repair. A report without a findings list keeps its declared decision. A report whose decision
-    contradicts its findings raises ValueError and is never accepted.
+    The report must carry a findings list whose entries match FINDING. repair requires at
+    least one BLOCKING finding: an accept that lists one is a repair, and a repair that
+    lists only FOLLOW-UP findings is an accept. blocked stays blocked. Anything else
+    raises ValueError so the candidate stays in review wait.
     """
-    decision = review.get("decision")
-    if "findings" not in review:
-        return decision, [], []
-    findings = review["findings"]
-    if not isinstance(findings, list) or any(
-        not isinstance(item, dict) or item.get("class") not in {"BLOCKING", "FOLLOW-UP"} for item in findings
-    ):
-        raise ValueError("Review findings are malformed")
+    if not isinstance(review, dict) or review.get("decision") not in {"accept", "repair", "blocked"}:
+        raise ValueError("Review decision is missing or unknown")
+    findings = review.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("Review report has no findings list")
+    for item in findings:
+        if (not isinstance(item, dict) or set(item) != set(FINDING["properties"])
+                or not all(isinstance(item[key], str) for key in FINDING["properties"])
+                or item["class"] not in {"BLOCKING", "FOLLOW-UP"} or not item["summary"].strip()):
+            raise ValueError("Review findings are malformed")
     blocking = [item for item in findings if item["class"] == "BLOCKING"]
     follow_ups = [item for item in findings if item["class"] == "FOLLOW-UP"]
+    decision = review["decision"]
     if decision == "blocked":
         return decision, blocking, follow_ups
     if blocking:
         return "repair", blocking, follow_ups
-    if decision == "accept" or (decision == "repair" and follow_ups):
+    if decision == "accept" or follow_ups:
         return "accept", blocking, follow_ups
-    raise ValueError(f"Review decision {decision!r} is inconsistent with its findings")
+    raise ValueError("Review requested repair without any finding")
 
 
 def finding_text(items):
@@ -680,37 +694,50 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, fo
         raise WorkerStartupFailure(f"Checkout preparation failed: {error}") from error
     if supervisor:
         # A supervisor candidate replaces the edit worker. Codex never edits it.
+        (attempt / "origin").write_text("supervisor\n")
         try:
-            data = Path(supervisor["patch"]).read_bytes()
+            data = read_patch(Path(supervisor["patch"]))
             if hashlib.sha256(data).hexdigest() != supervisor["sha256"]:
                 raise ValueError("patch bytes changed since requeue")
             (attempt / "supervisor.patch").write_bytes(data)
             git(repo, "apply", "--check", str(attempt / "supervisor.patch"))
             git(repo, "apply", str(attempt / "supervisor.patch"))
+            check_patch_paths(repo, attempt / "supervisor.patch", scopes)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             transition(db, task.id, "BLOCKED", f"{REJECTED}does not apply at {base[:12]}: {bounded_summary(str(error))}",
                        clear_candidate=True)
             return
+        # Stays IN_PROGRESS until review wait, so an interrupted attempt is refunded
+        # and retried with the same patch.
         transition(db, task.id, "IN_PROGRESS",
                    f"supervisor candidate attempt started; origin=supervisor sha256={supervisor['sha256']}",
-                   base=base, unit=unit)
-        transition(db, task.id, "IMPLEMENTED", f"Supervisor candidate applied; sha256={supervisor['sha256']}",
                    base=base, unit=unit)
         provider_facts = {"provider": "supervisor", "sha256": supervisor["sha256"], "patch": supervisor["patch"]}
         try:
             verify_candidate(root, db, task, check, scopes, base, unit, attempt, provider_facts, formatter,
                              origin="supervisor")
+        except (TimeoutError, OSError, subprocess.SubprocessError) as error:
+            # Infrastructure, not a verdict on the patch: refund and keep the candidate queued.
+            transition(db, task.id, "BLOCKED", f"Supervisor candidate attempt interrupted by infrastructure "
+                       f"failure; candidate retained: {bounded_summary(str(error))}", refund=True)
+            return
+        except ValueError as error:
+            transition(db, task.id, "BLOCKED", REJECTED + bounded_summary(str(error)), clear_candidate=True)
+            return
+        try:
             finish_review(root, db, task, state(db, task.id), provider)
         except ReviewRepairRequired as error:
             transition(db, task.id, "BLOCKED", REJECTED + bounded_summary(str(error)), clear_candidate=True)
-        except (ValueError, TimeoutError, OSError, subprocess.SubprocessError) as error:
+        except ValueError as error:
             current = state(db, task.id)
             transition(db, task.id, "BLOCKED", REJECTED + bounded_summary(str(error)),
                        base=current["base"], candidate=current["candidate"], patch=current["patch"],
                        unit=current["unit"], clear_candidate=True)
         return
     try:
-        previous = sorted(directory.glob(f"{task.id.lower()}-*/change.patch"),
+        # Supervisor patches are never handed to an edit worker.
+        previous = sorted((path for path in directory.glob(f"{task.id.lower()}-*/change.patch")
+                           if not supervisor_origin(path.parent)),
                           key=lambda path: path.stat().st_mtime, reverse=True)
         for patch in previous:
             try:
@@ -726,8 +753,9 @@ def attempt_task(root, directory, db, task, check, scopes, provider=dispatch, fo
     if worker_tools:
         try:
             toolchain = worker_tools(repo, task.id)
-        except (ValueError, OSError, subprocess.SubprocessError):
-            toolchain = None  # The offline gates still verify everything; the editor just lacks cargo.
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            shutil.rmtree(repo / "target", ignore_errors=True)
+            raise WorkerStartupFailure(f"Worker toolchain setup failed: {error}") from error
     if toolchain:
         prompt += (" The pinned Rust toolchain is on PATH with an offline registry (network disabled; "
                    "build output goes to the ignored target/ directory). Before reporting, run "
@@ -784,13 +812,20 @@ def verify_candidate(root, db, task, check, scopes, base, unit, attempt, provide
     clone(repo, check_repo, head(repo))
     try:
         checks = check(root, check_repo, task.id)
-    except FormattingFailure as error:
-        if formatter is None:
+    except ValueError as error:
+        if formatter is None or not is_formatting_failure(error):
             raise
         # Formatting alone never costs the attempt: normalise once inside the same attempt and
         # rerun every gate, including `cargo fmt --all -- --check`, on the normalised candidate.
+        # rustfmt runs in the offline sandbox on a copy; only its diff is applied here.
+        formatting = attempt / "rustfmt.patch"
+        formatting.write_bytes(formatter(check_repo))
         shutil.rmtree(check_repo)
-        formatter(repo)
+        if not formatting.stat().st_size:
+            raise ValueError(f"Formatting normalisation changed nothing after: {error}") from error
+        git(repo, "apply", "--check", str(formatting))
+        git(repo, "apply", str(formatting))
+        check_patch_paths(repo, formatting, scopes)
         formatted = changed_files(repo, scopes)
         if not formatted:
             raise ValueError(f"Formatting normalisation changed nothing after: {error}") from error
@@ -841,6 +876,8 @@ def finish_review(root, db, task, row, provider):
     except ValueError as error:
         raise ReviewUnavailable(f"Independent review report is inconsistent; candidate retained: {error}") from error
     summary = bounded_summary(review.get("summary"))
+    for item in blocking + follow_ups:
+        note(db, task.id, f"Review finding: {bounded_summary(finding_text([item]))}")
     if decision == "blocked":
         transition(db, task.id, "BLOCKED", summary,
                    base=base, candidate=candidate, patch=str(patch), unit=row["unit"], clear_candidate=True)
@@ -855,11 +892,9 @@ def finish_review(root, db, task, row, provider):
         "checks": verification["checks"], "candidate": candidate, "base": base,
         "paths": verification["paths"], "patch_sha256": artifact_id(patch),
         "provider": verification["provider"], "review": reviewer_facts,
-        "follow_ups": follow_ups,
+        "follow_ups": [{key: bounded_summary(value) for key, value in item.items()} for item in follow_ups],
     }
     private_write(attempt / "evidence.json", json.dumps(evidence, indent=2) + "\n")
-    if follow_ups:
-        note(db, task.id, f"Review follow-ups ({len(follow_ups)}): {bounded_summary(finding_text(follow_ups))}")
     transition(db, task.id, "IN_REVIEW", f"Candidate checks and fresh review passed; evidence {attempt.name}"
                + (f"; {len(follow_ups)} follow-up(s) recorded" if follow_ups else ""),
                base=base, candidate=candidate, patch=str(patch), clear_candidate=True)
@@ -1012,38 +1047,95 @@ def config_run(db, digest, revision):
             db.execute("INSERT OR IGNORE INTO run(key,value) VALUES (?,?)", (key, value))
 
 
+PATCH_LIMIT = 16 * 1024 * 1024
+
+
+def read_patch(path):
+    """Read a bounded regular file without following a final symlink."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > PATCH_LIMIT:
+            raise ValueError(f"Candidate patch is not a regular file of at most 16 MiB: {path}")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            data = stream.read(PATCH_LIMIT + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not data or len(data) > PATCH_LIMIT:
+        raise ValueError("Candidate patch is empty or larger than 16 MiB")
+    return data
+
+
+def patch_paths(repo, patch):
+    """Every path a patch touches, including ones Git status would hide as ignored."""
+    records = git(repo, "apply", "--numstat", "-z", str(patch)).split(b"\0")
+    paths = []
+    for record in records:
+        if not record:
+            continue
+        fields = record.split(b"\t", 2)
+        if len(fields) != 3 or not fields[2]:
+            raise ValueError("Candidate patch renames or copies a path")
+        paths.append(fields[2].decode("utf-8", "strict"))
+    summary = git(repo, "apply", "--summary", str(patch)).decode(errors="replace")
+    if re.search(r"^ (?:delete|rename|copy|mode change)", summary, re.M):
+        raise ValueError("Candidate patch deletes, renames or changes the mode of a path")
+    return paths
+
+
+def check_patch_paths(repo, patch, scopes):
+    """The applied patch must be visible to the scope, size and secret checks in full."""
+    touched = set(patch_paths(repo, patch))
+    visible = set(changed_files(repo, scopes))
+    hidden = sorted(touched - visible)
+    if hidden:
+        raise ValueError(f"Patch touches ignored or unchecked paths: {', '.join(hidden)[:300]}")
+
+
+def supervisor_origin(attempt):
+    marker = attempt / "origin"
+    return "-supervisor-" in attempt.name or (marker.is_file() and marker.read_text().strip() == "supervisor")
+
+
 def validate_candidate(root, directory, key, path, scopes):
     """Check a supervisor patch against the integration HEAD and the task's write scope.
 
-    Returns (sha256, changed paths). The trial apply uses the same path, status, size and secret
-    rules as an edit worker's change.
+    The patch is read once into a private snapshot; the SHA-256, the trial apply and all
+    later attempts use that snapshot. Returns (snapshot path, sha256, changed paths).
     """
     if not isinstance(path, Path) or not path.is_absolute():
         raise ValueError("--candidate requires an absolute patch path")
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"Candidate patch is not a regular file: {path}")
-    data = path.read_bytes()
-    if not data or len(data) > 16 * 1024 * 1024:
-        raise ValueError("Candidate patch is empty or larger than 16 MiB")
+    data = read_patch(path)
+    digest = hashlib.sha256(data).hexdigest()
     if not clean(root):
         raise ValueError("The integration checkout has uncommitted changes")
+    store = directory / "supervisor-candidates"
+    store.mkdir(mode=0o700, exist_ok=True)
+    snapshot = store / f"{digest}.patch"
+    snapshot.write_bytes(data)
     trial = directory / f"candidate-check-{uuid.uuid4().hex[:8]}"
     try:
         clone(root, trial, head(root))
         try:
-            git(trial, "apply", "--check", str(path))
+            git(trial, "apply", "--check", str(snapshot))
         except subprocess.CalledProcessError as error:
             raise ValueError(f"Candidate patch does not apply to integration HEAD {head(root)[:12]}") from error
-        git(trial, "apply", str(path))
+        git(trial, "apply", str(snapshot))
         try:
             changed = changed_files(trial, scopes)
+            check_patch_paths(trial, snapshot, scopes)
         except ValueError as error:
             raise ValueError(f"Candidate patch leaves the approved write scope of {key}: {error}") from error
         if not changed:
             raise ValueError("Candidate patch changes nothing")
+    except BaseException:
+        snapshot.unlink(missing_ok=True)
+        raise
     finally:
         shutil.rmtree(trial, ignore_errors=True)
-    return hashlib.sha256(data).hexdigest(), changed
+    return snapshot, digest, changed
 
 
 def requeue_tasks(db, graph, task_ids, *, candidate=None):
@@ -1135,8 +1227,7 @@ def main():
                         if len(args.task_ids) != 1 or args.task_ids[0] not in graph:
                             raise ValueError("A supervisor candidate requeues exactly one known task")
                         key = args.task_ids[0]
-                        digest, paths = validate_candidate(root, directory, key, args.candidate, task_scope(key))
-                        candidate = (args.candidate, digest, paths)
+                        candidate = validate_candidate(root, directory, key, args.candidate, task_scope(key))
                     requeue_tasks(db, graph, args.task_ids, candidate=candidate)
                 except ValueError as error:
                     print(error, file=sys.stderr)
@@ -1159,4 +1250,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module so classes shared with gates.py have one identity.
+    from tools.devdeck_harness import coordinator
+    sys.exit(coordinator.main())

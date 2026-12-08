@@ -110,7 +110,7 @@ class SchedulerTest(unittest.TestCase):
         def recovered_provider(checkout, _, mode, *__):
             self.assertEqual(mode, "review")
             self.assertEqual((checkout / "allowed/result.txt").read_text(), "verified\n")
-            return {"decision": "accept", "summary": "reviewed"}, {"provider": "fixture"}
+            return {"decision": "accept", "summary": "reviewed", "findings": []}, {"provider": "fixture"}
 
         with patch.dict("os.environ", {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
                                      "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}):
@@ -634,6 +634,10 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid"
            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
 
 
+def finding(kind, text="x", owner=""):
+    return {"class": kind, "severity": "Medium", "summary": text, "owner": owner}
+
+
 class SupervisorCandidateTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -646,7 +650,8 @@ class SupervisorCandidateTest(unittest.TestCase):
         (self.repo / "allowed").mkdir()
         (self.repo / "allowed/value.txt").write_text("old\n")
         (self.repo / "other.txt").write_text("keep\n")
-        h.git(self.repo, "add", "--", "allowed/value.txt", "other.txt")
+        (self.repo / ".gitignore").write_text("/allowed/ignored/\n")
+        h.git(self.repo, "add", "--", "allowed/value.txt", "other.txt", ".gitignore")
         h.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
               "commit", "-q", "-m", "fixture")
         self.graph = {"TASK-001": h.Task("TASK-001", (), "first", "TODO", "value becomes new")}
@@ -658,32 +663,42 @@ class SupervisorCandidateTest(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def make_patch(self, name, edits):
-        work = self.state / f"make-{name}"
+        work = self.state.parent / f"make-{name}"
         h.clone(self.repo, work, h.head(self.repo))
         for path, text in edits.items():
             (work / path).parent.mkdir(parents=True, exist_ok=True)
             (work / path).write_text(text)
-        h.git(work, "add", "-N", "--", *edits)
-        out = self.state / f"{name}.patch"
+        h.git(work, "add", "-f", "-N", "--", *edits)
+        out = self.state.parent / f"{name}.patch"
         out.write_bytes(h.git(work, "diff", "--binary", "HEAD", "--"))
         shutil.rmtree(work)
         return out
 
     def queue(self, patch_file):
         h.transition(self.db, "TASK-001", "BLOCKED", "earlier failure")
-        digest, paths = h.validate_candidate(self.repo, self.state, "TASK-001", patch_file, ("allowed/",))
-        h.requeue_tasks(self.db, self.graph, ["TASK-001"], candidate=(patch_file, digest, paths))
-        return digest
+        candidate = h.validate_candidate(self.repo, self.state, "TASK-001", patch_file, ("allowed/",))
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"], candidate=candidate)
+        return candidate
 
-    def run_drive(self, provider, check=lambda *_: "verified", formatter=None):
+    def run_drive(self, provider, check=lambda *_: "verified", formatter=None, worker_tools=None):
         return h.drive(self.repo, self.state, self.db, self.graph, check, scope=lambda _: ("allowed/",),
-                       provider=provider, project=lambda *_: None, formatter=formatter)
+                       provider=provider, project=lambda *_: None, formatter=formatter,
+                       worker_tools=worker_tools)
+
+    def events(self):
+        return [r[0] for r in self.db.execute("SELECT detail FROM events WHERE task='TASK-001' ORDER BY number")]
 
     def test_candidate_outside_scope_is_rejected(self):
         bad = self.make_patch("outside", {"other.txt": "changed\n"})
         with self.assertRaisesRegex(ValueError, "approved write scope"):
             h.validate_candidate(self.repo, self.state, "TASK-001", bad, ("allowed/",))
-        self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith("candidate-check")], [])
+        self.assertEqual(list(self.state.glob("candidate-check-*")), [])
+        self.assertEqual(list((self.state / "supervisor-candidates").iterdir()), [])
+
+    def test_candidate_with_ignored_addition_is_rejected(self):
+        bad = self.make_patch("ignored", {"allowed/value.txt": "new\n", "allowed/ignored/secret.txt": "x\n"})
+        with self.assertRaisesRegex(ValueError, "ignored or unchecked"):
+            h.validate_candidate(self.repo, self.state, "TASK-001", bad, ("allowed/",))
 
     def test_candidate_that_does_not_apply_is_rejected(self):
         good = self.make_patch("stale", {"allowed/value.txt": "new\n"})
@@ -696,26 +711,36 @@ class SupervisorCandidateTest(unittest.TestCase):
     def test_candidate_requires_absolute_regular_file(self):
         with self.assertRaisesRegex(ValueError, "absolute"):
             h.validate_candidate(self.repo, self.state, "TASK-001", Path("relative.patch"), ("allowed/",))
+        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
+        link = self.state.parent / "link.patch"
+        link.symlink_to(good)
+        with self.assertRaises(OSError):
+            h.validate_candidate(self.repo, self.state, "TASK-001", link, ("allowed/",))
 
-    def test_requeue_records_origin_and_sha256(self):
+    def test_requeue_snapshots_patch_and_records_origin_and_sha256(self):
         good = self.make_patch("good", {"allowed/value.txt": "new\n", "allowed/added.txt": "x\n"})
-        digest = self.queue(good)
-        detail = self.db.execute("SELECT detail FROM events ORDER BY number DESC").fetchone()[0]
-        self.assertIn("origin=supervisor", detail)
-        self.assertIn(f"sha256={digest}", detail)
+        snapshot, digest, paths = self.queue(good)
+        self.assertTrue(snapshot.is_relative_to(self.state))
+        self.assertEqual(snapshot.read_bytes(), good.read_bytes())
+        self.assertIn("origin=supervisor", self.events()[-1])
+        self.assertIn(f"sha256={digest}", self.events()[-1])
         self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 0)
+        # Later changes to the source file do not reach the attempt.
+        good.write_text("garbage\n")
+        provider = Mock(return_value=({"decision": "accept", "summary": "ok", "findings": []}, {}))
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
         with self.assertRaises(ValueError):
             h.requeue_tasks(self.db, self.graph, ["TASK-001", "TASK-001"], candidate=(good, digest, []))
 
     def test_accepted_candidate_charges_one_attempt_and_never_runs_codex_edit(self):
-        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
-        self.queue(good)
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
         modes = []
 
         def provider(checkout, prompt, mode, *_):
             modes.append(mode)
             self.assertEqual((checkout / "allowed/value.txt").read_text(), "new\n")
-            return {"decision": "accept", "summary": "ok", "findings": []}, {"provider": "fixture"}
+            return {"decision": "accept", "summary": "ok", "findings": [
+                finding("FOLLOW-UP", "polish later", "TASK-010")]}, {"provider": "fixture"}
 
         self.assertEqual(self.run_drive(provider), "RELEASE READY")
         row = h.state(self.db, "TASK-001")
@@ -723,19 +748,22 @@ class SupervisorCandidateTest(unittest.TestCase):
         self.assertEqual((self.repo / "allowed/value.txt").read_text(), "new\n")
         self.assertIsNone(h.supervisor_candidate(self.db, "TASK-001"))
         self.assertIn("DevDeck-Origin: supervisor", h.git(self.repo, "log", "-1", "--format=%B").decode())
+        self.assertTrue(any("FOLLOW-UP" in e and "owner TASK-010] polish later" in e for e in self.events()))
 
-    def test_review_repair_blocks_candidate_without_dispatching_codex(self):
-        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
-        self.queue(good)
+    def test_review_repair_blocks_candidate_and_plain_requeue_never_replays_it(self):
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
         modes = []
 
         def provider(checkout, prompt, mode, *_):
             modes.append(mode)
             if mode == "edit":
-                self.fail("Codex edit must never run on a supervisor candidate")
+                # A later plain requeue starts Codex from the base, without the rejected patch.
+                if modes.count("edit") == 1:
+                    self.assertEqual((checkout / "allowed/value.txt").read_text(), "old\n")
+                (checkout / "allowed/value.txt").write_text("codex\n")
+                return {"decision": "implemented", "summary": "done"}, {}
             return {"decision": "repair", "summary": "broken", "findings": [
-                {"class": "BLOCKING", "severity": "High", "summary": "value is wrong", "owner": ""},
-                {"class": "FOLLOW-UP", "severity": "Low", "summary": "later polish", "owner": "TASK-010"},
+                finding("BLOCKING", "value is wrong"), finding("FOLLOW-UP", "later polish", "TASK-010"),
             ]}, {"provider": "fixture"}
 
         self.assertEqual(self.run_drive(provider), "BLOCKED")
@@ -743,15 +771,17 @@ class SupervisorCandidateTest(unittest.TestCase):
         self.assertEqual((row["status"], row["attempts"], modes), ("BLOCKED", 1, ["review"]))
         self.assertTrue(row["evidence"].startswith(h.REJECTED))
         self.assertIn("value is wrong", row["evidence"])
+        self.assertTrue(any("later polish" in e for e in self.events()), "follow-up lost on repair")
         self.assertIsNone(h.supervisor_candidate(self.db, "TASK-001"))
         self.assertEqual((self.repo / "allowed/value.txt").read_text(), "old\n")
-        # A later run does not pick the task up again.
         self.assertEqual(self.run_drive(provider), "BLOCKED")
         self.assertEqual(modes, ["review"])
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        self.run_drive(provider)
+        self.assertEqual(modes[:2], ["review", "edit"])
 
     def test_resumed_review_repair_blocks_supervisor_candidate(self):
-        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
-        self.queue(good)
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
 
         def unavailable(checkout, prompt, mode, *_):
             self.assertEqual(mode, "review")
@@ -763,17 +793,22 @@ class SupervisorCandidateTest(unittest.TestCase):
 
         def repair(checkout, prompt, mode, *_):
             self.assertEqual(mode, "review")
-            return {"decision": "repair", "summary": "x", "findings": [
-                {"class": "BLOCKING", "severity": "High", "summary": "wrong", "owner": ""}]}, {}
+            return {"decision": "repair", "summary": "x", "findings": [finding("BLOCKING", "wrong")]}, {}
 
         self.assertEqual(self.run_drive(repair), "BLOCKED")
         row = h.state(self.db, "TASK-001")
         self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 1))
         self.assertTrue(row["evidence"].startswith(h.REJECTED))
 
+    def test_inconsistent_review_keeps_candidate_waiting_without_charge(self):
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        provider = Mock(return_value=({"decision": "repair", "summary": "x", "findings": []}, {}))
+        self.assertEqual(self.run_drive(provider), "STOPPED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("REVIEW_WAIT", 1))
+
     def test_gate_failure_blocks_candidate(self):
-        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
-        self.queue(good)
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
 
         def failing(*_):
             raise ValueError("Independent check exit 101 (cargo test): test x ... FAILED")
@@ -785,100 +820,188 @@ class SupervisorCandidateTest(unittest.TestCase):
         self.assertIn(h.REJECTED + "Independent check exit 101", row["evidence"])
         provider.assert_not_called()
 
-    def test_changed_patch_is_rejected_without_charge(self):
-        good = self.make_patch("good", {"allowed/value.txt": "new\n"})
-        self.queue(good)
-        good.write_text(good.read_text() + "\n")
+    def test_gate_infrastructure_failure_refunds_and_keeps_candidate(self):
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+
+        def timed_out(*_):
+            raise TimeoutError("Process did not finish inside its deadline")
+
+        self.assertEqual(self.run_drive(Mock(), check=timed_out), "BLOCKED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 0))
+        self.assertIsNotNone(h.supervisor_candidate(self.db, "TASK-001"))
+        h.requeue_tasks(self.db, self.graph, ["TASK-001"])
+        provider = Mock(return_value=({"decision": "accept", "summary": "ok", "findings": []}, {}))
+        self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], 1)
+
+    def test_interrupted_supervisor_attempt_is_refunded_and_retried_at_last_slot(self):
+        self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        with self.db:
+            self.db.execute("UPDATE tasks SET attempts=? WHERE id='TASK-001'", (h.ATTEMPTS - 1,))
+
+        def crash(*_):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_drive(Mock(), check=crash)
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("IN_PROGRESS", h.ATTEMPTS))
+        provider = Mock(return_value=({"decision": "accept", "summary": "ok", "findings": []}, {}))
+        with patch.object(h, "service_stop"):
+            self.assertEqual(self.run_drive(provider), "RELEASE READY")
+        self.assertEqual(h.state(self.db, "TASK-001")["attempts"], h.ATTEMPTS)
+        self.assertEqual([c.args[2] for c in provider.call_args_list], ["review"])
+
+    def test_tampered_snapshot_is_rejected_without_charge(self):
+        snapshot, _, _ = self.queue(self.make_patch("good", {"allowed/value.txt": "new\n"}))
+        snapshot.write_bytes(snapshot.read_bytes() + b"\n")
         provider = Mock(side_effect=AssertionError("no provider call expected"))
         self.assertEqual(self.run_drive(provider), "BLOCKED")
         row = h.state(self.db, "TASK-001")
         self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 0))
         self.assertIn("changed since requeue", row["evidence"])
 
-    def test_formatting_only_failure_is_normalised_and_gates_rerun(self):
+    def fmt_provider(self, review_seen):
         def provider(checkout, prompt, mode, *_):
             if mode == "edit":
                 (checkout / "allowed/value.txt").write_text("new( )\n")
                 return {"decision": "implemented", "summary": "done"}, {"provider": "fixture"}
-            self.assertEqual((checkout / "allowed/value.txt").read_text(), "new\n")
+            review_seen.append((checkout / "allowed/value.txt").read_text())
             return {"decision": "accept", "summary": "ok", "findings": []}, {"provider": "fixture"}
+        return provider
 
-        calls = []
+    def formatter(self, checkout, edits=None):
+        work = self.state.parent / "fmt-copy"
+        shutil.rmtree(work, ignore_errors=True)
+        h.clone(checkout, work, h.head(checkout))
+        for path, text in (edits or {"allowed/value.txt": "new\n"}).items():
+            (work / path).write_text(text)
+        return h.git(work, "diff", "--binary")
+
+    def test_formatting_only_failure_is_normalised_and_gates_rerun(self):
+        calls, reviewed = [], []
 
         def check(_, checkout, __):
             calls.append((checkout / "allowed/value.txt").read_text())
             if calls[-1] != "new\n":
-                raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check; x): Diff in a.rs:1:")
+                raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check): Diff in a.rs:1:")
             return "cargo fmt/clippy/test passed (6 tests)"
 
-        def formatter(repo):
-            (repo / "allowed/value.txt").write_text("new\n")
-
-        self.assertEqual(self.run_drive(provider, check=check, formatter=formatter), "RELEASE READY")
+        self.assertEqual(self.run_drive(self.fmt_provider(reviewed), check=check, formatter=self.formatter),
+                         "RELEASE READY")
         row = h.state(self.db, "TASK-001")
         self.assertEqual((row["status"], row["attempts"]), ("DONE", 1))
-        self.assertEqual(calls[:2], ["new( )\n", "new\n"])
+        self.assertEqual((calls[:2], reviewed), (["new( )\n", "new\n"], ["new\n"]))
         self.assertEqual((self.repo / "allowed/value.txt").read_text(), "new\n")
-        events = [r[0] for r in self.db.execute("SELECT detail FROM events WHERE task='TASK-001'")]
-        self.assertTrue(any(e.startswith("Formatting-only gate failure normalised") for e in events))
+        self.assertTrue(any(e.startswith("Formatting-only gate failure normalised") for e in self.events()))
+
+    def test_foreign_formatting_failure_class_is_recognised(self):
+        # `python3 -m` loads a second copy of the coordinator; matching is by attribute.
+        foreign = type("FormattingFailure", (ValueError,), {"formatting_only": True})
+        self.assertTrue(h.is_formatting_failure(foreign("x")))
+        self.assertFalse(h.is_formatting_failure(ValueError("Diff in x")))
+
+    def test_formatter_output_outside_scope_is_rejected(self):
+        def check(*_):
+            raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check): Diff in a.rs:1:")
+
+        reviewed = []
+        self.run_drive(self.fmt_provider(reviewed), check=check,
+                       formatter=lambda checkout: self.formatter(checkout, {"other.txt": "reformatted\n"}))
+        self.assertEqual(reviewed, [])
+        self.assertIn("Rejected status or path", h.state(self.db, "TASK-001")["evidence"])
 
     def test_second_formatting_failure_is_not_normalised_again(self):
-        def provider(checkout, prompt, mode, *_):
-            (checkout / "allowed/value.txt").write_text("new( )\n")
-            return {"decision": "implemented", "summary": "done"}, {}
-
         def check(*_):
-            raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check; x): Diff in a.rs:1:")
+            raise h.FormattingFailure("Independent check exit 1 (cargo fmt --all -- --check): Diff in a.rs:1:")
 
-        formatter = Mock(side_effect=lambda repo: (repo / "allowed/value.txt").write_text("new\n"))
-        self.graph = {"TASK-001": self.graph["TASK-001"]}
-        with patch.dict("os.environ", {"DEVDECK_NO_PROGRESS_SECONDS": "0"}):
-            h.transition(self.db, "TASK-001", "BLOCKED", "x")
-            with self.db:
-                self.db.execute("UPDATE tasks SET status='TODO', attempts=? WHERE id='TASK-001'", (h.ATTEMPTS - 1,))
-            self.run_drive(provider, check=check, formatter=formatter)
+        formatter = Mock(side_effect=self.formatter)
+        with self.db:
+            self.db.execute("UPDATE tasks SET attempts=? WHERE id='TASK-001'", (h.ATTEMPTS - 1,))
+        self.run_drive(self.fmt_provider([]), check=check, formatter=formatter)
         self.assertEqual(formatter.call_count, 1)
         row = h.state(self.db, "TASK-001")
         self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", h.ATTEMPTS))
 
-    def test_formatting_only_detection(self):
-        fmt = ("Independent check exit 1 (cargo fmt --all -- --check; cargo clippy --locked --offline --jobs 2 "
-               "--all-targets -- -D warnings; cargo test --locked -): Diff in /w/a.rs:281: | Diff in /w/b.rs:9: "
-               "[raw log failed-0123456789abcdef.log]")
-        self.assertTrue(gates.formatting_only(fmt))
-        self.assertFalse(gates.formatting_only(fmt.replace("exit 1", "exit 101")))
-        self.assertFalse(gates.formatting_only(fmt.replace("Diff in /w/b.rs:9:", "error[E0308]: mismatched")))
-        self.assertFalse(gates.formatting_only(
-            "Independent check exit 1 (cargo fmt --all -- --check; x): no diagnostic marker matched; "
-            "see raw log [raw log failed-0123456789abcdef.log]"))
-        with patch.object(gates, "run_host_check", side_effect=ValueError(fmt)), \
-             patch.object(gates, "rust_toolchain", return_value=None):
-            with self.assertRaises(h.FormattingFailure):
-                gates.verify(self.repo, self.repo, "TASK-009")
-        other = fmt.replace("exit 1", "exit 101")
-        with patch.object(gates, "run_host_check", side_effect=ValueError(other)), \
-             patch.object(gates, "rust_toolchain", return_value=None):
+    def test_worker_toolchain_failure_blocks_before_charge(self):
+        def tools(checkout, key):
+            (checkout / "target/partial").mkdir(parents=True)
+            raise ValueError("Toolchain stable-x does not match the pinned rust-toolchain.toml channel")
+
+        provider = Mock(side_effect=AssertionError("no provider call expected"))
+        self.assertEqual(self.run_drive(provider, worker_tools=tools), "BLOCKED")
+        row = h.state(self.db, "TASK-001")
+        self.assertEqual((row["status"], row["attempts"]), ("BLOCKED", 0))
+        self.assertIn("toolchain setup failed", row["evidence"])
+        self.assertFalse(any(self.state.glob("task-001-*/work/target")))
+
+
+class GateClassificationTest(unittest.TestCase):
+    def run_host(self, code, stdout, stderr=b"", **kwargs):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        with patch.object(gates, "invoke", return_value=(code, stdout, stderr)), \
+             patch.object(gates.Path, "home", return_value=Path(temp.name)):
+            return gates.run_host_check(Path(temp.name), ["/bin/sh", "-ec", "cargo fmt --all -- --check"], **kwargs)
+
+    def test_only_a_clean_rustfmt_diff_is_formatting_only(self):
+        diffs = b"".join(b"Diff in /w/f%d.rs:1:\n" % n for n in range(12))
+        with self.assertRaises(ValueError) as caught:
+            self.run_host(1, diffs, rustfmt_check=True)
+        self.assertTrue(h.is_formatting_failure(caught.exception))
+        for args in ((1, b"error: expected item\n" + diffs), (1, diffs, b"error[E0001]: parse\n"),
+                     (101, diffs), (1, b"no diff\n")):
             with self.assertRaises(ValueError) as caught:
-                gates.verify(self.repo, self.repo, "TASK-009")
-            self.assertNotIsInstance(caught.exception, h.FormattingFailure)
+                self.run_host(*args, rustfmt_check=True)
+            self.assertFalse(h.is_formatting_failure(caught.exception), args)
+        with self.assertRaises(ValueError) as caught:
+            self.run_host(1, diffs)
+        self.assertFalse(h.is_formatting_failure(caught.exception))
+
+    def test_rust_gate_runs_rustfmt_check_alone_first_and_keeps_full_gate(self):
+        calls = []
+
+        def fake(repo, command, **kwargs):
+            calls.append((command[-1], kwargs.get("rustfmt_check", False)))
+            return "test result: ok. 6 passed"
+
+        with patch.object(gates, "run_host_check", side_effect=fake), \
+             patch.object(gates, "rust_toolchain", return_value=None):
+            gates.verify(Path("/nonexistent"), Path("/nonexistent"), "TASK-009")
+        self.assertEqual(calls[0], ("cargo fmt --all -- --check", True))
+        self.assertTrue(calls[1][0].startswith("cargo fmt --all -- --check; cargo clippy"))
+        self.assertFalse(calls[1][1])
+
+    def test_pinned_toolchain_rejects_other_channels(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
+            with patch.object(gates, "rust_toolchain", return_value=(Path("/t/stable-x86_64"), Path("/r"))):
+                with self.assertRaisesRegex(ValueError, "pinned"):
+                    gates.pinned_toolchain(repo)
+            tool = Path("/t/1.100.1-x86_64-unknown-linux-gnu")
+            with patch.object(gates, "rust_toolchain", return_value=(tool, Path("/r"))):
+                self.assertEqual(gates.pinned_toolchain(repo), (tool, Path("/r")))
 
 
 class ReviewClassificationTest(unittest.TestCase):
-    def finding(self, kind, text="x", owner=""):
-        return {"class": kind, "severity": "Medium", "summary": text, "owner": owner}
-
     def test_classification(self):
-        b, f = self.finding("BLOCKING", "bug"), self.finding("FOLLOW-UP", "later", "TASK-010")
+        b, f = finding("BLOCKING", "bug"), finding("FOLLOW-UP", "later", "TASK-010")
         self.assertEqual(h.classify_review({"decision": "repair", "findings": [b, f]}), ("repair", [b], [f]))
         self.assertEqual(h.classify_review({"decision": "accept", "findings": [b]}), ("repair", [b], []))
         self.assertEqual(h.classify_review({"decision": "repair", "findings": [f]}), ("accept", [], [f]))
         self.assertEqual(h.classify_review({"decision": "accept", "findings": []}), ("accept", [], []))
         self.assertEqual(h.classify_review({"decision": "blocked", "findings": [f]}), ("blocked", [], [f]))
-        self.assertEqual(h.classify_review({"decision": "repair"}), ("repair", [], []))
         for bad in ({"decision": "repair", "findings": []},
+                    {"decision": "repair"},
                     {"decision": "accept", "findings": [{"class": "NIT", "summary": "x"}]},
+                    {"decision": "accept", "findings": [{"class": ["BLOCKING"], "severity": "", "summary": "x",
+                                                         "owner": ""}]},
+                    {"decision": "accept", "findings": [{"class": "BLOCKING", "summary": "x"}]},
+                    {"decision": "accept", "findings": [finding("BLOCKING", " ")]},
                     {"decision": "accept", "findings": "none"},
-                    {"decision": "implemented", "findings": []}):
+                    {"decision": "implemented", "findings": []}, []):
             with self.assertRaises(ValueError):
                 h.classify_review(bad)
 
@@ -891,15 +1014,6 @@ class ReviewClassificationTest(unittest.TestCase):
         self.assertNotIn("LEDGER", h.reviewer_prompt(task, "a" * 40, "passed", ["x.rs"]))
         self.assertIn("findings", h.REVIEW_SCHEMA["required"])
         self.assertEqual(set(h.FINDING["required"]), set(h.FINDING["properties"]))
-
-    def test_follow_ups_are_recorded_on_accept(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        db = h.open_journal(Path(temp.name) / "j.db")
-        self.addCleanup(db.close)
-        h.seed(db, {"TASK-001": h.Task("TASK-001", (), "t", "TODO", "")})
-        h.note(db, "TASK-001", "Review follow-ups (1): [FOLLOW-UP owner TASK-010] later")
-        self.assertEqual(db.execute("SELECT status FROM events").fetchone()[0], "TODO")
 
 
 class WorkerToolchainTest(unittest.TestCase):
@@ -936,7 +1050,7 @@ class WorkerToolchainTest(unittest.TestCase):
             repo = Path(temp)
             self.assertIsNone(gates.worker_toolchain(repo, "TASK-019"))
             (repo / "target").mkdir()
-            with patch.object(gates, "rust_toolchain", return_value=(repo, repo)):
+            with patch.object(gates, "pinned_toolchain", return_value=(repo, repo)):
                 with self.assertRaisesRegex(ValueError, "target directory"):
                     gates.worker_toolchain(repo, "TASK-009")
 
