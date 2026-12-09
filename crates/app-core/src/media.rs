@@ -31,6 +31,8 @@ const MAX_TEXT_CHARS: usize = 200;
 // characters that sanitization removes.
 const MAX_TEXT_INPUT_CHARS: usize = 4_096;
 const MAX_ARTISTS_PROCESSED: usize = 64;
+// A reply with more metadata keys than this is rejected as hostile.
+const MAX_METADATA_ENTRIES: usize = 256;
 const MAX_PLAYERS_PER_POLL: usize = 64;
 const MAX_CONCURRENT_PLAYER_READS: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -65,6 +67,8 @@ pub struct PlayerSnapshot {
     pub bus_name: String,
     pub title: String,
     pub artist: String,
+    /// Sanitized and bounded like the other text fields. Not part of `Track`.
+    pub album: String,
     pub state: PlaybackState,
 }
 
@@ -313,7 +317,10 @@ fn sorted_mpris_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
 
 #[derive(Default)]
 struct PlayerScan {
-    offset: usize,
+    /// Last name read in the previous window. The next window resumes after
+    /// it, so a name that appears or disappears elsewhere in the sorted list
+    /// cannot shift the cursor across the window boundary.
+    cursor: Option<String>,
     snapshots: HashMap<String, PlayerSnapshot>,
 }
 
@@ -322,19 +329,22 @@ impl PlayerScan {
         self.snapshots
             .retain(|name, _| names.binary_search(name).is_ok());
         if names.is_empty() {
-            self.offset = 0;
+            self.cursor = None;
             return Vec::new();
         }
 
-        let start = self.offset % names.len();
+        let start = match &self.cursor {
+            Some(last) => names.partition_point(|name| name.as_str() <= last.as_str()),
+            None => 0,
+        } % names.len();
         let count = names.len().min(MAX_PLAYERS_PER_POLL);
-        self.offset = (start + count) % names.len();
         let window: Vec<_> = names[start..]
             .iter()
             .chain(&names[..start])
             .take(count)
             .map(String::as_str)
             .collect();
+        self.cursor = window.last().map(|name| (*name).to_owned());
         // A failed refresh must not leave an older snapshot in contention.
         for name in &window {
             self.snapshots.remove(*name);
@@ -369,8 +379,11 @@ async fn read_players(conn: &Connection, scan: &mut PlayerScan) -> anyhow::Resul
         }
         while let Some(joined) = reads.join_next().await {
             match joined {
-                Ok((_, Ok(Some(player)))) => scan.record(player),
-                Ok((_, Ok(None))) => {}
+                Ok((_, Ok(Ok(Some(player))))) => scan.record(player),
+                Ok((_, Ok(Ok(None)))) => {}
+                // A transport failure means the bus is gone, not that one
+                // player is. Fail the poll so the caller reports unavailable.
+                Ok((_, Ok(Err(error)))) => return Err(error).context("Read MPRIS player"),
                 Ok((bus_name, Err(_))) => {
                     tracing::debug!(%bus_name, "Timed out reading MPRIS player");
                 }
@@ -383,23 +396,73 @@ async fn read_players(conn: &Connection, scan: &mut PlayerScan) -> anyhow::Resul
     Ok(())
 }
 
-async fn read_player(conn: &Connection, bus_name: &str) -> Option<PlayerSnapshot> {
-    let proxy = Proxy::new(conn, bus_name, OBJECT_PATH, PLAYER_INTERFACE)
-        .await
-        .ok()?;
+/// Reads one player. `Ok(None)` means the player is gone or unreadable. `Err`
+/// means the bus connection failed, which is not a per-player condition.
+async fn read_player(conn: &Connection, bus_name: &str) -> zbus::Result<Option<PlayerSnapshot>> {
+    let proxy = match Proxy::new(conn, bus_name, OBJECT_PATH, PLAYER_INTERFACE).await {
+        Ok(proxy) => proxy,
+        Err(error) => return player_gone(conn, error),
+    };
     // A player can disappear between listing and reading; skip it.
-    let status = proxy.get_property::<String>("PlaybackStatus").await.ok()?;
-    let state = PlaybackState::parse(&status)?;
+    let status = match proxy.get_property::<String>("PlaybackStatus").await {
+        Ok(status) => status,
+        Err(error) => return player_gone(conn, error),
+    };
+    let Some(state) = PlaybackState::parse(&status) else {
+        return Ok(None);
+    };
     // A failed property read means the player disappeared or is unreadable;
     // only missing fields within a successfully read map use empty fallbacks.
-    let metadata: HashMap<String, OwnedVariant> = proxy.get_property("Metadata").await.ok()?;
-    let (title, artist) = metadata_text(&metadata);
+    let metadata: HashMap<String, OwnedVariant> = match proxy.get_property("Metadata").await {
+        Ok(metadata) => metadata,
+        Err(error) => return player_gone(conn, error),
+    };
+    Ok(snapshot_from_metadata(bus_name, state, &metadata))
+}
+
+/// Builds a player snapshot from a decoded `Metadata` map. zbus has already
+/// decoded the whole reply, so the key-count limit is applied before any
+/// per-field work. An oversized reply yields no snapshot.
+fn snapshot_from_metadata(
+    bus_name: &str,
+    state: PlaybackState,
+    metadata: &HashMap<String, OwnedVariant>,
+) -> Option<PlayerSnapshot> {
+    if metadata.len() > MAX_METADATA_ENTRIES {
+        tracing::debug!(%bus_name, "Ignored MPRIS player with oversized metadata");
+        return None;
+    }
+    let (title, artist) = metadata_text(metadata);
     Some(PlayerSnapshot {
         bus_name: bus_name.to_owned(),
         title,
         artist,
+        album: metadata_album(metadata),
         state,
     })
+}
+
+/// Only a closed connection or a connection-level I/O failure is a transport
+/// failure. Any other error on one name, including a wrong-typed reply from a
+/// broken or hostile player, skips that player and keeps the bus healthy.
+fn player_gone(conn: &Connection, error: zbus::Error) -> zbus::Result<Option<PlayerSnapshot>> {
+    if conn.is_closed()
+        || matches!(
+            error,
+            zbus::Error::InputOutput(_) | zbus::Error::Connection(..) | zbus::Error::Handshake(_)
+        )
+    {
+        return Err(error);
+    }
+    tracing::debug!(%error, "Skipped unreadable MPRIS player");
+    Ok(None)
+}
+
+fn metadata_album(metadata: &HashMap<String, OwnedVariant>) -> String {
+    match metadata.get("xesam:album").map(|value| &**value) {
+        Some(Variant::Str(album)) => sanitize_text(album),
+        _ => String::new(),
+    }
 }
 
 fn metadata_text(metadata: &HashMap<String, OwnedVariant>) -> (String, String) {
@@ -461,6 +524,7 @@ mod tests {
             bus_name: format!("{PREFIX}{bus}"),
             title: format!("{bus} title"),
             artist: "artist".into(),
+            album: String::new(),
             state,
         }
     }
@@ -746,6 +810,82 @@ mod tests {
         assert_eq!(seen[1], MIN_RETRY * 2);
         assert!(seen.iter().all(|d| *d <= MAX_RETRY));
         assert_eq!(*seen.last().unwrap(), MAX_RETRY);
+    }
+
+    /// A name set that keeps 65 persistent players and churns transient names
+    /// before, inside and after the cursor. Every persistent name must still be
+    /// read at least once in any two consecutive polls.
+    #[test]
+    fn rotating_scan_resumes_after_last_name_across_65_name_shifts() {
+        use std::collections::BTreeSet;
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let persistent: Vec<String> = (0..65).map(|i| format!("{PREFIX}p{i:03}")).collect();
+        let mut names: BTreeSet<String> = persistent.iter().cloned().collect();
+        let mut transient: Vec<String> = Vec::new();
+        let mut scan = PlayerScan::default();
+        let mut last_read: HashMap<String, usize> = HashMap::new();
+        for poll in 0..400 {
+            match next() % 4 {
+                0 if names.len() < 128 => {
+                    let letter = char::from(b'a' + (next() % 26) as u8);
+                    let name = format!("{PREFIX}{letter}{:04}", next() % 10_000);
+                    if names.insert(name.clone()) {
+                        transient.push(name);
+                    }
+                }
+                1 if !transient.is_empty() => {
+                    let index = (next() % transient.len() as u64) as usize;
+                    names.remove(&transient.swap_remove(index));
+                }
+                _ => {}
+            }
+            let sorted: Vec<String> = names.iter().cloned().collect();
+            for name in scan.begin_poll(&sorted) {
+                last_read.insert(name.to_owned(), poll);
+            }
+            if poll >= 1 {
+                for name in &persistent {
+                    assert!(
+                        last_read.get(name).is_some_and(|&seen| poll - seen <= 1),
+                        "{name} was not read in polls {} and {poll}",
+                        poll - 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_key_count_limit_is_applied_before_snapshot_fields() {
+        let at_limit: HashMap<String, OwnedVariant> = (0..MAX_METADATA_ENTRIES)
+            .map(|i| (format!("x:{i}"), str_var("v")))
+            .collect();
+        assert!(snapshot_from_metadata("bus", PlaybackState::Playing, &at_limit).is_some());
+
+        let mut oversized = at_limit;
+        oversized.insert("x:over".into(), str_var("Injected title"));
+        assert!(snapshot_from_metadata("bus", PlaybackState::Playing, &oversized).is_none());
+    }
+
+    #[test]
+    fn hostile_album_is_sanitized_and_bounded_in_snapshot() {
+        let hostile = format!("Night\u{202E}\n{}", "x ".repeat(1_000));
+        let map = HashMap::from([("xesam:album".to_owned(), str_var(&hostile))]);
+        let snapshot = snapshot_from_metadata("bus", PlaybackState::Paused, &map).unwrap();
+        assert!(snapshot.album.starts_with("Night x x"));
+        assert!(!snapshot.album.contains('\u{202E}'));
+        assert!(snapshot.album.chars().count() <= MAX_TEXT_CHARS);
+        assert!(!snapshot.album.ends_with(' '));
+
+        let scalar_album = HashMap::from([("xesam:album".to_owned(), list_var(&["not text"]))]);
+        let snapshot = snapshot_from_metadata("bus", PlaybackState::Paused, &scalar_album);
+        assert_eq!(snapshot.unwrap().album, "");
     }
 
     #[tokio::test]
