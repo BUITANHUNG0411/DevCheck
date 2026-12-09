@@ -1,4 +1,8 @@
-use devdeck_core::{App, profiles::RunProfile};
+use devdeck_core::{
+    App,
+    focus::{FocusAction, FocusRecord, FocusStatus, FocusTotal},
+    profiles::RunProfile,
+};
 use devdeck_terminal::{Launch, Session};
 use std::{
     collections::BTreeMap,
@@ -38,6 +42,57 @@ fn desktop_shell() -> PathBuf {
         .map(PathBuf::from)
         .filter(|shell| shell.is_absolute() && shell.is_file())
         .unwrap_or_else(|| "/bin/bash".into())
+}
+
+#[tauri::command]
+async fn focus_status(core: State<'_, Core>) -> CommandResult<FocusStatus> {
+    active_core(&*core.read().await)?
+        .focus_status()
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn focus_start(
+    core: State<'_, Core>,
+    minutes: u16,
+    project: Option<String>,
+) -> CommandResult<FocusStatus> {
+    active_core(&*core.read().await)?
+        .start_focus(minutes, project.as_deref())
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn focus_change(
+    core: State<'_, Core>,
+    id: String,
+    action: FocusAction,
+) -> CommandResult<FocusStatus> {
+    active_core(&*core.read().await)?
+        .change_focus(&id, action)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn focus_history(
+    core: State<'_, Core>,
+    before: Option<String>,
+) -> CommandResult<Vec<FocusRecord>> {
+    active_core(&*core.read().await)?
+        .focus_history(before.as_deref())
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn focus_statistics(core: State<'_, Core>) -> CommandResult<Vec<FocusTotal>> {
+    active_core(&*core.read().await)?
+        .focus_statistics()
+        .await
+        .map_err(readable)
 }
 
 #[tauri::command]
@@ -263,6 +318,11 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         run_profile_save,
         run_profile_delete,
         run_profile_start,
+        focus_status,
+        focus_start,
+        focus_change,
+        focus_history,
+        focus_statistics,
     ])
 }
 

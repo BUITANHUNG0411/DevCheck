@@ -2,6 +2,7 @@ import { ArrowRight, ChevronRight, CircleDot, Folder, Pencil, Plus, RotateCcw, S
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { desktop, errorMessage, finished, terminalApi, type Session } from './terminal-api';
+import { Focus, FocusSummary, useFocus } from './Focus';
 import { Projects } from './Projects';
 import { TerminalView } from './TerminalView';
 import { PANES, selectSession, type Pane, type PaneIds } from './terminal-selection';
@@ -24,6 +25,7 @@ function App() {
   const focusHeading = useRef(false);
   const theme = useTheme();
   const media = useNowPlaying();
+  const focus = useFocus(page === 'Focus' || page === 'Overview');
   const terminalPage = page === 'Overview' || page === 'Terminal';
   const [listStatus, setListStatus] = useState<ListStatus>({ kind: desktop ? 'loading' : 'unavailable' });
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -299,7 +301,7 @@ function App() {
           <h1 id="page-heading" ref={headingRef} tabIndex={-1}>{page}</h1>
           {terminalPage && <button className="primary" disabled={!desktop || busy} onClick={createTerminal}><Plus size={18} /> New terminal</button>}
         </section>
-        {page === 'Overview' && <Dashboard terminals={terminalStatus} nowPlaying={<NowPlayingBody {...media} />} />}
+        {page === 'Overview' && <Dashboard terminals={terminalStatus} focus={<FocusSummary {...focus} />} nowPlaying={<NowPlayingBody {...media} />} />}
         {workspace && <div className="panel workspace-controls">
           {terminalStatus}
           {showSplit
@@ -313,7 +315,8 @@ function App() {
           showLaunched(focusedPane, session);
           navigate('Terminal');
         }} />}
-        {(page === 'Focus' || page === 'Agents') && <UnavailableView page={page} />}
+        {page === 'Focus' && <Focus focus={focus} />}
+        {page === 'Agents' && <UnavailableView page={page} />}
         <div hidden={!terminalPage}>
           {error && !dialog && <div className="error" role="alert"><span>{error}</span><button className="icon-button" aria-label="Dismiss error" onClick={() => setError('')}><X size={16} /></button></div>}
           <section aria-label="Integrated terminal" className="terminal-panes"

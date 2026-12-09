@@ -17,7 +17,9 @@ pub struct ProjectRecord {
     pub path: String,
 }
 
+mod focus;
 mod profiles;
+pub use focus::{FocusRecord, FocusSegment, FocusTotal};
 pub use profiles::RunProfileRecord;
 
 impl Store {

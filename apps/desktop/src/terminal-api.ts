@@ -118,3 +118,39 @@ export const runProfileApi = {
   start: (project: string, name: string, environment: Record<string, string>) =>
     invoke<Session>('run_profile_start', { project, name, environment }),
 };
+
+export interface FocusStatus {
+  timer: {
+    id: string;
+    projectPath: string | null;
+    remainingMs: number;
+    paused: boolean;
+  } | null;
+  checkpointError: boolean;
+}
+
+export interface FocusRecord {
+  id: string;
+  projectPath: string | null;
+  startedUtcMs: number;
+  status: 'completed' | 'interrupted';
+  elapsedMs: number;
+}
+
+export interface FocusTotal {
+  period: string;
+  today: boolean;
+  projectPath: string | null;
+  elapsedMs: number;
+  sessions: number;
+}
+
+export type FocusAction = 'pause' | 'resume' | 'finish' | 'discard';
+
+export const focusApi = {
+  status: () => invoke<FocusStatus>('focus_status'),
+  start: (minutes: number, project: string | null) => invoke<FocusStatus>('focus_start', { minutes, project }),
+  change: (id: string, action: FocusAction) => invoke<FocusStatus>('focus_change', { id, action }),
+  history: (before: string | null) => invoke<FocusRecord[]>('focus_history', { before }),
+  statistics: () => invoke<FocusTotal[]>('focus_statistics'),
+};

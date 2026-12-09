@@ -338,3 +338,40 @@ fn run_profile_ipc_is_main_only_and_validates_before_launch() {
     }
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
 }
+
+#[test]
+fn focus_ipc_is_main_only_and_routes_timer_history_and_statistics() {
+    let database = Database::new();
+    database.sql("conn.execute(\"INSERT INTO projects VALUES (1, '/tmp')\")");
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    for command in [
+        "focus_status",
+        "focus_start",
+        "focus_change",
+        "focus_history",
+        "focus_statistics",
+    ] {
+        let error = invoke(&other, command, "{}").unwrap_err();
+        assert!(error.contains("not allowed"), "{command}: {error}");
+    }
+    assert!(invoke(&main, "focus_status", "{}").is_ok());
+    let error = invoke(&main, "focus_start", r#"{"minutes":181}"#).unwrap_err();
+    assert!(error.contains("Choose 1 to 180 minutes"), "{error}");
+    let error = invoke(&main, "focus_change", r#"{"id":"../1","action":"finish"}"#).unwrap_err();
+    assert!(error.contains("Invalid focus session ID"), "{error}");
+
+    invoke(&main, "focus_start", r#"{"minutes":25,"project":"1"}"#).unwrap();
+    for action in ["pause", "resume", "finish", "finish"] {
+        invoke(
+            &main,
+            "focus_change",
+            &format!(r#"{{"id":"1","action":"{action}"}}"#),
+        )
+        .unwrap();
+    }
+    assert!(invoke(&main, "focus_history", r#"{"before":null}"#).is_ok());
+    assert!(invoke(&main, "focus_statistics", "{}").is_ok());
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}

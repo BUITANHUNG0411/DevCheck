@@ -1,3 +1,4 @@
+pub mod focus;
 pub mod git;
 pub mod media;
 pub mod profiles;
@@ -39,6 +40,7 @@ pub struct App {
     admission: Arc<watch::Sender<Admission>>,
     /// `None` for an App assembled without a media monitor (tests).
     media: Option<media::Monitor>,
+    focus: Option<focus::Handle>,
 }
 
 /// Launch admission. `pending` counts launch tasks that have not resolved yet;
@@ -86,7 +88,10 @@ impl App {
             .context("DevDeck already owns this data directory")?;
         let store = Store::open(&data.join("devdeck.sqlite")).await?;
         let (engine, changes) = Engine::new(store.recover().await?);
+        store.recover_focus().await?;
+        let focus = focus::Handle::spawn(store.clone(), ownership.try_clone()?);
         let mut app = Self::assemble(store, Arc::new(engine), changes, ownership);
+        app.focus = Some(focus);
         app.media = Some(media);
         Ok(app)
     }
@@ -121,6 +126,7 @@ impl App {
             store,
             admission,
             media: None,
+            focus: None,
         }
     }
 
@@ -139,10 +145,16 @@ impl App {
     /// [`App::shutdown`] to stop running terminals.
     pub async fn close(mut self) -> Result<()> {
         self.close_admission();
-        self.persistence
+        let focus = match self.focus.take() {
+            Some(focus) => focus.close().await,
+            None => Ok(()),
+        };
+        let persistence = self
+            .persistence
             .close()
             .await
-            .context("Terminal persistence task failed")
+            .context("Terminal persistence task failed");
+        focus.and(persistence)
     }
 
     fn close_admission(&self) {

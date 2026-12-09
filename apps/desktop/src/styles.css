@@ -259,3 +259,8 @@ dialog form { gap: 1rem; }
 [aria-labelledby='run-profiles-heading'] { display: grid; gap: 12px; }
 [aria-labelledby='run-profiles-heading'] fieldset { min-width: 0; border: 1px solid var(--line); }
 [aria-labelledby='run-profiles-heading'] fieldset .project-actions { justify-content: start; padding-block: 4px; }
+
+.focus-view { display: grid; gap: 1rem; }
+.focus-view [role="timer"] { font-size: 2rem; font-variant-numeric: tabular-nums; }
+.focus-view .pane-actions { flex-wrap: wrap; margin-top: 0.75rem; }
+.focus-view select { max-width: 100%; }

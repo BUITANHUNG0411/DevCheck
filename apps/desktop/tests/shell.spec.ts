@@ -753,3 +753,59 @@ test('TASK-015 keeps cleanup available for a finished run until the retry succee
     { command: 'terminal_stop', args: { id: 'cancelled-run' } },
   ]);
 });
+
+test('Focus controls an attributed timer across navigation and shows completed statistics', async ({ page }) => {
+  await page.addInitScript(() => {
+    let timer: { id: string; projectPath: string; remainingMs: number; paused: boolean } | null = null;
+    let completed = false;
+    const route = async (command: string, args: { minutes?: number; project?: string; id?: string; action?: string } = {}) => {
+      switch (command) {
+        case 'terminal_list': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [{ id: '17', path: '/work/project', available: true }];
+        case 'focus_status': return { timer, checkpointError: false };
+        case 'focus_start':
+          if (args.minutes !== 2 || args.project !== '17') throw new Error('Incorrect timer settings');
+          timer = { id: '1', projectPath: '/work/project', remainingMs: 120_000, paused: false };
+          return { timer, checkpointError: false };
+        case 'focus_change':
+          if (!timer || args.id !== timer.id) throw new Error('Incorrect timer ID');
+          if (args.action === 'pause') timer = { ...timer, paused: true, remainingMs: 60_000 };
+          else if (args.action === 'resume') timer = { ...timer, paused: false };
+          else if (args.action === 'finish') {
+            completed = true;
+            timer = null;
+          } else throw new Error('Incorrect action');
+          return { timer, checkpointError: false };
+        case 'focus_history': return completed
+          ? [{ id: '1', projectPath: '/work/project', startedUtcMs: 1_710_045_000_000, status: 'completed', elapsedMs: 60_000 }]
+          : [];
+        case 'focus_statistics': return completed
+          ? [{ period: 'week', today: false, projectPath: '/work/project', elapsedMs: 60_000, sessions: 1 }]
+          : [];
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
+  });
+  await page.goto(appUrl);
+  const navigation = page.getByRole('navigation', { name: 'Workspace' });
+  const overview = navigation.getByRole('button', { name: 'Overview' });
+  const focus = navigation.getByRole('button', { name: 'Focus' });
+  await focus.click();
+  await expect(page.getByRole('spinbutton', { name: 'Duration in minutes' })).toHaveValue('25');
+  await page.getByRole('spinbutton', { name: 'Duration in minutes' }).fill('2');
+  await page.getByRole('combobox', { name: 'Project' }).selectOption('17');
+  await page.getByRole('button', { name: 'Start focus' }).click();
+  await expect(page.getByRole('timer')).toHaveText('2:00');
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.getByRole('timer')).toHaveText('1:00');
+  await overview.click();
+  await expect(page.getByRole('region', { name: 'Focus state' })).toContainText('Paused · 1:00 remaining');
+  await focus.click();
+  await page.getByRole('button', { name: 'Resume' }).click();
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
+  await page.getByRole('button', { name: 'Finish' }).click();
+  await expect(page.getByRole('region', { name: 'Focus history' })).toContainText('/work/project · 1 min · Completed');
+  await expect(page.getByRole('region', { name: 'Completed focus statistics' })).toContainText('This week · /work/project · 1 min · 1 session');
+});

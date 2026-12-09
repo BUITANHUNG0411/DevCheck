@@ -73,7 +73,6 @@ export function Appearance({ theme, chooseTheme, saveError }: ReturnType<typeof 
 }
 
 const integrationDescriptions = {
-  Focus: 'The focus timer is unavailable.',
   Agents: 'Agent management is unavailable.',
 };
 
@@ -143,7 +142,7 @@ export function NowPlayingBody({ status, error }: { status: NowPlaying | null; e
   </div>;
 }
 
-export function Dashboard({ terminals, nowPlaying }: { terminals: ReactNode; nowPlaying: ReactNode }) {
+export function Dashboard({ terminals, nowPlaying, focus }: { terminals: ReactNode; nowPlaying: ReactNode; focus: ReactNode }) {
   return <div className="dashboard">
     <DashboardCard title="Active terminals" icon={TerminalSquare}>{terminals}</DashboardCard>
     <DashboardCard title="Recent projects" icon={Folder}>
@@ -152,10 +151,7 @@ export function Dashboard({ terminals, nowPlaying }: { terminals: ReactNode; now
         <p className="muted">Requires project registration.</p>
       </>}
     </DashboardCard>
-    <DashboardCard title="Focus state" icon={Clock3}>
-      <p className="state-label unavailable">Unavailable</p>
-      <p className="muted">Requires focus tracking.</p>
-    </DashboardCard>
+    <DashboardCard title="Focus state" icon={Clock3}>{focus}</DashboardCard>
     <DashboardCard title="Now playing" icon={Music2}>{nowPlaying}</DashboardCard>
   </div>;
 }
