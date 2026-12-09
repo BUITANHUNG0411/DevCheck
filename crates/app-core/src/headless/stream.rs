@@ -1,5 +1,6 @@
 use super::{AiProvider, Outcome};
 use serde_json::Value;
+use std::collections::HashMap;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 const MAX_LINE: u64 = 128 * 1024;
@@ -19,6 +20,7 @@ pub(super) async fn read(reader: impl AsyncRead + Unpin, provider: AiProvider) -
     let mut turn = false;
     let mut denied = false;
     let mut failed = false;
+    let mut items = HashMap::new();
     loop {
         line.clear();
         match (&mut reader)
@@ -50,9 +52,7 @@ pub(super) async fn read(reader: impl AsyncRead + Unpin, provider: AiProvider) -
                     (&Value::Null, None)
                 }
                 "item.started" | "item.updated" | "item.completed"
-                    if turn
-                        && nonempty(&event["item"]["id"])
-                        && nonempty(&event["item"]["type"]) =>
+                    if turn && codex_item(kind, &event["item"], &mut items) =>
                 {
                     (&event["item"], None)
                 }
@@ -64,10 +64,13 @@ pub(super) async fn read(reader: impl AsyncRead + Unpin, provider: AiProvider) -
                 {
                     (&Value::Null, Some(true))
                 }
-                "turn.failed" if turn && nonempty(&event["error"]["message"]) => {
+                "turn.failed" if started && provider_message(&event["error"]) => {
                     (&event["error"], Some(false))
                 }
-                "error" if turn && nonempty(&event["message"]) => {
+                "error"
+                    if started
+                        && (provider_message(&event) || provider_message(&event["error"])) =>
+                {
                     failed = true;
                     (&event, None)
                 }
@@ -132,6 +135,9 @@ pub(super) async fn read(reader: impl AsyncRead + Unpin, provider: AiProvider) -
         terminal = result;
     }
     match terminal {
+        // A Codex provider error (for example quota or auth) ends the attempt
+        // without a terminal event. It is a provider failure, not a protocol error.
+        None if failed && matches!(provider, AiProvider::Codex) => Outcome::Failed,
         None => Outcome::InvalidStream,
         Some(_) if denied => Outcome::Denied,
         Some(true) if !failed => Outcome::Succeeded,
@@ -143,15 +149,53 @@ fn nonempty(value: &Value) -> bool {
     value.as_str().is_some_and(|text| !text.is_empty())
 }
 
-fn is_denied(action: &Value) -> bool {
-    if action["type"] == "agent_message" || action["type"] == "reasoning" {
+/// Accepts a provider error given as a non-empty string or as an object with a message.
+fn provider_message(value: &Value) -> bool {
+    nonempty(value) || nonempty(&value["message"])
+}
+
+/// Validates a Codex item against its per-type schema and the item lifecycle.
+/// Items may be started, updated and completed; a completed item is final, an
+/// id keeps one type, and a second start for the same id is a protocol error.
+/// Item types without a schema here are accepted as before.
+fn codex_item(kind: &str, item: &Value, seen: &mut HashMap<String, (String, bool)>) -> bool {
+    let (Some(id), Some(item_type)) = (item["id"].as_str(), item["type"].as_str()) else {
+        return false;
+    };
+    if id.is_empty() || item_type.is_empty() {
         return false;
     }
+    let schema = match item_type {
+        "agent_message" => item["text"].is_string(),
+        "command_execution" => nonempty(&item["command"]) && nonempty(&item["status"]),
+        _ => true,
+    };
+    if !schema {
+        return false;
+    }
+    if let Some((previous, completed)) = seen.get(id)
+        && (*completed || previous != item_type || kind == "item.started")
+    {
+        return false;
+    }
+    seen.insert(
+        id.to_owned(),
+        (item_type.to_owned(), kind == "item.completed"),
+    );
+    true
+}
+
+fn is_denied(action: &Value) -> bool {
+    // Refusal parts count for every item type, including agent messages.
     if action["content"]
         .as_array()
         .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
     {
         return true;
+    }
+    // Message and reasoning prose is not a policy signal beyond refusal parts.
+    if action["type"] == "agent_message" || action["type"] == "reasoning" {
+        return false;
     }
     for field in [action, &action["error"], &action["result"]] {
         if ["status", "code", "type", "subtype"]

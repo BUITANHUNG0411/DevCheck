@@ -2,6 +2,8 @@ use super::*;
 use std::{fs, path::Path, process::Command};
 use tokio::time::sleep;
 
+mod stream_contract;
+
 const START: &str = concat!(
     "{\"type\":\"thread.started\",\"thread_id\":\"fixture\"}\n",
     "{\"type\":\"turn.started\"}\n",
@@ -560,12 +562,18 @@ async fn headless_aggregate_stream_limit_rejects_individually_valid_lines() {
         "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"fixture\",\"type\":\"agent_message\",\"text\":\"{}\"}}}}\n",
         "x".repeat(65536)
     );
-    let below = format!("{START}{}{COMPLETE}", event.repeat(32));
+    // Each item keeps a unique id so every line is a valid, distinct item.
+    let unique = |count: usize| -> String {
+        (0..count)
+            .map(|index| event.replace("\"fixture\"", &format!("\"fixture{index}\"")))
+            .collect()
+    };
+    let below = format!("{START}{}{COMPLETE}", unique(32));
     assert_eq!(
         stream::read(below.as_bytes(), AiProvider::Codex).await,
         Outcome::Succeeded
     );
-    let beyond = format!("{START}{}{COMPLETE}", event.repeat(512));
+    let beyond = format!("{START}{}{COMPLETE}", unique(512));
     assert_eq!(
         stream::read(beyond.as_bytes(), AiProvider::Codex).await,
         Outcome::InvalidStream

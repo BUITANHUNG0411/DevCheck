@@ -35,7 +35,7 @@ def exercise(driver, directory, units, binary, display, title, *, deadline_case)
 IFS= read -r prompt || [ -n "$prompt" ] || exit 11
 [ "$prompt" = 'native synthetic prompt' ] || exit 12
 printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}' '{"type":"turn.started"}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"fixture","type":"command_execution","status":"denied"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"fixture","type":"command_execution","command":"touch denied","status":"denied"}}'
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
 """)
     fixture.chmod(0o700)
