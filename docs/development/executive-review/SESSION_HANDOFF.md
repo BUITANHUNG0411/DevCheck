@@ -10,6 +10,11 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 ~19:30 (supervises everything below) — loop running; TASK-020 accepted
+- Codex credits restored (decision A); loop resumed. TASK-020 **DONE by owner decision** (`73becf9`, backlog `06380ba`). Owner approved its deps serde_json/uuid/tempfile + python3 runtime (TASK-026 must declare python3). New standing rule in CLAUDE.md: crates already in Cargo.lock are auto-approved.
+- Worker sandbox note: Codex `workspace-write` has no network, so loopback-socket tests fail there; verify on the host, refund the attempt, and queue the host-verified patch with `requeue --candidate`.
+- Acceptance lists frozen for TASK-024..029 (`38d1eda`). Next: TASK-021, then 022, 023, 026 ...
+
 ## Update 2026-12-09 ~17:00 (supervises everything below) — loop PAUSED: Codex out of credits
 - **Tóm tắt (VI):** Đã xong TASK-016 và TASK-018. Codex hết credit nên runner không review hay chạy task được. TASK-018 được review bằng Opus dự phòng (ACCEPT) và tích hợp `6b35681`. Vòng lặp đã dừng, không tắt máy; xem `CURRENT_DECISION_REQUEST.md`.
 - TASK-016 DONE (`f52880a`); TASK-018 DONE (`6b35681`, backlog `fc8eb8f`; review artifact `task-018/opus-fallback-review.md`). Remaining: TASK-020..029; next in plan order TASK-020, TASK-026 also ready.
