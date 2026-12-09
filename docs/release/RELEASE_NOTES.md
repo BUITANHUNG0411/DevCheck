@@ -9,6 +9,8 @@ Status: draft prepared in TASK-025 (acceptance A2). TASK-028 completes the user 
 - **Focus statistics and daylight saving time.** Statistics use SQLite `localtime`, which applies the wrong DST rules for years outside SQLite's supported range (for example New York in 2040). Deferred after v1 (BL-044).
 - **Git LFS paths cannot be applied from a headless patch.** Any `filter` attribute on a patched path is refused (BL-066), and patches that touch `.gitattributes` are refused.
 - **Dropped log lines.** When stderr stalls, DevDeck drops log lines instead of blocking, and reports how many were dropped once output resumes (BL-006, BL-082).
+- **Quitting during a long command.** If a command such as preparing a headless snapshot is still running 5 s after quit, DevDeck exits without its final SQLite reconciliation and may leave a temporary snapshot copy; the next start recovers open sessions (BL-090).
+- **Deferred fixes.** BL-035, BL-041 (983/993 checks), BL-049 (verifier part), BL-058 (1112, 1120, status codes), BL-071 (stored provider reason) and BL-075 (rest) were deferred in TASK-025 with written reasons in `docs/development/BACKLOG.md`.
 - **Placeholder package metadata.** The RPM licence and homepage are placeholders until the owner decides them (BL-061).
 
 ## Owner-accepted risks
@@ -26,6 +28,7 @@ Each of these needs a process already running as the same user, unless stated ot
 | BL-067 | A concurrent edit by the same user between the clean-tree check and the patch write is not prevented. |
 | BL-077 | A stored patch tampered with in SQLite could create `.gitattributes` at apply through an old-style diff section. |
 | BL-083 | The headless namespace-retention retry (teardown unconfirmed) has no regression test yet. |
+| BL-086 | The MPRIS reader's size limits apply after zbus has decoded a reply, so a misbehaving session-bus player can make DevDeck decode a large reply (bounded by a 2 s timeout and 8 concurrent reads). |
 
 ## Before release (owner)
 
