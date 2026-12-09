@@ -23,6 +23,7 @@ DESKTOP = ROOT / "apps/desktop"
 FINISHED = {"terminated", "exited"}  # The two successful stop outcomes.
 OTHER_TITLE = "DevDeck TASK-010 untrusted window"
 PROBE_MODULE = "/assets/task-010-native.js"
+SHARED_BUILD = "DEVDECK_NATIVE_BUILD"  # Shared build directory; see build_native().
 
 
 def require(condition, message):
@@ -625,6 +626,21 @@ def run_native(binary, display, main_title, *, deadline_case, exercise=scenario)
 
 
 def build_native(directory, *, offline=False):
+    """Build the native test binary, or reuse one built earlier in a shared directory.
+
+    DEVDECK_NATIVE_BUILD (absolute directory, set by the supervising script) makes every
+    caller share one build: a finished build leaves `main-title` next to `cargo/`, and a later
+    call with an executable binary and that marker returns it without building. Every caller
+    passes the same overlay and probe, so one binary serves all of them. Without the variable
+    the build goes into `directory`, as before."""
+    shared = os.environ.get(SHARED_BUILD)
+    if shared:
+        directory = Path(shared)
+        require(directory.is_absolute(), f"{SHARED_BUILD} must be an absolute directory")
+        binary = directory / "cargo/debug/devdeck-desktop"
+        marker = directory / "main-title"
+        if os.access(binary, os.X_OK) and marker.is_file():
+            return binary, marker.read_text()
     assets = directory / "dist"
     subprocess.run(["node", "--input-type=module", "-e", """
 import { build } from 'vite';
@@ -660,6 +676,8 @@ await build({
                    env={**os.environ, "TAURI_CONFIG": json.dumps(overlay)}, check=True)
     binary = target / "debug/devdeck-desktop"
     require(os.access(binary, os.X_OK), f"Desktop binary was not built: {binary}")
+    if shared:
+        marker.write_text(main_title)
     return binary, main_title
 
 
