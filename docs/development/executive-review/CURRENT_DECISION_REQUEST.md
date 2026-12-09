@@ -1,4 +1,6 @@
-# Decision request — Codex workspace credits depleted (2026-12-09)
+# Decision request — Codex workspace credits depleted (2026-12-09) — DECIDED
+
+**Resolution:** owner chose a fallback: Claude Haiku codes with full task context, a fresh Claude Opus reviews read-only, a task that fails the loop check twice with Haiku switches to Claude Sonnet, and work returns to Codex when credits return (CLAUDE.md, AGENTS.md §13 Sonnet row). TASK-026 accepted (`b485cad`); TASK-022 running with Haiku.
 
 **Status:** Codex stopped at the start of TASK-022 attempt 1 with `usage_limit_exceeded` / `workspace_member_credits_depleted` ("Your workspace is out of credits"). The runner refunded the attempt and stopped (journal event 1158). This is confirmed quota exhaustion, not an implementation failure.
 
