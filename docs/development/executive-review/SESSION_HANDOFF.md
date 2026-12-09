@@ -10,6 +10,11 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 (supervises everything below) — TASK-021 accepted, TASK-026 in repair
+- TASK-021 **DONE** (`ce5b293`, backlog `0f8dcc9`): loop check paused it on regression 1128; owner chose A; supervisor fix + limited review. New standing rules in CLAUDE.md: loop check, supervisor fix of small single-area regressions (both branches).
+- TASK-026 (RPM): attempt 4 gates PASS, review REPAIR (A5 checksum publication test) → one repair round (attempt 5/6). RPM builds on the host; Tauri adds `/usr/lib/DevDeck/gstreamer-1.0/libgsttauriasset.so`, allowed explicitly in the verifier.
+- Next: TASK-022 (now unblocked), 023, 024, 025, 027-029.
+
 ## Update 2026-12-09 ~19:30 (supervises everything below) — loop running; TASK-020 accepted
 - Codex credits restored (decision A); loop resumed. TASK-020 **DONE by owner decision** (`73becf9`, backlog `06380ba`). Owner approved its deps serde_json/uuid/tempfile + python3 runtime (TASK-026 must declare python3). New standing rule in CLAUDE.md: crates already in Cargo.lock are auto-approved.
 - Worker sandbox note: Codex `workspace-write` has no network, so loopback-socket tests fail there; verify on the host, refund the attempt, and queue the host-verified patch with `requeue --candidate`.

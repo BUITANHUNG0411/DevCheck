@@ -1,4 +1,6 @@
-# Decision request — TASK-021 paused (2026-12-09)
+# Decision request — TASK-021 paused (2026-12-09) — DECIDED A, ACCEPTED
+
+**Resolution:** owner chose A. Supervisor fixed regression 1128 with regression tests; a limited review confirmed it; integrated as `ce5b293` on `devdeck/runner`. TASK-021 is DONE.
 
 **Status:** TASK-021 is BLOCKED (task-only pause), 4/6 attempts. The loop continues: TASK-026 (RPM) is the only runnable task and is running. TASK-022..025 and 027..029 wait on TASK-021.
 
