@@ -147,7 +147,7 @@ During Phase A, replace the placeholder below with the complete ordered task gra
 | TASK-023 | Provider integration | TASK-018, TASK-022 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-024 | Cross-layer verification | TASK-012, TASK-014, TASK-015, TASK-016, TASK-017, TASK-023, TASK-030 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-025 | Debugging and stabilization | TASK-024 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
-| TASK-026 | RPM build | TASK-006, TASK-010 | TODO | Codex | Keep attempt 2. Host independent check now fails at npm: tools/devdeck_verify/task-026.py:47-48 sets npm_config_userconfig and npm_config_globalconfig both to os.devnull, and npm aborts: 'double-loading config "/dev/null" as "global", previously loaded as "user"' (npm ci --offline exit 1). Point them at two distinct empty files  |
+| TASK-026 | RPM build | TASK-006, TASK-010 | TODO | Codex | Independent check exit 1 (tools/devdeck_verify/task-026.py): no diagnostic marker matched; see raw log [raw log failed-4a617760060bfcc5.log] [progress:c39e14cc3d56c419] |
 | TASK-027 | Clean Fedora release verification | TASK-025, TASK-026 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-028 | Documentation and traceability | TASK-027 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
 | TASK-029 | Release verdict and handover | TASK-028 | TODO | Codex | Approved acceptance in docs/MASTER_PLAN.md |
