@@ -10,6 +10,10 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 (supervises everything below) — TASK-023 accepted; TASK-024 in progress (Haiku)
+- TASK-023 **DONE** (`62bc0c3`, backlog `5d6fdac`): live smoke on the host — Codex UNVERIFIED (quota, confirmed), AGY UNVERIFIED (headless disabled by design). Release blockers BL-069 (rerun Codex smoke when credits return) and BL-070 (owner: does AGY ship in v1?).
+- TASK-024 (cross-layer verification, A1–A7): Haiku writes `tools/devdeck_verify/task-024-native.py` (journeys, load, shutdown, a11y, trust, recovery); the supervisor runs it on the host and hands release-blocking defects to TASK-025.
+
 ## Update 2026-12-09 (supervises everything below) — TASK-022 accepted; TASK-023 in progress (Haiku)
 - TASK-022 **DONE** (`58aaa62`, backlog `08587cd`): Haiku coder (3 rounds), Opus read-only reviews (REPAIR A6 → ACCEPT), supervisor fix (rollback hooks off). New dep edge app-core → sha2 (already locked).
 - TASK-023 (live provider smoke): Haiku writes `tools/devdeck_verify/task-023-live.py` + ignored live test; the supervisor runs it on the host. Expected now: Codex UNVERIFIED (workspace credits depleted), AGY headless UNVERIFIED (disabled by design, `headless.rs` installed_provider). A3 keeps those release gates blocked; rerun the Codex smoke when credits return, before TASK-029.
