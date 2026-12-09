@@ -72,6 +72,10 @@ FOLLOW-UP review findings that do not block their task under a frozen acceptance
 | BL-066 | owner | TASK-022 Opus review round 3 (follow-up) | Any `filter` attribute on a patched path is refused, so Git LFS-tracked paths can never be applied. Decide whether to support LFS. |
 | BL-067 | BACKLOG | TASK-022 reviews (accepted same-user risk) | Check-then-apply window: a concurrent edit by the same user between the clean-tree check and the write is not prevented. `missing_directories` uses blocking std::fs inside async code (bounded by patch path count). |
 | BL-068 | TASK-028 | TASK-022 design note | In v1 the allowed apply scope equals the project root (A2); there is no per-run scope. Record this in the user documentation. |
+| BL-069 | TASK-029 | TASK-023 live smoke (release gate) | **Release blocker until done:** rerun `python3 -I tools/devdeck_verify/task-023-live.py` when Codex credits return; Codex must be VERIFIED or the release verdict records it as unverified. |
+| BL-070 | owner | TASK-023 live smoke (release gate) | AGY is UNVERIFIED: headless AGY is disabled by design and the interactive PTY launch smoke is not automated. Decide whether AGY ships in v1; if it does, add a live interactive PTY smoke (extend task-018-native.py with a no-prompt launch check). |
+| BL-071 | TASK-025 | TASK-023 live smoke (product) | DevDeck records Codex `turn.failed` (e.g. out of credits) as `invalidStream` and stores no reason, so users cannot tell quota or auth failures from protocol errors. Classify provider error events as a provider failure with a redacted reason. Folds into BL-054 (Codex stream contract hardening). |
+| BL-072 | BACKLOG | TASK-023 Opus review (follow-up) | Redaction misses bare JWTs, long hex strings and `sess-` tokens; the live test panics (FAIL) instead of printing `state=registerFailed` when the synthetic repo path is invalid. |
 
 Notes:
 - TASK-009 decision-P review, journal event 740 (pool acquisition after the deadline): resolved by the TASK-030 bounded-loss rule plus A5; no separate entry.
