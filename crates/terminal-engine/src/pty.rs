@@ -179,6 +179,10 @@ pub(super) fn run(
         },
     };
     let cleanup = if child.handle.is_some() {
+        let unit = scope_unit(entry);
+        // A descendant may have activated the scope after the probe deadline.
+        // Adopt its identity so the name-based cleanup below can act on it.
+        adopt_late_scope(manager, &unit, entry, deadline);
         // Closing an unreleased launcher's input and collecting it leaves no target
         // processes. Give systemd time to unload that empty scope without signalling
         // a unit whose InvocationID we never confirmed.
@@ -364,6 +368,7 @@ fn require_user_manager(manager: &ScopeManager, is_run: bool) -> Result<()> {
 struct ScopeStatus {
     active: bool,
     invocation_id: Option<String>,
+    control_group: Option<String>,
 }
 
 fn scope_status(manager: &ScopeManager, unit: &str, deadline: Instant) -> Result<ScopeStatus> {
@@ -377,6 +382,8 @@ fn scope_status(manager: &ScopeManager, unit: &str, deadline: Instant) -> Result
             "ActiveState",
             "-p",
             "InvocationID",
+            "-p",
+            "ControlGroup",
             "--all",
             "--",
             unit,
@@ -415,7 +422,41 @@ fn scope_status(manager: &ScopeManager, unit: &str, deadline: Instant) -> Result
     Ok(ScopeStatus {
         active: state == "active",
         invocation_id,
+        control_group: property("ControlGroup")
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
     })
+}
+
+/// Adopts a scope that activated after the active-scope probe deadline (BL-042 A4).
+///
+/// The scope was launched under DevDeck's own `devdeck-<uuid>.scope` name. If it is
+/// active with an InvocationID by the time failure cleanup runs, record its identity so
+/// `reap_scope` can signal it. Never fails: errors only disable late adoption.
+fn adopt_late_scope(manager: &ScopeManager, unit: &str, entry: &Entry, deadline: Instant) {
+    if entry.scope_invocation.get().is_some() {
+        return;
+    }
+    for _ in 0..3 {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let bound = deadline.min(Instant::now() + CTL_LIMIT);
+        match scope_status(manager, unit, bound) {
+            Ok(status) if status.active && status.invocation_id.is_some() => {
+                let Some(id) = status.invocation_id.clone() else {
+                    return;
+                };
+                let _ = entry.scope_invocation.set(id);
+                let control_group = status.control_group;
+                take_scope_handle(manager, unit, entry, control_group, bound);
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%unit, %error, "Late scope adoption probe failed"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Waits until systemd reports the session scope active, proving scope assignment before use.
@@ -448,6 +489,8 @@ fn wait_for_scope(
         if let Some(id) = status.invocation_id.filter(|_| status.active) {
             // There is one activation handoff per session. Cleanup only reads this identity.
             let _ = entry.scope_invocation.set(id);
+            let control_group = status.control_group;
+            take_scope_handle(manager, unit, entry, control_group, probe_deadline);
             return Ok(exit);
         }
         // A short-lived command can finish and its empty scope can disappear
@@ -460,6 +503,42 @@ fn wait_for_scope(
             "systemd did not activate the terminal scope {unit}"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Resolves and opens the scope's cgroup handle once it is confirmed active (BL-042 A1).
+///
+/// Never fails the launch: if the handle is unavailable, cleanup falls back to the
+/// InvocationID-checked name-based path (BL-042 A6).
+fn take_scope_handle(
+    manager: &ScopeManager,
+    unit: &str,
+    entry: &Entry,
+    control_group: Option<String>,
+    probe_deadline: Instant,
+) {
+    let Some(cg) = control_group else {
+        return;
+    };
+    let handle = match crate::cgroup::ScopeHandle::open(Path::new("/sys/fs/cgroup"), &cg) {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::warn!(%unit, %error, "Scope cgroup handle unavailable; using name-based cleanup");
+            return;
+        }
+    };
+    // Re-check that the scope is still active and unchanged before trusting the handle.
+    match scope_status(manager, unit, probe_deadline) {
+        Ok(status)
+            if status.active
+                && status.invocation_id.as_deref()
+                    == entry.scope_invocation.get().map(|x| x.as_str()) =>
+        {
+            let _ = entry.scope_handle.set(handle);
+        }
+        _ => {
+            tracing::warn!(%unit, "Scope changed while opening cgroup handle; using name-based cleanup");
+        }
     }
 }
 
@@ -512,12 +591,26 @@ fn scope_action(
     Ok(true)
 }
 
+/// Kill the terminal scope. When a scope handle is held (BL-042 A2), signal the
+/// cgroup directly. Otherwise fall back to the name-based systemctl path (BL-042 A6).
 fn scope_kill(
     manager: &ScopeManager,
     entry: &Entry,
     signal: &str,
     deadline: Instant,
 ) -> Result<bool> {
+    if let Some(handle) = entry.scope_handle.get() {
+        let gone = match signal {
+            "SIGKILL" => handle.kill(),
+            "SIGHUP" => handle.signal(libc::SIGHUP),
+            other => bail!("Unsupported scope signal {other}"),
+        }
+        .context("Signal terminal scope through its cgroup")?;
+        return Ok(match gone {
+            crate::cgroup::Gone::Yes => false,
+            crate::cgroup::Gone::No => true,
+        });
+    }
     scope_action(
         manager,
         entry,
@@ -526,7 +619,31 @@ fn scope_kill(
     )
 }
 
+/// Reap the terminal scope. When a scope handle is held (BL-042 A2), kill through
+/// it and poll until the cgroup is empty, without issuing `systemctl stop`.
+/// Otherwise fall back to the name-based systemctl path (BL-042 A6).
 fn reap_scope_once(manager: &ScopeManager, entry: &Entry, deadline: Instant) -> Result<()> {
+    if let Some(handle) = entry.scope_handle.get() {
+        if !scope_kill(manager, entry, "SIGKILL", deadline)? {
+            return Ok(());
+        }
+        let bound = deadline.min(Instant::now() + CTL_LIMIT);
+        loop {
+            let Some(populated) = handle
+                .populated()
+                .context("Poll terminal scope population")?
+            else {
+                return Ok(());
+            };
+            if !populated {
+                return Ok(());
+            }
+            if Instant::now() >= bound {
+                bail!("Terminal scope still has processes after cgroup.kill");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     match scope_kill(manager, entry, "SIGKILL", deadline) {
         Ok(false) => return Ok(()),
         // An active AI scope can still contain descendants after its PTY child
@@ -544,7 +661,8 @@ fn reap_scope(manager: &ScopeManager, entry: &Entry, deadline: Instant, retry: b
     loop {
         match reap_scope_once(manager, entry, deadline) {
             Ok(()) => return Ok(()),
-            Err(error) if error.is::<ScopeReplaced>() || !retry => return Err(error),
+            Err(error) if error.is::<ScopeReplaced>() => return Err(error),
+            Err(error) if !retry && entry.stop_requested.get().is_none() => return Err(error),
             Err(error) => {
                 first_error.get_or_insert(error);
             }
@@ -1176,7 +1294,9 @@ fn finish(
     })?;
     match cleanup {
         Ok(()) => Ok(true),
-        Err(error) if retry || error.is::<ScopeReplaced>() => {
+        Err(error)
+            if retry || error.is::<ScopeReplaced>() || entry.stop_requested.get().is_some() =>
+        {
             tracing::error!(%error, "Terminal scope could not be stopped");
             Ok(false)
         }
@@ -1475,6 +1595,69 @@ esac
     }
 
     #[tokio::test]
+    async fn cancel_during_activation_still_cleans_a_late_activated_scope() {
+        // A shell is spawned straight into the (fake) scope, so its descendant runs
+        // before DevDeck confirms ownership. The first probe outlasts the 5 s
+        // activation window, so activation ends unconfirmed; the next probe, made by
+        // failure cleanup, reports the scope active (BL-042 A4).
+        let fixture = ScopeFixture::new();
+        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
+        let ctl = fixture.script(
+            "ctl",
+            r#"#!/bin/sh
+case "$2" in
+    show)
+        if [ ! -e "$0.checking" ]; then
+            : > "$0.checking"
+            sleep 6
+        fi
+        printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+        ;;
+    kill)
+        printf '%s\n' "$5" >> "$0.signals"
+        if [ "$5" = "SIGKILL" ] && [ -s "$(dirname "$0")/descendant.pid" ]; then
+            kill -9 "$(cat "$(dirname "$0")/descendant.pid")" 2>/dev/null
+        fi
+        ;;
+    stop) : > "$0.stopped";;
+esac
+"#,
+        );
+        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let mut launch = Launch::shell(fixture.0.clone(), "/bin/sh".into());
+        launch.args = vec![
+            "-c".into(),
+            "sleep 300 & echo $! > descendant.pid; : > target-ran".into(),
+        ];
+        let session = engine.register("cancel during activation", launch).unwrap();
+        engine.start(&session.id).unwrap();
+        fixture.wait_for("ctl.checking").await;
+        fixture.wait_for("descendant.pid").await;
+        engine.stop(&session.id).await.unwrap();
+        timeout(Duration::from_secs(8), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(fixture.0.join("ctl.stopped").exists());
+        let signals = fs::read_to_string(fixture.0.join("ctl.signals")).unwrap();
+        assert!(signals.contains("SIGKILL"));
+        let desc: u32 = fs::read_to_string(fixture.0.join("descendant.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        timeout(Duration::from_secs(1), async {
+            while PathBuf::from(format!("/proc/{desc}")).exists() {
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(engine.unreaped_scopes(), 0);
+    }
+
+    #[tokio::test]
     async fn stop_retries_scope_cleanup_when_hup_exits_the_child_but_a_descendant_survives() {
         const SUBREAPER: &str = "DEVDECK_TEST_SCOPE_SUBREAPER";
         if std::env::var_os(SUBREAPER).is_none() {
@@ -1729,6 +1912,58 @@ esac
         );
         assert!(requested.elapsed() < STOP_BUDGET);
         assert!(!Path::new(&format!("/proc/{}", ended.pid.unwrap())).exists());
+    }
+
+    #[tokio::test]
+    async fn stop_during_natural_exit_cleanup_keeps_cancel_retries() {
+        let fixture = ScopeFixture::new();
+        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
+        // Kill and the systemctl-stop fallback both fail transiently for the first
+        // three kill attempts. A failing kill alone is masked by the fallback stop.
+        let ctl = fixture.script(
+            "ctl",
+            r#"#!/bin/sh
+case "$2" in
+    show) printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';;
+    kill)
+        count=$( [ -e "$0.kills" ] && wc -l < "$0.kills" || echo 0 )
+        echo kill >> "$0.kills"
+        if [ "$count" -lt 3 ]; then
+            [ "$count" -eq 0 ] && sleep 0.5
+            exit 1
+        fi
+        ;;
+    stop)
+        count=$( [ -e "$0.kills" ] && wc -l < "$0.kills" || echo 0 )
+        [ "$count" -ge 3 ] || exit 1
+        ;;
+esac
+"#,
+        );
+        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let mut launch = Launch::shell(fixture.0.clone(), "/bin/sh".into());
+        launch.args = vec!["-c".into(), "exit 0".into()];
+        let session = engine.register("natural exit stop", launch).unwrap();
+        engine.start(&session.id).unwrap();
+        // The shell exits by itself; the first kill (which sleeps) is under way.
+        fixture.wait_for("ctl.kills").await;
+        engine.stop(&session.id).await.unwrap();
+        timeout(Duration::from_secs(8), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Two transient failures are retried within the cancel budget; the third
+        // kill and the following stop succeed. A single natural-exit retry gives 2.
+        let kills = fs::read_to_string(fixture.0.join("ctl.kills")).unwrap();
+        assert_eq!(
+            kills.lines().count(),
+            3,
+            "expected cancel retries to reach the third kill"
+        );
+        let ended = engine.session(&session.id).unwrap();
+        assert_eq!(ended.error, None);
+        assert_eq!(engine.unreaped_scopes(), 0);
     }
 
     async fn wait_running(engine: &Engine, id: &str) {

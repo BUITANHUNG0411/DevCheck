@@ -1,6 +1,7 @@
 pub mod directory;
 #[doc(hidden)]
 pub use pty::run_profile_exec_if_requested;
+mod cgroup;
 mod pty;
 #[doc(hidden)]
 pub mod test_support;
@@ -202,6 +203,7 @@ struct Entry {
     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
     stop_requested: OnceLock<Instant>,
     scope_invocation: OnceLock<String>,
+    scope_handle: OnceLock<crate::cgroup::ScopeHandle>,
     scope_cleanup_pending: AtomicBool,
     // Serializes cleanup with explicit retries. Only this engine's owned scopes
     // can be pending, and the flag tracks whether the direct child was collected.
@@ -836,6 +838,7 @@ impl Engine {
                 supervisor: Mutex::new(None),
                 stop_requested: OnceLock::new(),
                 scope_invocation: OnceLock::new(),
+                scope_handle: OnceLock::new(),
                 scope_cleanup_pending: AtomicBool::new(false),
                 pending_scope_cleanup: Mutex::new(None),
                 scope_diagnostic: Mutex::new(None),

@@ -111,6 +111,93 @@ async fn forced_stop_kills_descendants_in_scope() {
 }
 
 #[tokio::test]
+async fn cgroup_handle_cleanup_issues_no_name_based_kill_or_stop() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "devdeck-ctl-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let wrapper = dir.join("systemctl-log");
+    let log = dir.join("ctl.log");
+    let real = ScopeManager::default().ctl;
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manager = ScopeManager {
+        ctl: wrapper,
+        ..ScopeManager::default()
+    };
+    let (engine, _) = Engine::with_scope_manager(vec![], manager);
+    let launch = Launch {
+        executable: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "sleep 300 & echo $!; trap '' HUP; while :; do sleep 1; done".into(),
+        ],
+        cwd: std::env::current_dir().unwrap(),
+        kind: devdeck_terminal::SessionKind::Shell,
+        project_id: None,
+        agent_id: None,
+    };
+    let session = engine.register("handle", launch).unwrap();
+    engine.start(&session.id).unwrap();
+    wait_running(&engine, &session.id).await;
+    engine.stop(&session.id).await.unwrap();
+    timeout(Duration::from_secs(8), engine.join(&session.id))
+        .await
+        .expect("handle join timed out")
+        .unwrap();
+    assert!(!scope_exists(&session.id));
+    let output = engine.read(&session.id, 0).await.unwrap();
+    let text = String::from_utf8_lossy(&output.bytes);
+    let pid: i32 = text
+        .lines()
+        .find_map(|line| line.trim().parse().ok())
+        .expect("descendant pid was not printed");
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "descendant survived"
+    );
+
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(
+        log_text
+            .lines()
+            .any(|line| line.starts_with("--user show") || line.contains(" show ")),
+        "identity probes did not go through the ctl wrapper:\n{log_text}"
+    );
+    assert!(
+        !log_text
+            .lines()
+            .any(|line| line.contains(" kill ") || line.starts_with("--user kill")),
+        "cleanup signaled the scope by unit name through the ctl wrapper:\n{log_text}"
+    );
+    assert!(
+        !log_text
+            .lines()
+            .any(|line| line.contains(" stop ") || line.starts_with("--user stop")),
+        "cleanup stopped the scope by unit name through the ctl wrapper:\n{log_text}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn foreground_job_control_is_routed_to_the_scope() {
     let (engine, _) = Engine::new(vec![]);
     let session = engine.register("job", shell()).unwrap();
