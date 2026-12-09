@@ -1,6 +1,6 @@
 # Current decision request — TASK-015 run profiles: scope-signal identity (security)
 
-**Status:** OPEN (2026-12-09). Task-only pause: TASK-015 is BLOCKED (5/6 attempts) and the loop continues with TASK-016 and the rest. The previous request (TASK-014, decided A) is in this file's Git history.
+**Status:** decided: A (2026-12-09, owner). Accept attempt 5. Finding 1000 becomes an owner-accepted risk. The remaining findings go to BACKLOG, plus one item for a dedicated process-lifecycle hardening task before release, using the cgroup-handle approach from option B. Integration waits for the current TASK-016 attempt to end, because the runner needs an unchanged HEAD. The previous request (TASK-014, decided A) is in this file's Git history.
 
 ## Tóm tắt (tiếng Việt)
 TASK-015 qua gate ở cả 5 lượt, và lượt 3 chạy ổn định trong 10 lần trên host. Nhưng mỗi lần sửa phần huỷ/dọn scope lại phát sinh finding mới. Lượt 5 vẫn còn **1 finding SECURITY**: kiểm tra danh tính scope và lệnh kill/stop theo tên unit là hai bước rời nhau. Tôi dừng riêng task này để owner chọn. Candidate được giữ nguyên, chưa chấp nhận.
