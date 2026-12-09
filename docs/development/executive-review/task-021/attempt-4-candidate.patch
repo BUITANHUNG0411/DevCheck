@@ -1,0 +1,2999 @@
+diff --git a/apps/desktop/src-tauri/permissions/workspace.toml b/apps/desktop/src-tauri/permissions/workspace.toml
+index 46d9f99..21921bb 100644
+--- a/apps/desktop/src-tauri/permissions/workspace.toml
++++ b/apps/desktop/src-tauri/permissions/workspace.toml
+@@ -23,6 +23,9 @@ commands.allow = [
+     "headless_approve",
+     "headless_cancel",
+     "headless_attempts",
++    "headless_tasks",
++    "headless_task_save",
++    "headless_task_cancel",
+     "run_profile_list",
+     "run_profile_save",
+     "run_profile_delete",
+diff --git a/apps/desktop/src-tauri/src/ipc_tests.rs b/apps/desktop/src-tauri/src/ipc_tests.rs
+index 1209942..f29d4f4 100644
+--- a/apps/desktop/src-tauri/src/ipc_tests.rs
++++ b/apps/desktop/src-tauri/src/ipc_tests.rs
+@@ -448,3 +448,42 @@ fn headless_ipc_requires_local_window_and_prepared_approval() {
+     assert!(malformed.contains("Invalid project ID"), "{malformed}");
+     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+ }
++
++#[test]
++fn scheduler_ipc_validates_local_task_graph_and_has_no_apply_command() {
++    let database = Database::new();
++    database.sql("conn.execute(\"INSERT INTO projects (id, path) VALUES (1, '/fixture')\")");
++    let app = database.host();
++    let main = database.window(&app, "main");
++    let other = database.window(&app, "other");
++    let task = r#"{"project":"1","name":"build","dependencies":[]}"#;
++    for (cmd, args) in [
++        ("headless_task_save", task),
++        ("headless_tasks", r#"{"project":"1"}"#),
++        ("headless_task_cancel", r#"{"project":"1","task":"1"}"#),
++    ] {
++        let denied = invoke(&other, cmd, args).unwrap_err();
++        assert!(denied.contains("not allowed"), "{denied}");
++    }
++    let id = invoke(&main, "headless_task_save", task)
++        .unwrap()
++        .deserialize::<String>()
++        .unwrap();
++    let invalid =
++        format!(r#"{{"project":"1","task":"{id}","name":"cycle","dependencies":["{id}"]}}"#);
++    assert!(
++        invoke(&main, "headless_task_save", &invalid)
++            .unwrap_err()
++            .contains("depend on itself")
++    );
++    let listed = invoke(&main, "headless_tasks", r#"{"project":"1"}"#).unwrap();
++    let tauri::ipc::InvokeResponseBody::Json(json) = listed else {
++        panic!("Expected scheduled tasks as JSON");
++    };
++    assert!(json.contains(r#""name":"build""#), "{json}");
++    assert!(json.contains(r#""ready":true"#), "{json}");
++    assert!(invoke(&main, "headless_apply", r#"{"attempt":"1"}"#).is_err());
++    let cancel = format!(r#"{{"project":"1","task":"{id}"}}"#);
++    invoke(&main, "headless_task_cancel", &cancel).unwrap();
++    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
++}
+diff --git a/apps/desktop/src-tauri/src/main.rs b/apps/desktop/src-tauri/src/main.rs
+index 8d5c85e..da696b7 100644
+--- a/apps/desktop/src-tauri/src/main.rs
++++ b/apps/desktop/src-tauri/src/main.rs
+@@ -2,7 +2,7 @@ use devdeck_core::{
+     App,
+     ai_cli::{AiCli, AiProvider},
+     focus::{FocusAction, FocusRecord, FocusStatus, FocusTotal},
+-    headless::{Approval, Attempt},
++    headless::{Approval, Attempt, Task},
+     profiles::RunProfile,
+ };
+ use devdeck_terminal::{Launch, Session};
+@@ -177,11 +177,15 @@ async fn headless_prepare(
+     core: State<'_, Core>,
+     project: String,
+     provider: AiProvider,
++    task: Option<String>,
+ ) -> CommandResult<Approval> {
+-    active_core(&*core.read().await)?
+-        .prepare_headless(&project, provider)
+-        .await
+-        .map_err(readable)
++    let core = core.read().await;
++    let app = active_core(&core)?;
++    match task {
++        Some(task) => app.prepare_headless_task(&project, &task, provider).await,
++        None => app.prepare_headless(&project, provider).await,
++    }
++    .map_err(readable)
+ }
+ 
+ #[tauri::command]
+@@ -212,6 +216,40 @@ async fn headless_attempts(core: State<'_, Core>, project: String) -> CommandRes
+         .map_err(readable)
+ }
+ 
++#[tauri::command]
++async fn headless_tasks(core: State<'_, Core>, project: String) -> CommandResult<Vec<Task>> {
++    active_core(&*core.read().await)?
++        .headless_tasks(&project)
++        .await
++        .map_err(readable)
++}
++
++#[tauri::command]
++async fn headless_task_save(
++    core: State<'_, Core>,
++    project: String,
++    task: Option<String>,
++    name: String,
++    dependencies: Vec<String>,
++) -> CommandResult<String> {
++    active_core(&*core.read().await)?
++        .save_headless_task(&project, task.as_deref(), &name, dependencies)
++        .await
++        .map_err(readable)
++}
++
++#[tauri::command]
++async fn headless_task_cancel(
++    core: State<'_, Core>,
++    project: String,
++    task: String,
++) -> CommandResult<()> {
++    active_core(&*core.read().await)?
++        .cancel_headless_task(&project, &task)
++        .await
++        .map_err(readable)
++}
++
+ #[tauri::command]
+ async fn run_profile_list(
+     core: State<'_, Core>,
+@@ -384,6 +422,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+         headless_approve,
+         headless_cancel,
+         headless_attempts,
++        headless_tasks,
++        headless_task_save,
++        headless_task_cancel,
+         run_profile_list,
+         run_profile_save,
+         run_profile_delete,
+diff --git a/apps/desktop/src/HeadlessRuns.tsx b/apps/desktop/src/HeadlessRuns.tsx
+index 239d269..09c08d9 100644
+--- a/apps/desktop/src/HeadlessRuns.tsx
++++ b/apps/desktop/src/HeadlessRuns.tsx
+@@ -1,11 +1,12 @@
+ import { useEffect, useState, type FormEvent } from 'react';
+ import {
+   errorMessage, headlessApi,
+-  type AiProvider, type HeadlessApproval, type HeadlessAttempt, type Project,
++  type AiProvider, type HeadlessApproval, type HeadlessAttempt, type HeadlessTask, type Project,
+ } from './terminal-api';
+ 
+ const name = { codex: 'Codex', antigravity: 'Antigravity' };
+ const status: Record<HeadlessAttempt['state'], string> = {
++  queued: 'Queued',
+   running: 'Running',
+   succeeded: 'Completed',
+   failed: 'Provider run failed',
+@@ -17,23 +18,42 @@ const status: Record<HeadlessAttempt['state'], string> = {
+   timedOut: 'Timed out',
+ };
+ 
++const taskStatus: Record<HeadlessTask['state'], string> = {
++  pending: 'Waiting for applied prerequisites',
++  queued: 'Queued',
++  approvalRequired: 'Fresh approval required',
++  running: 'Running',
++  failed: 'Failed',
++  cancelled: 'Cancelled',
++  interrupted: 'Interrupted',
++  produced: 'Result produced. Waiting for integration.',
++  applied: 'Applied',
++};
++
+ export function HeadlessRuns({ project }: { project: Project }) {
+   const [provider, setProvider] = useState<AiProvider>('codex');
+   const [approval, setApproval] = useState<HeadlessApproval | null>(null);
+   const [attempts, setAttempts] = useState<HeadlessAttempt[]>([]);
++  const [tasks, setTasks] = useState<HeadlessTask[]>([]);
++  const [editing, setEditing] = useState<string | null>(null);
++  const [taskName, setTaskName] = useState('');
++  const [dependencies, setDependencies] = useState<string[]>([]);
+   const [busy, setBusy] = useState(false);
++  const [approving, setApproving] = useState(false);
+   const [error, setError] = useState('');
+   const [historyError, setHistoryError] = useState('');
+-  const running = attempts.some(attempt => attempt.state === 'running');
+ 
+   useEffect(() => {
+     let active = true;
+     let timer: ReturnType<typeof setTimeout>;
+     async function refresh() {
+       try {
+-        const result = await headlessApi.attempts(project.id);
++        const [history, scheduled] = await Promise.all([
++          headlessApi.attempts(project.id), headlessApi.tasks(project.id),
++        ]);
+         if (active) {
+-          setAttempts(result);
++          setAttempts(history);
++          setTasks(scheduled);
+           setHistoryError('');
+         }
+       } catch (failure) {
+@@ -61,14 +81,40 @@ export function HeadlessRuns({ project }: { project: Project }) {
+     }
+   }
+ 
++  function editTask(task: HeadlessTask | null) {
++    setEditing(task?.id ?? null);
++    setTaskName(task?.name ?? '');
++    setDependencies(task?.dependencies ?? []);
++  }
++
++  function saveTask(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    void run(async () => {
++      await headlessApi.saveTask(project.id, editing, taskName, dependencies);
++      editTask(null);
++      setTasks(await headlessApi.tasks(project.id));
++    });
++  }
++
+   function approve(event: FormEvent<HTMLFormElement>) {
+     event.preventDefault();
+     const prompt = new FormData(event.currentTarget).get('prompt');
+-    if (approval && typeof prompt === 'string') void run(async () => {
+-      await headlessApi.approve(approval.token, prompt);
++    if (approval && typeof prompt === 'string' && !approving) void submitApproval(approval, prompt);
++  }
++
++  async function submitApproval(snapshot: HeadlessApproval, prompt: string) {
++    setApproving(true);
++    setError('');
++    try {
++      await headlessApi.approve(snapshot.token, prompt);
+       setApproval(null);
+       setAttempts(await headlessApi.attempts(project.id));
+-    });
++      setTasks(await headlessApi.tasks(project.id));
++    } catch (failure) {
++      setError(errorMessage(failure));
++    } finally {
++      setApproving(false);
++    }
+   }
+ 
+   return <section className="panel project-panel" aria-labelledby="headless-heading">
+@@ -82,31 +128,66 @@ export function HeadlessRuns({ project }: { project: Project }) {
+       <p>Approved destinations: {approval.upstreams.join(', ') || 'None (offline)'}</p>
+       <label>Prompt<textarea name="prompt" required maxLength={16384} rows={4} /></label>
+       <div className="project-actions">
+-        <button className="primary" type="submit" disabled={busy}>Approve and run</button>
+-        <button type="button" disabled={busy} onClick={() => void run(async () => {
+-          try {
+-            await headlessApi.cancel(approval.token);
+-          } finally {
+-            setApproval(null);
+-          }
++        <button className="primary" type="submit" disabled={busy || approving}>{approval.task ? 'Approve and queue' : 'Approve and run'}</button>
++        <button type="button" disabled={busy || (approving && !!approval.task)} onClick={() => void run(async () => {
++          await headlessApi.cancel(approval.token);
++          setApproval(null);
+         })}>Discard snapshot</button>
+       </div>
+     </form> : <div className="project-actions">
+-      <label>Provider <select value={provider} disabled={busy || running}
++      <label>Provider <select value={provider} disabled={busy || approving}
+         onChange={event => setProvider(event.target.value === 'antigravity' ? 'antigravity' : 'codex')}>
+         <option value="codex">Codex</option>
+         <option value="antigravity">Antigravity</option>
+       </select></label>
+-      <button type="button" disabled={busy || running}
++      <button type="button" disabled={busy || approving}
+         onClick={() => void run(async () => setApproval(await headlessApi.prepare(project.id, provider)))}>
+         Prepare tracked snapshot
+       </button>
+     </div>}
++    <h3>Scheduled tasks</h3>
++    <form onSubmit={saveTask}>
++      <label>Task name <input name="taskName" required maxLength={120} value={taskName}
++        onChange={event => setTaskName(event.target.value)} /></label>
++      {tasks.some(task => task.id !== editing) && <label>Prerequisites
++        <select name="prerequisites" multiple value={dependencies} onChange={event => {
++          setDependencies(Array.from(event.currentTarget.selectedOptions, option => option.value));
++        }}>
++          {tasks.filter(task => task.id !== editing).map(task =>
++            <option key={task.id} value={task.id}>{task.name} (#{task.id})</option>)}
++        </select>
++      </label>}
++      <div className="project-actions">
++        <button type="submit" disabled={busy || approving || !!approval}>{editing ? 'Save task' : 'Add task'}</button>
++        {editing && <button type="button" onClick={() => editTask(null)}>Stop editing</button>}
++      </div>
++    </form>
++    {tasks.length > 0 && <ul className="project-paths" aria-label="Scheduled tasks">
++      {tasks.map(task => <li key={task.id}>
++        <span>{task.name} (#{task.id})</span>
++        {task.dependencies.length > 0 && <span>Prerequisites: {task.dependencies.map(id => `#${id}`).join(', ')}</span>}
++        <span role="status">{task.state === 'pending' && task.ready ? 'Ready for approval' : taskStatus[task.state]}</span>
++        {task.ready && <button type="button" disabled={busy || approving || !!approval}
++          onClick={() => void run(async () => setApproval(await headlessApi.prepare(project.id, provider, task.id)))}>
++          {task.state === 'failed' || task.state === 'interrupted' || task.state === 'cancelled'
++            ? 'Prepare retry' : 'Prepare task snapshot'}
++        </button>}
++        {task.state === 'pending' && <button type="button" disabled={busy || approving || !!approval}
++          onClick={() => editTask(task)}>Edit task</button>}
++        {['pending', 'queued', 'approvalRequired', 'running'].includes(task.state) &&
++          <button type="button" disabled={busy} onClick={() => void run(async () => {
++            await headlessApi.cancelTask(project.id, task.id);
++            setApproval(current => current?.task === task.id ? null : current);
++            setTasks(await headlessApi.tasks(project.id));
++          })}>Cancel task</button>}
++      </li>)}
++    </ul>}
+     {attempts.length > 0 && <ul className="project-paths" aria-label="Headless attempt history">
+       {attempts.map(attempt => <li key={attempt.id}>
+         <span>{name[attempt.provider]} · <code>{attempt.base.slice(0, 12)}</code></span>
++        {attempt.taskId && <span>Task #{attempt.taskId}</span>}
+         <span role="status">{status[attempt.state]}</span>
+-        {attempt.state === 'running' && <button type="button" disabled={busy}
++        {(attempt.state === 'queued' || attempt.state === 'running') && !attempt.taskId && <button type="button" disabled={busy}
+           onClick={() => void run(async () => {
+             await headlessApi.cancel(attempt.id);
+             setAttempts(await headlessApi.attempts(project.id));
+diff --git a/apps/desktop/src/terminal-api.ts b/apps/desktop/src/terminal-api.ts
+index d9ad3a6..423bc9c 100644
+--- a/apps/desktop/src/terminal-api.ts
++++ b/apps/desktop/src/terminal-api.ts
+@@ -174,20 +174,35 @@ export interface HeadlessApproval {
+   provider: AiProvider;
+   base: string;
+   upstreams: string[];
++  task?: string;
+ }
+ 
+ export interface HeadlessAttempt {
++  taskId?: string;
+   id: string;
+   provider: AiProvider;
+   base: string;
+-  state: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
++  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+     | 'denied' | 'invalidStream' | 'unavailable' | 'timedOut';
+ }
+ 
++export interface HeadlessTask {
++  id: string;
++  name: string;
++  state: 'pending' | 'queued' | 'approvalRequired' | 'running' | 'failed' | 'cancelled'
++    | 'interrupted' | 'produced' | 'applied';
++  ready: boolean;
++  dependencies: string[];
++}
++
+ export const headlessApi = {
+-  prepare: (project: string, provider: AiProvider) =>
+-    invoke<HeadlessApproval>('headless_prepare', { project, provider }),
++  prepare: (project: string, provider: AiProvider, task: string | null = null) =>
++    invoke<HeadlessApproval>('headless_prepare', { project, provider, task }),
+   approve: (token: string, prompt: string) => invoke<string>('headless_approve', { token, prompt }),
+   cancel: (handle: string) => invoke<void>('headless_cancel', { handle }),
+   attempts: (project: string) => invoke<HeadlessAttempt[]>('headless_attempts', { project }),
++  tasks: (project: string) => invoke<HeadlessTask[]>('headless_tasks', { project }),
++  saveTask: (project: string, task: string | null, name: string, dependencies: string[]) =>
++    invoke<string>('headless_task_save', { project, task, name, dependencies }),
++  cancelTask: (project: string, task: string) => invoke<void>('headless_task_cancel', { project, task }),
+ };
+diff --git a/apps/desktop/tests/shell.spec.ts b/apps/desktop/tests/shell.spec.ts
+index d306f9f..86b74a4 100644
+--- a/apps/desktop/tests/shell.spec.ts
++++ b/apps/desktop/tests/shell.spec.ts
+@@ -809,3 +809,245 @@ test('Focus controls an attributed timer across navigation and shows completed s
+   await expect(page.getByRole('region', { name: 'Focus history' })).toContainText('/work/project · 1 min · Completed');
+   await expect(page.getByRole('region', { name: 'Completed focus statistics' })).toContainText('This week · /work/project · 1 min · 1 session');
+ });
++
++test('TASK-021 keeps a long standalone run cancellable after 51 newer attempts settle', async ({ page }) => {
++  await page.addInitScript(() => {
++    const project = { id: '17', path: '/work/project', available: true };
++    const settled = Array.from({ length: 51 }, (_, index) => ({
++      id: String(52 - index), provider: 'codex', base: 'b'.repeat(40), state: 'succeeded',
++    }));
++    let history: typeof settled = [];
++    let live = true;
++    const route = async (command: string, args: { handle?: string } = {}) => {
++      switch (command) {
++        case 'terminal_list':
++        case 'headless_tasks': return [];
++        case 'media_now_playing': return { kind: 'unavailable' };
++        case 'project_list': return [project];
++        case 'headless_attempts': return live
++          ? [...history.slice(0, 50), { id: '1', provider: 'codex', base: 'a'.repeat(40), state: 'running' }]
++          : history.slice(0, 50);
++        case 'headless_cancel':
++          if (args.handle !== '1' || !live) throw new Error('Unexpected cancellation handle');
++          live = false;
++          return;
++        default: throw new Error('Unexpected command: ' + command);
++      }
++    };
++    Object.assign(window, {
++      isTauri: true,
++      __TAURI_INTERNALS__: { invoke: route },
++      settleNewerAttempts: () => { history = settled; },
++    });
++  });
++
++  await page.goto(appUrl);
++  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
++  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
++  const history = page.getByRole('list', { name: 'Headless attempt history' });
++  const live = history.getByRole('listitem').filter({ hasText: 'aaaaaaaaaaaa' });
++  await expect(live).toContainText('Running');
++  await page.evaluate(() => (window as unknown as { settleNewerAttempts: () => void }).settleNewerAttempts());
++  await expect(history.getByText('Completed', { exact: true })).toHaveCount(50);
++  await expect(live).toContainText('Running');
++  await live.getByRole('button', { name: 'Cancel run' }).click();
++  await expect(live).toHaveCount(0);
++  await expect(history.getByText('Completed', { exact: true })).toHaveCount(50);
++});
++
++test('TASK-021 keeps cancellation and snapshot discard available when both workers are busy', async ({ page }) => {
++  await page.addInitScript(() => {
++    const project = { id: '17', path: '/work/project', available: true };
++    const base = 'a'.repeat(40);
++    const workers = [
++      { id: '1', provider: 'codex', base, state: 'running' },
++      { id: '2', provider: 'codex', base, state: 'running', taskId: '3' },
++    ];
++    const task = { id: '3', name: 'Running task', state: 'running', ready: false, dependencies: [] };
++    let prepared: string | null = null;
++    let queued: string | null = null;
++    let release: (() => void) | undefined;
++    let counter = 0;
++    const route = async (command: string, args: { token?: string; handle?: string } = {}) => {
++      switch (command) {
++        case 'terminal_list': return [];
++        case 'media_now_playing': return { kind: 'unavailable' };
++        case 'project_list': return [project];
++        case 'headless_tasks': return [task];
++        case 'headless_attempts':
++          return queued ? [{ id: queued, provider: 'codex', base, state: 'queued' }, ...workers] : workers;
++        case 'headless_prepare':
++          prepared = 'snapshot-' + ++counter;
++          return { token: prepared, project: project.id, path: project.path, provider: 'codex', base, upstreams: [] };
++        case 'headless_approve':
++          if (!prepared || args.token !== prepared) throw new Error('Missing prepared snapshot');
++          queued = prepared;
++          prepared = null;
++          await new Promise<void>(resolve => { release = resolve; });
++          return args.token;
++        case 'headless_cancel':
++          if (args.handle === prepared) prepared = null;
++          else if (args.handle === queued) queued = null;
++          else throw new Error('Unexpected cancellation handle');
++          return;
++        default: throw new Error('Unexpected command: ' + command);
++      }
++    };
++    Object.assign(window, {
++      isTauri: true,
++      __TAURI_INTERNALS__: { invoke: route },
++      headlessFixture: { admitted: () => !!release, release: () => { release?.(); release = undefined; } },
++    });
++  });
++
++  await page.goto(appUrl);
++  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
++  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
++  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
++  const prepare = panel.getByRole('button', { name: 'Prepare tracked snapshot' });
++  const approve = panel.getByRole('button', { name: 'Approve and run' });
++  const discard = panel.getByRole('button', { name: 'Discard snapshot' });
++  const history = panel.getByRole('list', { name: 'Headless attempt history' });
++  const queued = history.getByRole('listitem').filter({ hasText: 'Queued' });
++
++  async function submit() {
++    await prepare.click();
++    await panel.getByRole('textbox', { name: 'Prompt' }).fill('Synthetic queued prompt');
++    await approve.click();
++    await expect.poll(() => page.evaluate(() =>
++      (window as unknown as { headlessFixture: { admitted: () => boolean } }).headlessFixture.admitted()
++    )).toBe(true);
++  }
++
++  const release = () => page.evaluate(() =>
++    (window as unknown as { headlessFixture: { release: () => void } }).headlessFixture.release()
++  );
++
++  await submit();
++  await expect(approve).toBeDisabled();
++  await expect(discard).toBeEnabled();
++  await expect(panel.getByRole('button', { name: 'Cancel task' })).toBeEnabled();
++  await expect(history.getByRole('listitem').filter({ hasText: 'Running' })
++    .getByRole('button', { name: 'Cancel run' })).toBeEnabled();
++  await release();
++  await expect(prepare).toBeEnabled();
++  await expect(queued).toBeVisible();
++  await queued.getByRole('button', { name: 'Cancel run' }).click();
++  await expect(queued).toHaveCount(0);
++  await expect(history.getByText('Running', { exact: true })).toHaveCount(2);
++
++  await submit();
++  await discard.click();
++  await expect(discard).toHaveCount(0);
++  await release();
++  await expect(prepare).toBeEnabled();
++  await expect(queued).toHaveCount(0);
++  await expect(history.getByText('Running', { exact: true })).toHaveCount(2);
++});
++
++test('TASK-021 standalone approval keeps the prompt and snapshot after a locked SQLite insert', async ({ page }) => {
++  await page.addInitScript(() => {
++    const project = { id: '17', path: '/work/project', available: true };
++    const base = 'a'.repeat(40);
++    let inserted = false;
++    let rejectInsert = true;
++    const route = async (command: string, args: { token?: string; prompt?: string } = {}) => {
++      switch (command) {
++        case 'terminal_list':
++        case 'headless_tasks': return [];
++        case 'media_now_playing': return { kind: 'unavailable' };
++        case 'project_list': return [project];
++        case 'headless_attempts':
++          return inserted ? [{ id: '1', provider: 'codex', base, state: 'queued' }] : [];
++        case 'headless_prepare':
++          return { token: 'fixture-snapshot', project: project.id, path: project.path, provider: 'codex', base, upstreams: [] };
++        case 'headless_approve':
++          if (args.token !== 'fixture-snapshot' || args.prompt !== 'Keep this prompt') throw new Error('Approval changed');
++          if (rejectInsert) {
++            rejectInsert = false;
++            throw new Error('Record queued headless attempt: database is locked');
++          }
++          inserted = true;
++          return '1';
++        default: throw new Error('Unexpected command: ' + command);
++      }
++    };
++    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
++  });
++
++  await page.goto(appUrl);
++  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
++  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
++  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
++  const prompt = panel.getByRole('textbox', { name: 'Prompt' });
++  const approve = panel.getByRole('button', { name: 'Approve and run' });
++  const history = panel.getByRole('list', { name: 'Headless attempt history' });
++  await panel.getByRole('button', { name: 'Prepare tracked snapshot' }).click();
++  await prompt.fill('Keep this prompt');
++  await approve.click();
++
++  await expect(panel.getByRole('alert')).toContainText('database is locked');
++  await expect(prompt).toHaveValue('Keep this prompt');
++  await expect(panel.getByRole('button', { name: 'Discard snapshot' })).toBeEnabled();
++  await expect(history.getByText('Queued', { exact: true })).toHaveCount(0);
++
++  await approve.click();
++  await expect(prompt).toHaveCount(0);
++  await expect(history.getByText('Queued', { exact: true })).toBeVisible();
++});
++
++test('TASK-021 protects a scheduled snapshot during submission and keeps it after discard fails', async ({ page }) => {
++  await page.addInitScript(() => {
++    const project = { id: '17', path: '/work/project', available: true };
++    const task = { id: '3', name: 'Ready task', state: 'pending', ready: true, dependencies: [] };
++    let rejectSubmission: (() => void) | undefined;
++    let rejectDiscard = true;
++    const route = async (command: string, args: { handle?: string } = {}) => {
++      switch (command) {
++        case 'terminal_list':
++        case 'headless_attempts': return [];
++        case 'media_now_playing': return { kind: 'unavailable' };
++        case 'project_list': return [project];
++        case 'headless_tasks': return [task];
++        case 'headless_prepare':
++          return { token: 'scheduled-snapshot', project: project.id, path: project.path,
++            provider: 'codex', base: 'a'.repeat(40), upstreams: [], task: task.id };
++        case 'headless_approve':
++          return new Promise((_, reject) => {
++            rejectSubmission = () => reject(new Error('Queue write failed'));
++          });
++        case 'headless_cancel':
++          if (args.handle !== 'scheduled-snapshot') throw new Error('Unexpected cancellation handle');
++          if (rejectDiscard) {
++            rejectDiscard = false;
++            throw new Error('Discard failed');
++          }
++          return;
++        default: throw new Error('Unexpected command: ' + command);
++      }
++    };
++    Object.assign(window, {
++      isTauri: true,
++      __TAURI_INTERNALS__: { invoke: route },
++      rejectSubmission: () => rejectSubmission?.(),
++    });
++  });
++
++  await page.goto(appUrl);
++  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
++  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
++  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
++  const prompt = panel.getByRole('textbox', { name: 'Prompt' });
++  const discard = panel.getByRole('button', { name: 'Discard snapshot' });
++  await panel.getByRole('button', { name: 'Prepare task snapshot' }).click();
++  await prompt.fill('Keep this scheduled prompt');
++  await panel.getByRole('button', { name: 'Approve and queue' }).click();
++  await expect(discard).toBeDisabled();
++  await page.evaluate(() => (window as unknown as { rejectSubmission: () => void }).rejectSubmission());
++  await expect(panel.getByRole('alert')).toHaveText('Queue write failed');
++  await discard.click();
++  await expect(panel.getByRole('alert')).toHaveText('Discard failed');
++  await expect(prompt).toHaveValue('Keep this scheduled prompt');
++  await discard.click();
++  await expect(prompt).toHaveCount(0);
++});
+diff --git a/crates/app-core/src/headless.rs b/crates/app-core/src/headless.rs
+index 53623c2..bd933b2 100644
+--- a/crates/app-core/src/headless.rs
++++ b/crates/app-core/src/headless.rs
+@@ -2,6 +2,8 @@
+ mod sandbox;
+ mod snapshot;
+ mod stream;
++mod tasks;
++pub use tasks::Task;
+ 
+ use crate::{
+     App,
+@@ -9,23 +11,33 @@ use crate::{
+     projects::revalidate,
+ };
+ use anyhow::{Context, Result, ensure};
+-use devdeck_persistence::HeadlessAttempt;
++use devdeck_persistence::{HeadlessAttempt, Store};
+ use devdeck_terminal::directory::{descriptor_path, open_canonical_directory};
+ use serde::Serialize;
+ use std::{
++    collections::{HashMap, VecDeque},
+     fs::File,
+     sync::{Arc, Mutex},
+     time::Duration,
+ };
+ use tempfile::TempDir;
+ use tokio::{
+-    sync::{oneshot, watch},
++    sync::watch,
+     time::{Instant, timeout, timeout_at},
+ };
+ 
+ const PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
+ const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
+ const MAX_PROMPT: usize = 65536;
++const WORKERS: usize = 2;
++const QUEUE_LIMIT: usize = 16;
++const CLAIM_RETRY_DELAYS: [Duration; 5] = [
++    Duration::from_millis(100),
++    Duration::from_millis(200),
++    Duration::from_millis(400),
++    Duration::from_millis(800),
++    Duration::from_millis(1600),
++];
+ 
+ #[derive(Clone, Serialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -36,6 +48,8 @@ pub struct Approval {
+     provider: AiProvider,
+     base: String,
+     upstreams: &'static [&'static str],
++    #[serde(skip_serializing_if = "Option::is_none")]
++    task: Option<String>,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -69,6 +83,8 @@ pub struct Attempt {
+     provider: String,
+     base: String,
+     state: String,
++    #[serde(rename = "taskId", skip_serializing_if = "Option::is_none")]
++    task_id: Option<String>,
+ }
+ 
+ impl From<HeadlessAttempt> for Attempt {
+@@ -78,6 +94,7 @@ impl From<HeadlessAttempt> for Attempt {
+             provider: value.provider,
+             base: value.base,
+             state: value.state,
++            task_id: value.task_id.map(|id| id.to_string()),
+         }
+     }
+ }
+@@ -85,16 +102,47 @@ impl From<HeadlessAttempt> for Attempt {
+ struct Prepared {
+     approval: Approval,
+     project: i64,
++    task: Option<(i64, i64)>,
+     expires: Instant,
+     root: TempDir,
+     provider: sandbox::Provider,
+ }
+ 
++type Completion = Option<Result<i64, &'static str>>;
++
+ struct Running {
+-    token: String,
++    project: i64,
++    task: Option<i64>,
+     id: Option<i64>,
+     cancel: Option<watch::Sender<bool>>,
+-    result: watch::Receiver<Option<Result<i64, &'static str>>>,
++    user_cancelled: bool,
++    result: watch::Receiver<Completion>,
++}
++
++struct Work {
++    attempt: Option<i64>,
++    pending: Prepared,
++    prompt: String,
++    credential: Box<dyn FnOnce(&Prepared) -> String + Send>,
++    lease: Option<File>,
++    claim_retry: Option<(usize, Instant)>,
++}
++
++enum QueueEntry {
++    AwaitingApproval { project: i64, task: i64 },
++    Approved(Box<Work>),
++}
++
++impl QueueEntry {
++    fn task(&self) -> Option<(i64, i64)> {
++        match self {
++            Self::AwaitingApproval { project, task } => Some((*project, *task)),
++            Self::Approved(work) => work
++                .pending
++                .task
++                .map(|(task, _)| (work.pending.project, task)),
++        }
++    }
+ }
+ 
+ #[derive(Default)]
+@@ -102,27 +150,37 @@ struct State {
+     closed: bool,
+     preparing: bool,
+     pending: Option<Prepared>,
+-    running: Option<Running>,
++    queued: VecDeque<QueueEntry>,
++    running: HashMap<String, Running>,
+ }
+ 
+ #[derive(Default)]
+ pub(crate) struct Runner {
+     state: Arc<Mutex<State>>,
++    actions: Arc<tokio::sync::Mutex<()>>,
+     lease: Option<File>,
+ }
+ 
+ impl Runner {
+-    pub(crate) fn owned(lease: File) -> Self {
++    pub(crate) fn owned(lease: File, queued: Vec<(i64, i64)>) -> Self {
++        let state = State {
++            queued: queued
++                .into_iter()
++                .map(|(project, task)| QueueEntry::AwaitingApproval { project, task })
++                .collect(),
++            ..State::default()
++        };
+         Self {
+             lease: Some(lease),
+-            state: Arc::default(),
++            state: Arc::new(Mutex::new(state)),
++            actions: Arc::default(),
+         }
+     }
+ 
+     fn reserve(&self) -> Result<Preparation<'_>> {
+         let mut state = self.state.lock().expect("Headless state lock");
+         ensure!(
+-            !state.closed && !state.preparing && state.running.is_none(),
++            !state.closed && !state.preparing,
+             "Headless runner is busy or shutting down"
+         );
+         state.preparing = true;
+@@ -130,23 +188,25 @@ impl Runner {
+         Ok(Preparation(self))
+     }
+ 
+-    fn request_shutdown(&self) -> Option<watch::Receiver<Option<Result<i64, &'static str>>>> {
+-        let mut state = self.state.lock().expect("Headless state lock");
+-        state.closed = true;
+-        state.pending = None;
+-        state.running.as_ref().map(|run| {
+-            if let Some(cancel) = &run.cancel {
+-                cancel.send_replace(true);
+-            }
+-            run.result.clone()
+-        })
++    fn request_shutdown(&self) -> Vec<watch::Receiver<Completion>> {
++        close_queue(&mut self.state.lock().expect("Headless state lock"))
+     }
+ 
+     pub(crate) async fn shutdown(&self, deadline: Instant) -> Result<()> {
+-        if let Some(mut result) = self.request_shutdown() {
+-            wait_for_result(&mut result, deadline).await?;
++        let results = self.request_shutdown();
++        // Finish durable admissions before surrendering the directory lease.
++        drop(
++            timeout_at(deadline, self.actions.lock())
++                .await
++                .context("Wait for headless queue changes")?,
++        );
++        let mut failure = Ok(());
++        for mut result in results {
++            if let Err(error) = wait_for_result(&mut result, deadline).await {
++                failure = Err(error);
++            }
+         }
+-        Ok(())
++        failure
+     }
+ }
+ 
+@@ -156,6 +216,24 @@ impl Drop for Runner {
+     }
+ }
+ 
++fn close_queue(state: &mut State) -> Vec<watch::Receiver<Completion>> {
++    state.closed = true;
++    let discarded = (state.pending.take(), std::mem::take(&mut state.queued));
++    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
++        runtime.spawn_blocking(move || drop(discarded));
++    }
++    state
++        .running
++        .values()
++        .map(|run| {
++            if let Some(cancel) = &run.cancel {
++                cancel.send_replace(true);
++            }
++            run.result.clone()
++        })
++        .collect()
++}
++
+ struct Preparation<'a>(&'a Runner);
+ 
+ impl Drop for Preparation<'_> {
+@@ -165,7 +243,7 @@ impl Drop for Preparation<'_> {
+ }
+ 
+ async fn wait_for_result(
+-    result: &mut watch::Receiver<Option<Result<i64, &'static str>>>,
++    result: &mut watch::Receiver<Completion>,
+     deadline: Instant,
+ ) -> Result<i64> {
+     (*timeout_at(deadline, result.wait_for(Option::is_some))
+@@ -226,10 +304,11 @@ fn installed_provider(kind: AiProvider, root: &std::path::Path) -> Result<sandbo
+ 
+ impl App {
+     pub async fn prepare_headless(&self, id: &str, kind: AiProvider) -> Result<Approval> {
+-        self.prepare_headless_with(id, kind, installed_provider)
++        self.prepare_snapshot(id, kind, None, installed_provider)
+             .await
+     }
+ 
++    #[cfg(test)]
+     async fn prepare_headless_with(
+         &self,
+         id: &str,
+@@ -237,10 +316,39 @@ impl App {
+         provider: impl FnOnce(AiProvider, &std::path::Path) -> Result<sandbox::Provider>
+         + Send
+         + 'static,
++    ) -> Result<Approval> {
++        self.prepare_snapshot(id, kind, None, provider).await
++    }
++
++    async fn prepare_snapshot(
++        &self,
++        id: &str,
++        kind: AiProvider,
++        task: Option<i64>,
++        provider: impl FnOnce(AiProvider, &std::path::Path) -> Result<sandbox::Provider>
++        + Send
++        + 'static,
+     ) -> Result<Approval> {
+         let _reservation = self.headless.reserve()?;
+         let project = self.registered_project(id).await?;
+         let key = project.id;
++        let scheduled = if let Some(task) = task {
++            let revision = self
++                .store
++                .headless_task_revision(key, task)
++                .await?
++                .context("Task needs applied prerequisites and must be available for approval")?;
++            ensure!(
++                !is_active_task(
++                    &self.headless.state.lock().expect("Headless state lock"),
++                    task
++                ),
++                "Task already has a live approval"
++            );
++            Some((task, revision))
++        } else {
++            None
++        };
+         let path = project.path.clone();
+         let (directory, root, provider) = tokio::task::spawn_blocking(move || {
+             let directory = open_canonical_directory(&revalidate(&project.path)?)?;
+@@ -269,6 +377,7 @@ impl App {
+             provider: kind,
+             base,
+             upstreams: provider.upstreams,
++            task: task.map(|id| id.to_string()),
+         };
+         let expires = Instant::now() + APPROVAL_LIFETIME;
+         {
+@@ -277,6 +386,7 @@ impl App {
+             state.pending = Some(Prepared {
+                 root,
+                 project: key,
++                task: scheduled,
+                 approval: approval.clone(),
+                 provider,
+                 expires,
+@@ -307,7 +417,8 @@ impl App {
+         Ok(approval)
+     }
+ 
+-    /// Starts an App-owned supervisor. Losing the IPC caller cannot abandon a run.
++    /// Admits work to the App-owned queue and returns a cancellation handle.
++    /// Losing the IPC caller cannot abandon approved work.
+     pub async fn approve_headless(&self, token: &str, prompt: String) -> Result<String> {
+         self.approve_headless_with(token, prompt, |pending| {
+             if !pending.provider.upstreams.is_empty()
+@@ -338,116 +449,177 @@ impl App {
+             .as_ref()
+             .map(File::try_clone)
+             .transpose()?;
+-        let pending;
+-        let cancelled;
+-        let settled;
+-        {
+-            let mut state = self.headless.state.lock().expect("Headless state lock");
+-            ensure!(
+-                !state.closed && state.running.is_none(),
+-                "Headless runner is busy or shutting down"
+-            );
+-            let candidate = state
+-                .pending
+-                .as_ref()
+-                .context("Prepare a headless snapshot first")?;
+-            ensure!(
+-                candidate.approval.token == token && candidate.expires > Instant::now(),
+-                "Headless snapshot approval is invalid or expired"
+-            );
+-            pending = state.pending.take().context("Missing prepared snapshot")?;
+-            let (cancel, receiver) = watch::channel(false);
+-            let (sender, result) = watch::channel(None);
+-            cancelled = receiver;
+-            settled = sender;
+-            state.running = Some(Running {
+-                token: token.into(),
+-                id: None,
+-                cancel: Some(cancel),
+-                result,
+-            });
+-        }
+-        let (started, id) = oneshot::channel();
+         let state = Arc::clone(&self.headless.state);
++        let actions = Arc::clone(&self.headless.actions);
+         let store = self.store.clone();
++        let token = token.to_owned();
++        // Keep the durable approval and admission together even if IPC disconnects.
+         tokio::spawn(async move {
+-            let _lease = lease;
+-            let kind = pending.approval.provider;
+-            let attempt = store
+-                .start_headless(pending.project, provider_name(kind), &pending.approval.base)
+-                .await;
+-            let outcome = match attempt {
+-                Ok(id) => {
+-                    if let Some(run) = &mut state.lock().expect("Headless state lock").running {
+-                        run.id = Some(id);
+-                    }
+-                    let _ = started.send(Ok(id.to_string()));
+-                    let secret = credential(&pending);
+-                    let result = execute(pending, &prompt, &secret, cancelled.clone()).await;
+-                    // Linearize cancellation after teardown, before publishing the
+-                    // outcome. A late request reports that the run already settled.
+-                    let cancelled = {
+-                        let mut state = state.lock().expect("Headless state lock");
+-                        if let Some(run) = &mut state.running {
+-                            run.cancel.take();
+-                        }
+-                        *cancelled.borrow()
+-                    };
+-                    match result {
+-                        Ok(outcome) => {
+-                            let outcome = if cancelled {
+-                                Outcome::Cancelled
+-                            } else {
+-                                outcome
+-                            };
+-                            store.finish_headless(id, outcome.db()).await.map(|()| id)
+-                        }
+-                        Err(error) => Err(error),
+-                    }
+-                }
++            let _actions = actions.lock().await;
++            let (pending, recovered) = {
++                let mut state = state.lock().expect("Headless state lock");
++                ensure!(!state.closed, "Headless runner is shutting down");
++                let candidate = state
++                    .pending
++                    .as_ref()
++                    .context("Prepare a headless snapshot first")?;
++                ensure!(
++                    candidate.approval.token == token && candidate.expires > Instant::now(),
++                    "Headless snapshot approval is invalid or expired"
++                );
++                let recovered = if let Some((task, _)) = candidate.task {
++                    ensure!(
++                        !is_active_task(&state, task),
++                        "Task already has a live approval"
++                    );
++                    let key = (candidate.project, task);
++                    state
++                        .queued
++                        .iter()
++                        .any(|entry| entry.task() == Some(key))
++                        .then_some(key)
++                } else {
++                    None
++                };
++                ensure!(
++                    recovered.is_some() || state.queued.len() < QUEUE_LIMIT,
++                    "Headless queue is full"
++                );
++                (
++                    state.pending.take().context("Missing prepared snapshot")?,
++                    recovered,
++                )
++            };
++            let admission = if let Some((task, revision)) = pending.task {
++                store
++                    .queue_headless_task(task, revision)
++                    .await
++                    .map(|()| None)
++            } else {
++                store
++                    .queue_headless_attempt(
++                        pending.project,
++                        provider_name(pending.approval.provider),
++                        &pending.approval.base,
++                    )
++                    .await
++                    .map(Some)
++            };
++            let attempt = match admission {
++                Ok(attempt) => attempt,
+                 Err(error) => {
+-                    let _ = started.send(Err("Could not record approved headless attempt"));
+-                    Err(error)
++                    let mut locked = state.lock().expect("Headless state lock");
++                    if !locked.closed
++                        && !locked.preparing
++                        && locked.pending.is_none()
++                        && pending.expires > Instant::now()
++                    {
++                        locked.pending = Some(pending);
++                    } else {
++                        tokio::task::spawn_blocking(move || drop(pending));
++                    }
++                    return Err(error);
+                 }
+             };
+-            let outcome = outcome.map_err(|error| {
+-                tracing::warn!(%error, "Headless supervisor could not settle");
+-                "Headless attempt could not settle. Check whether it is interrupted after restart."
+-            });
+-            let mut state = state.lock().expect("Headless state lock");
+-            settled.send_replace(Some(outcome));
+-            state.running = None;
+-        });
+-        id.await
+-            .context("Headless supervisor exited unexpectedly")?
+-            .map_err(anyhow::Error::msg)
++            let handle = attempt
++                .or(pending.task.map(|(task, _)| task))
++                .expect("Admitted headless work has an ID")
++                .to_string();
++            let mut locked = state.lock().expect("Headless state lock");
++            if locked.closed {
++                tokio::task::spawn_blocking(move || drop(pending));
++                return Ok(handle);
++            }
++            let entry = QueueEntry::Approved(Box::new(Work {
++                attempt,
++                pending,
++                prompt,
++                credential: Box::new(credential),
++                lease,
++                claim_retry: None,
++            }));
++            if let Some(key) = recovered {
++                // Claims, admissions and cancellations share the actions lock.
++                let slot = locked
++                    .queued
++                    .iter_mut()
++                    .find(|entry| entry.task() == Some(key))
++                    .expect("Recovered queue entry");
++                *slot = entry;
++            } else {
++                locked.queued.push_back(entry);
++            }
++            dispatch(&state, &actions, &store);
++            Ok(handle)
++        })
++        .await
++        .context("Headless admission exited unexpectedly")?
+     }
+ 
+     pub async fn cancel_headless(&self, token: &str) -> Result<()> {
+-        let mut result = {
+-            let mut state = self.headless.state.lock().expect("Headless state lock");
+-            if state
+-                .pending
+-                .as_ref()
+-                .is_some_and(|pending| pending.approval.token == token)
+-            {
+-                state.pending = None;
+-                return Ok(());
+-            }
+-            let run = state
+-                .running
+-                .as_ref()
+-                .filter(|run| {
+-                    run.token == token || run.id.is_some_and(|id| id.to_string() == token)
+-                })
+-                .context("Headless attempt is no longer active")?;
+-            run.cancel
+-                .as_ref()
+-                .context("Headless attempt is already settling")?
+-                .send_replace(true);
+-            run.result.clone()
+-        };
+-        wait_for_result(&mut result, Instant::now() + crate::SHUTDOWN_TIMEOUT).await?;
++        let token = token.to_owned();
++        let lease = self
++            .headless
++            .lease
++            .as_ref()
++            .map(File::try_clone)
++            .transpose()?;
++        let state = Arc::clone(&self.headless.state);
++        let actions = Arc::clone(&self.headless.actions);
++        let store = self.store.clone();
++        let result = tokio::spawn(async move {
++            let _lease = lease;
++            let _actions = actions.lock().await;
++            let (index, id) = {
++                let mut locked = state.lock().expect("Headless state lock");
++                if locked
++                    .pending
++                    .as_ref()
++                    .is_some_and(|pending| pending.approval.token == token)
++                {
++                    let pending = locked.pending.take();
++                    tokio::task::spawn_blocking(move || drop(pending));
++                    return Ok(None);
++                }
++                let queued = locked.queued.iter().enumerate().find_map(|(index, entry)| {
++                    let QueueEntry::Approved(work) = entry else {
++                        return None;
++                    };
++                    let id = work.attempt?;
++                    (work.pending.approval.token == token || id.to_string() == token)
++                        .then_some((index, id))
++                });
++                if let Some(queued) = queued {
++                    queued
++                } else {
++                    let run = locked
++                        .running
++                        .iter_mut()
++                        .find_map(|(approval, run)| {
++                            (run.task.is_none()
++                                && (approval == &token
++                                    || run.id.is_some_and(|id| id.to_string() == token)))
++                            .then_some(run)
++                        })
++                        .context("Headless attempt is no longer active")?;
++                    return request_cancel(run).map(Some);
++                }
++            };
++            store.cancel_queued_headless_attempt(id).await?;
++            let work = state
++                .lock()
++                .expect("Headless state lock")
++                .queued
++                .remove(index);
++            tokio::task::spawn_blocking(move || drop(work));
++            dispatch(&state, &actions, &store);
++            Ok(None)
++        })
++        .await
++        .context("Headless cancellation exited unexpectedly")??;
++        if let Some(mut result) = result {
++            wait_for_result(&mut result, Instant::now() + crate::SHUTDOWN_TIMEOUT).await?;
++        }
+         Ok(())
+     }
+ 
+@@ -463,6 +635,172 @@ impl App {
+     }
+ }
+ 
++fn is_active_task(state: &State, task: i64) -> bool {
++    state.running.values().any(|run| run.task == Some(task))
++        || state
++            .queued
++            .iter()
++            .any(|entry| matches!(entry, QueueEntry::Approved(work) if work.pending.task.is_some_and(|(id, _)| id == task)))
++}
++
++fn request_cancel(run: &mut Running) -> Result<watch::Receiver<Completion>> {
++    run.cancel
++        .as_ref()
++        .context("Headless attempt is already settling")?
++        .send_replace(true);
++    run.user_cancelled = true;
++    Ok(run.result.clone())
++}
++
++/// Claims share the actions lock with admission and cancellation. The reserved
++/// slot stays occupied through teardown and durable settlement.
++fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, store: &Store) {
++    let state = Arc::clone(state);
++    let actions = Arc::clone(actions);
++    let store = store.clone();
++    tokio::spawn(async move {
++        let claim = actions.lock().await;
++        let (mut work, token, cancelled, settled) = {
++            let mut locked = state.lock().expect("Headless state lock");
++            let Some(QueueEntry::Approved(head)) = locked.queued.front() else {
++                return;
++            };
++            if locked.closed
++                || locked.running.len() >= WORKERS
++                || head
++                    .claim_retry
++                    .is_some_and(|(_, due)| Instant::now() < due)
++            {
++                return;
++            }
++            let Some(QueueEntry::Approved(work)) = locked.queued.pop_front() else {
++                unreachable!("Approved queue head");
++            };
++            let token = work.pending.approval.token.clone();
++            let (cancel, cancelled) = watch::channel(false);
++            let (settled, result) = watch::channel(None);
++            locked.running.insert(
++                token.clone(),
++                Running {
++                    project: work.pending.project,
++                    task: work.pending.task.map(|(id, _)| id),
++                    id: None,
++                    cancel: Some(cancel),
++                    user_cancelled: false,
++                    result,
++                },
++            );
++            (work, token, cancelled, settled)
++        };
++        let pending = &work.pending;
++        let attempt = if let Some(id) = work.attempt {
++            store.claim_headless_attempt(id).await.map(|()| id)
++        } else {
++            store
++                .claim_headless(
++                    pending.project,
++                    pending.task.map(|(id, _)| id),
++                    provider_name(pending.approval.provider),
++                    &pending.approval.base,
++                )
++                .await
++        };
++        let id = match attempt {
++            Ok(id) => id,
++            Err(error) => {
++                tracing::warn!(%error, "Headless supervisor could not claim queued work");
++                let retry_at = {
++                    let mut locked = state.lock().expect("Headless state lock");
++                    locked.running.remove(&token);
++                    settled.send_replace(Some(Err("Headless attempt could not start")));
++                    if locked.closed {
++                        tokio::task::spawn_blocking(move || drop(work));
++                        None
++                    } else if let Some((task, _)) = work.pending.task {
++                        // A failed scheduled claim requires new approval in place.
++                        locked.queued.push_front(QueueEntry::AwaitingApproval {
++                            project: work.pending.project,
++                            task,
++                        });
++                        tokio::task::spawn_blocking(move || drop(work));
++                        None
++                    } else {
++                        let retries = work.claim_retry.map_or(0, |(count, _)| count);
++                        let due = CLAIM_RETRY_DELAYS
++                            .get(retries)
++                            .map(|delay| Instant::now() + *delay);
++                        if let Some(due) = due {
++                            work.claim_retry = Some((retries + 1, due));
++                        }
++                        locked.queued.push_front(QueueEntry::Approved(work));
++                        due
++                    }
++                };
++                drop(claim);
++                if let Some(due) = retry_at {
++                    // Keep the head cancellable and release both locks during backoff.
++                    tokio::time::sleep_until(due).await;
++                    dispatch(&state, &actions, &store);
++                }
++                return;
++            }
++        };
++        {
++            let mut locked = state.lock().expect("Headless state lock");
++            locked
++                .running
++                .get_mut(&token)
++                .expect("Active headless slot")
++                .id = Some(id);
++        }
++        drop(claim);
++        dispatch(&state, &actions, &store);
++        let Work {
++            pending,
++            prompt,
++            credential,
++            lease: _lease,
++            ..
++        } = *work;
++        let scheduled = pending.task.is_some();
++        let secret = credential(&pending);
++        let result = execute(pending, &prompt, &secret, cancelled.clone()).await;
++        // Requests after this point report that the attempt is settling.
++        let user_cancelled = {
++            let mut locked = state.lock().expect("Headless state lock");
++            let run = locked
++                .running
++                .get_mut(&token)
++                .expect("Active headless slot");
++            run.cancel.take();
++            run.user_cancelled
++        };
++        let outcome = match result {
++            Ok(outcome) => {
++                let outcome = match (*cancelled.borrow(), user_cancelled, scheduled) {
++                    (true, false, true) => "interrupted",
++                    (true, _, _) => Outcome::Cancelled.db(),
++                    _ => outcome.db(),
++                };
++                store.finish_headless(id, outcome).await.map(|()| id)
++            }
++            Err(error) => {
++                // Without confirmed teardown, no replacement worker may start.
++                close_queue(&mut state.lock().expect("Headless state lock"));
++                Err(error)
++            }
++        };
++        let outcome = outcome.map_err(|error| {
++            tracing::warn!(%error, "Headless supervisor could not settle");
++            "Headless attempt could not settle. Check whether it is interrupted after restart."
++        });
++        let mut locked = state.lock().expect("Headless state lock");
++        settled.send_replace(Some(outcome));
++        locked.running.remove(&token);
++        dispatch(&state, &actions, &store);
++    });
++}
++
+ async fn execute(
+     pending: Prepared,
+     prompt: &str,
+diff --git a/crates/app-core/src/headless/tasks.rs b/crates/app-core/src/headless/tasks.rs
+new file mode 100644
+index 0000000..45997da
+--- /dev/null
++++ b/crates/app-core/src/headless/tasks.rs
+@@ -0,0 +1,157 @@
++use super::*;
++use std::collections::BTreeSet;
++
++const MAX_DEPENDENCIES: usize = 32;
++const MAX_TASK_NAME: usize = 120;
++
++#[derive(Serialize)]
++pub struct Task {
++    pub id: String,
++    pub name: String,
++    pub state: String,
++    pub ready: bool,
++    pub dependencies: Vec<String>,
++}
++
++fn task_id(raw: &str) -> Result<i64> {
++    raw.parse::<i64>()
++        .ok()
++        .filter(|id| *id > 0 && id.to_string() == raw)
++        .context("Invalid headless task ID")
++}
++
++impl App {
++    pub async fn save_headless_task(
++        &self,
++        project: &str,
++        task: Option<&str>,
++        name: &str,
++        dependencies: Vec<String>,
++    ) -> Result<String> {
++        let task = task.map(task_id).transpose()?;
++        let name = name.trim();
++        ensure!(
++            !name.is_empty() && name.len() <= MAX_TASK_NAME && !name.chars().any(char::is_control),
++            "Enter a task name of up to {MAX_TASK_NAME} bytes"
++        );
++        ensure!(
++            dependencies.len() <= MAX_DEPENDENCIES,
++            "Too many task dependencies"
++        );
++        let dependencies = dependencies
++            .iter()
++            .map(|id| task_id(id))
++            .collect::<Result<BTreeSet<_>>>()?;
++        let project = self.registered_project(project).await?;
++        let _actions = self.headless.actions.lock().await;
++        Ok(self
++            .store
++            .save_headless_task(
++                project.id,
++                task,
++                name,
++                &dependencies.into_iter().collect::<Vec<_>>(),
++            )
++            .await?
++            .to_string())
++    }
++
++    pub async fn headless_tasks(&self, project: &str) -> Result<Vec<Task>> {
++        let project = self.registered_project(project).await?;
++        let tasks = self.store.headless_tasks(project.id).await?;
++        let state = self.headless.state.lock().expect("Headless state lock");
++        Ok(tasks
++            .into_iter()
++            .map(|task| {
++                let active = is_active_task(&state, task.id);
++                let status = if task.state == "queued" && !active {
++                    "approvalRequired".into()
++                } else {
++                    task.state
++                };
++                Task {
++                    id: task.id.to_string(),
++                    name: task.name,
++                    state: status,
++                    ready: task.ready && !active,
++                    dependencies: task
++                        .dependencies
++                        .split(',')
++                        .filter(|id| !id.is_empty())
++                        .map(str::to_owned)
++                        .collect(),
++                }
++            })
++            .collect())
++    }
++
++    pub async fn prepare_headless_task(
++        &self,
++        project: &str,
++        task: &str,
++        provider: AiProvider,
++    ) -> Result<Approval> {
++        self.prepare_snapshot(project, provider, Some(task_id(task)?), installed_provider)
++            .await
++    }
++
++    pub async fn cancel_headless_task(&self, project: &str, task: &str) -> Result<()> {
++        let task = task_id(task)?;
++        let project = self.registered_project(project).await?.id;
++        let deadline = Instant::now() + crate::SHUTDOWN_TIMEOUT;
++        let store = self.store.clone();
++        let state = Arc::clone(&self.headless.state);
++        let actions = Arc::clone(&self.headless.actions);
++        let lease = self
++            .headless
++            .lease
++            .as_ref()
++            .map(File::try_clone)
++            .transpose()?;
++        let result = tokio::spawn(async move {
++            let _lease = lease;
++            let _actions = actions.lock().await;
++            {
++                let mut locked = state.lock().expect("Headless state lock");
++                if let Some(run) = locked
++                    .running
++                    .values_mut()
++                    .find(|run| run.project == project && run.task == Some(task))
++                {
++                    return request_cancel(run).map(Some);
++                }
++            }
++            // Dispatch also takes the actions lock, so the queued work remains
++            // available for dispatch if the cancellation write fails.
++            store.cancel_queued_headless_task(project, task).await?;
++            let mut locked = state.lock().expect("Headless state lock");
++            let queued = locked
++                .queued
++                .iter()
++                .position(|entry| entry.task() == Some((project, task)))
++                .and_then(|index| locked.queued.remove(index));
++            let pending = if locked.pending.as_ref().is_some_and(|pending| {
++                pending.project == project && pending.task.is_some_and(|(id, _)| id == task)
++            }) {
++                locked.pending.take()
++            } else {
++                None
++            };
++            tokio::task::spawn_blocking(move || drop((queued, pending)));
++            dispatch(&state, &actions, &store);
++            Ok(None)
++        })
++        .await
++        .context("Headless cancellation exited unexpectedly")??;
++        if let Some(mut result) = result {
++            wait_for_result(&mut result, deadline).await?;
++        }
++        Ok(())
++    }
++
++    /// Record integration of the exact successful attempt after patch application.
++    /// The desktop has no command for asserting that an attempt was applied.
++    pub async fn mark_headless_applied(&self, attempt: &str) -> Result<()> {
++        self.store.mark_headless_applied(task_id(attempt)?).await
++    }
++}
+diff --git a/crates/app-core/src/headless/tests.rs b/crates/app-core/src/headless/tests.rs
+index 0992d7e..1796154 100644
+--- a/crates/app-core/src/headless/tests.rs
++++ b/crates/app-core/src/headless/tests.rs
+@@ -42,7 +42,23 @@ struct TestApp {
+ 
+ async fn test_app() -> TestApp {
+     let root = tempfile::tempdir().unwrap();
+-    let repo = root.path().join("project");
++    let repo = fixture_repo(root.path(), "project");
++    let app = App::open(&root.path().join("app")).await.unwrap();
++    let project = app
++        .register_project(repo.to_str().unwrap())
++        .await
++        .unwrap()
++        .id;
++    TestApp {
++        root,
++        repo,
++        app,
++        project,
++    }
++}
++
++fn fixture_repo(root: &Path, name: &str) -> std::path::PathBuf {
++    let repo = root.join(name);
+     fs::create_dir(&repo).unwrap();
+     git(&repo, &["init", "-q"]);
+     fs::write(repo.join("tracked"), "committed").unwrap();
+@@ -79,18 +95,7 @@ async fn test_app() -> TestApp {
+             std::str::from_utf8(&commit.stdout).unwrap().trim(),
+         ],
+     );
+-    let app = App::open(&root.path().join("app")).await.unwrap();
+-    let project = app
+-        .register_project(repo.to_str().unwrap())
+-        .await
+-        .unwrap()
+-        .id;
+-    TestApp {
+-        root,
+-        repo,
+-        app,
+-        project,
+-    }
++    repo
+ }
+ 
+ fn fake(python: String) -> impl FnOnce(AiProvider, &Path) -> Result<sandbox::Provider> {
+@@ -107,7 +112,7 @@ async fn state(app: &App, project: &str) -> String {
+     timeout(Duration::from_secs(8), async {
+         loop {
+             if let Some(attempt) = app.headless_attempts(project).await.unwrap().first()
+-                && attempt.state != "running"
++                && !matches!(attempt.state.as_str(), "queued" | "running")
+             {
+                 return attempt.state.clone();
+             }
+@@ -1040,3 +1045,5 @@ async fn headless_discarded_approval_cannot_launch_provider() {
+     assert!(app.headless_attempts(&project).await.unwrap().is_empty());
+     app.close().await.unwrap();
+ }
++
++mod scheduler;
+diff --git a/crates/app-core/src/headless/tests/scheduler.rs b/crates/app-core/src/headless/tests/scheduler.rs
+new file mode 100644
+index 0000000..8f58a8c
+--- /dev/null
++++ b/crates/app-core/src/headless/tests/scheduler.rs
+@@ -0,0 +1,617 @@
++use super::*;
++
++async fn create(app: &App, project: &str, name: &str, dependencies: &[&str]) -> String {
++    app.save_headless_task(
++        project,
++        None,
++        name,
++        dependencies.iter().map(|id| (*id).into()).collect(),
++    )
++    .await
++    .unwrap()
++}
++
++async fn prepare(app: &App, project: &str, task: &str, script: String) -> Result<Approval> {
++    app.prepare_snapshot(
++        project,
++        AiProvider::Codex,
++        Some(task.parse().unwrap()),
++        fake(script),
++    )
++    .await
++}
++
++async fn approve(app: &App, project: &str, task: &str, script: String) {
++    let approval = prepare(app, project, task, script).await.unwrap();
++    assert_eq!(
++        app.approve_headless(&approval.token, "synthetic scheduled prompt".into())
++            .await
++            .unwrap(),
++        task
++    );
++}
++
++async fn task(app: &App, project: &str, id: &str) -> Task {
++    app.headless_tasks(project)
++        .await
++        .unwrap()
++        .into_iter()
++        .find(|task| task.id == id)
++        .unwrap()
++}
++
++async fn wait_for_state(app: &App, project: &str, id: &str, expected: &str) {
++    timeout(Duration::from_secs(8), async {
++        loop {
++            if task(app, project, id).await.state == expected {
++                return;
++            }
++            sleep(Duration::from_millis(15)).await;
++        }
++    })
++    .await
++    .unwrap_or_else(|_| panic!("Task {id} did not become {expected}"));
++}
++
++fn hold() -> (String, String) {
++    let marker = format!("scheduler-fixture-{}", uuid::Uuid::new_v4());
++    let script = format!(
++        "import subprocess, time; subprocess.Popen([{marker:?}, '60'], executable='/usr/bin/sleep', start_new_session=True); time.sleep(60)"
++    );
++    (script, marker)
++}
++
++fn successful_worker() -> String {
++    format!("print({:?}, end='')", success())
++}
++
++#[tokio::test]
++async fn scheduler_rejects_unknown_self_and_transitive_cycle_before_scheduling() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    let first = create(&app, &project, "first", &[]).await;
++    let second = create(&app, &project, "second", &[&first]).await;
++    let third = create(&app, &project, "third", &[&second]).await;
++    let other = root.path().join("other");
++    fs::create_dir(&other).unwrap();
++    let other = app
++        .register_project(other.to_str().unwrap())
++        .await
++        .unwrap()
++        .id;
++    let foreign = create(&app, &other, "foreign", &[]).await;
++
++    for (dependency, error) in [
++        ("9999", "Unknown dependency"),
++        (&foreign, "Unknown dependency"),
++        (&first, "depend on itself"),
++        (&third, "cannot form a cycle"),
++    ] {
++        assert!(
++            app.save_headless_task(&project, Some(&first), "invalid", vec![dependency.into()])
++                .await
++                .unwrap_err()
++                .to_string()
++                .contains(error)
++        );
++    }
++    let original = task(&app, &project, &first).await;
++    assert_eq!(original.name, "first");
++    assert!(original.dependencies.is_empty());
++    assert!(app.headless_attempts(&project).await.unwrap().is_empty());
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_limits_workers_globally_and_dispatches_approved_tasks_in_fifo_order() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    let repo = fixture_repo(root.path(), "second-project");
++    let other = app
++        .register_project(repo.to_str().unwrap())
++        .await
++        .unwrap()
++        .id;
++    let a = create(&app, &project, "a", &[]).await;
++    let c = create(&app, &project, "c", &[]).await;
++    let d = create(&app, &project, "d", &[]).await;
++    let withdrawn = create(&app, &project, "withdrawn", &[]).await;
++    let (script_a, marker_a) = hold();
++    let (script_b, marker_b) = hold();
++    let (script_c, marker_c) = hold();
++    let (script_d, marker_d) = hold();
++    approve(&app, &project, &a, script_a).await;
++    // Standalone approvals use the same worker limit.
++    let standalone = app
++        .prepare_headless_with(&other, AiProvider::Codex, fake(script_b))
++        .await
++        .unwrap();
++    let standalone_id = app
++        .approve_headless(&standalone.token, "standalone fixture".into())
++        .await
++        .unwrap();
++    let child_a = wait_for_process(marker_a.as_bytes()).await;
++    let child_b = wait_for_process(marker_b.as_bytes()).await;
++
++    let queued_run = app
++        .prepare_headless_with(&other, AiProvider::Codex, fake(successful_worker()))
++        .await
++        .unwrap();
++    let handle = timeout(
++        Duration::from_secs(2),
++        app.approve_headless(&queued_run.token, "queued standalone fixture".into()),
++    )
++    .await
++    .expect("standalone approval must not wait for a worker")
++    .unwrap();
++    let queued_attempts = app.headless_attempts(&other).await.unwrap();
++    assert!(
++        queued_attempts
++            .iter()
++            .any(|run| run.id == handle && run.state == "queued")
++    );
++    app.cancel_headless(&handle).await.unwrap();
++    let attempts = app.headless_attempts(&other).await.unwrap();
++    assert_eq!(attempts.len(), 2);
++    assert!(
++        attempts
++            .iter()
++            .any(|run| run.id == handle && run.state == "cancelled")
++    );
++    assert!(attempts.iter().all(|run| run.state != "queued"));
++
++    approve(&app, &project, &d, script_d).await;
++    approve(&app, &project, &withdrawn, successful_worker()).await;
++    approve(&app, &project, &c, script_c).await;
++    app.cancel_headless_task(&project, &withdrawn)
++        .await
++        .unwrap();
++    wait_for_state(&app, &project, &withdrawn, "cancelled").await;
++    assert_eq!(app.headless_attempts(&project).await.unwrap().len(), 1);
++    wait_for_state(&app, &project, &c, "queued").await;
++    wait_for_state(&app, &project, &d, "queued").await;
++
++    app.cancel_headless_task(&project, &a).await.unwrap();
++    assert!(!child_a.exists());
++    wait_for_process(marker_d.as_bytes()).await;
++    assert!(child_b.exists());
++    assert_eq!(app.headless_attempts(&project).await.unwrap().len(), 2);
++    wait_for_state(&app, &project, &c, "queued").await;
++
++    app.cancel_headless(&standalone_id).await.unwrap();
++    assert!(!child_b.exists());
++    wait_for_process(marker_c.as_bytes()).await;
++    app.cancel_headless_task(&project, &d).await.unwrap();
++    app.cancel_headless_task(&project, &c).await.unwrap();
++    assert_eq!(app.headless_attempts(&project).await.unwrap().len(), 3);
++    let attempts = app.headless_attempts(&other).await.unwrap();
++    assert_eq!(attempts.len(), 2);
++    assert!(
++        attempts
++            .iter()
++            .any(|run| run.id == handle && run.state == "cancelled")
++    );
++    assert!(attempts.iter().all(|run| run.state != "queued"));
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_retries_only_after_fresh_approval_and_keeps_attempt_history() {
++    let TestApp {
++        app,
++        project,
++        root: _root,
++        ..
++    } = test_app().await;
++    let id = create(&app, &project, "retry", &[]).await;
++    approve(&app, &project, &id, "raise SystemExit(1)".into()).await;
++    wait_for_state(&app, &project, &id, "failed").await;
++    let approval = prepare(&app, &project, &id, successful_worker())
++        .await
++        .unwrap();
++    let first = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(first.len(), 1);
++    assert_ne!(first[0].state, "succeeded");
++    app.approve_headless(&approval.token, "explicit retry fixture".into())
++        .await
++        .unwrap();
++    wait_for_state(&app, &project, &id, "produced").await;
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 2);
++    assert_eq!(attempts[0].state, "succeeded");
++    assert_eq!(
++        (&attempts[1].id, &attempts[1].state),
++        (&first[0].id, &first[0].state)
++    );
++    assert!(
++        attempts
++            .iter()
++            .all(|attempt| attempt.task_id.as_deref() == Some(id.as_str()))
++    );
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_recovers_interrupted_tasks_and_durable_queue_without_replaying_attempts() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    let interrupted = create(&app, &project, "in flight", &[]).await;
++    let withdrawn = create(&app, &project, "withdrawn after restart", &[]).await;
++    let last = create(&app, &project, "last", &[]).await;
++    let first = create(&app, &project, "first", &[]).await;
++    let second = create(&app, &project, "second", &[]).await;
++    let project_id = project.parse().unwrap();
++    let in_flight_id = interrupted.parse().unwrap();
++    // Seed the claim boundary to simulate a crash after recording the attempt.
++    app.store
++        .queue_headless_task(in_flight_id, 0)
++        .await
++        .unwrap();
++    let original = app
++        .store
++        .claim_headless(project_id, Some(in_flight_id), "codex", "base")
++        .await
++        .unwrap();
++    assert!(
++        app.store
++            .claim_headless(project_id, Some(in_flight_id), "codex", "base")
++            .await
++            .is_err()
++    );
++    for id in [&withdrawn, &first, &second, &last] {
++        app.store
++            .queue_headless_task(id.parse().unwrap(), 0)
++            .await
++            .unwrap();
++    }
++    let stale = prepare(&app, &project, &first, successful_worker())
++        .await
++        .unwrap();
++    app.close().await.unwrap();
++    let app = App::open(&root.path().join("app")).await.unwrap();
++
++    wait_for_state(&app, &project, &interrupted, "interrupted").await;
++    let recovered: Vec<_> = app
++        .headless_tasks(&project)
++        .await
++        .unwrap()
++        .into_iter()
++        .filter(|task| task.state == "approvalRequired")
++        .map(|task| task.id)
++        .collect();
++    assert_eq!(
++        recovered,
++        [
++            withdrawn.clone(),
++            first.clone(),
++            second.clone(),
++            last.clone()
++        ]
++    );
++    assert!(
++        app.approve_headless(&stale.token, "stale".into())
++            .await
++            .is_err()
++    );
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 1);
++    assert_eq!(attempts[0].id, original.to_string());
++    assert_eq!(attempts[0].state, "interrupted");
++    approve(&app, &project, &last, successful_worker()).await;
++    approve(&app, &project, &second, successful_worker()).await;
++    assert_eq!(app.headless_attempts(&project).await.unwrap().len(), 1);
++    let (script, marker) = hold();
++    approve(&app, &project, &first, script).await;
++    assert_eq!(app.headless_attempts(&project).await.unwrap().len(), 1);
++    app.cancel_headless_task(&project, &withdrawn)
++        .await
++        .unwrap();
++    wait_for_state(&app, &project, &withdrawn, "cancelled").await;
++    wait_for_process(marker.as_bytes()).await;
++    wait_for_state(&app, &project, &second, "produced").await;
++    wait_for_state(&app, &project, &last, "produced").await;
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 4);
++    assert_eq!(attempts[0].task_id.as_deref(), Some(last.as_str()));
++    assert_eq!(attempts[1].task_id.as_deref(), Some(second.as_str()));
++    assert_eq!(attempts[2].task_id.as_deref(), Some(first.as_str()));
++    assert_eq!(attempts[3].id, original.to_string());
++    app.cancel_headless_task(&project, &first).await.unwrap();
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_cancellation_reaps_worker_and_keeps_dependants_blocked() {
++    let TestApp {
++        app,
++        project,
++        root: _root,
++        ..
++    } = test_app().await;
++    let id = create(&app, &project, "prerequisite", &[]).await;
++    let dependant = create(&app, &project, "dependant", &[&id]).await;
++    let (script, marker) = hold();
++    approve(&app, &project, &id, script).await;
++    let process = wait_for_process(marker.as_bytes()).await;
++    app.cancel_headless_task(&project, &id).await.unwrap();
++    assert!(!process.exists());
++    wait_for_state(&app, &project, &id, "cancelled").await;
++    assert!(
++        prepare(&app, &project, &dependant, successful_worker())
++            .await
++            .is_err()
++    );
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 1);
++    assert_eq!(attempts[0].state, "cancelled");
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_dependant_requires_every_successful_attempt_to_be_applied() {
++    let TestApp {
++        app,
++        project,
++        root: _root,
++        ..
++    } = test_app().await;
++    let first = create(&app, &project, "first", &[]).await;
++    let second = create(&app, &project, "second", &[]).await;
++    let dependant = create(&app, &project, "dependant", &[&first, &second]).await;
++    for id in [&first, &second] {
++        approve(&app, &project, id, successful_worker()).await;
++        wait_for_state(&app, &project, id, "produced").await;
++    }
++    assert!(
++        prepare(&app, &project, &dependant, successful_worker())
++            .await
++            .is_err()
++    );
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert!(app.mark_headless_applied("9999").await.is_err());
++    app.mark_headless_applied(&attempts[0].id).await.unwrap();
++    assert!(
++        prepare(&app, &project, &dependant, successful_worker())
++            .await
++            .is_err()
++    );
++    app.mark_headless_applied(&attempts[1].id).await.unwrap();
++    approve(&app, &project, &dependant, successful_worker()).await;
++    wait_for_state(&app, &project, &dependant, "produced").await;
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_rejects_snapshot_approval_for_an_edited_or_cancelled_task() {
++    let TestApp {
++        app,
++        project,
++        root: _root,
++        ..
++    } = test_app().await;
++    let id = create(&app, &project, "original", &[]).await;
++    let approval = prepare(&app, &project, &id, successful_worker())
++        .await
++        .unwrap();
++    app.save_headless_task(&project, Some(&id), "edited", vec![])
++        .await
++        .unwrap();
++    assert!(
++        app.approve_headless(&approval.token, "stale edit".into())
++            .await
++            .is_err()
++    );
++    let approval = prepare(&app, &project, &id, successful_worker())
++        .await
++        .unwrap();
++    app.cancel_headless_task(&project, &id).await.unwrap();
++    assert!(
++        app.approve_headless(&approval.token, "stale cancellation".into())
++            .await
++            .is_err()
++    );
++    assert!(app.headless_attempts(&project).await.unwrap().is_empty());
++    app.close().await.unwrap();
++}
++
++async fn execute_sql(root: &Path, sql: &str) {
++    let output = tokio::process::Command::new("/usr/bin/python3")
++        .args([
++            "-c",
++            "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n    db.executescript(sys.argv[2])",
++        ])
++        .arg(root.join("app/devdeck.sqlite"))
++        .arg(sql)
++        .output()
++        .await
++        .unwrap();
++    assert!(output.status.success(), "{:?}", output);
++}
++
++#[tokio::test]
++async fn scheduler_keeps_a_live_standalone_attempt_cancellable_after_history_rollover() {
++    let TestApp {
++        app,
++        project,
++        root: _root,
++        ..
++    } = test_app().await;
++    let (script, marker) = hold();
++    let approval = app
++        .prepare_headless_with(&project, AiProvider::Codex, fake(script))
++        .await
++        .unwrap();
++    let live = app
++        .approve_headless(&approval.token, "long standalone run".into())
++        .await
++        .unwrap();
++    let child = wait_for_process(marker.as_bytes()).await;
++
++    // Populate the outcomes another worker could have settled during this run.
++    let project_id = project.parse().unwrap();
++    for _ in 0..51 {
++        let id = app
++            .store
++            .start_headless(project_id, "codex", "newer-base")
++            .await
++            .unwrap();
++        app.store.finish_headless(id, "succeeded").await.unwrap();
++    }
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 51);
++    assert_eq!(attempts.last().unwrap().id, live);
++    assert_eq!(attempts.last().unwrap().state, "running");
++    app.cancel_headless(&live).await.unwrap();
++    assert!(!child.exists());
++    assert_eq!(app.headless_attempts(&project).await.unwrap().len(), 50);
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn scheduler_retries_a_failed_standalone_claim_when_both_workers_are_idle() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    execute_sql(
++        root.path(),
++        "CREATE TRIGGER reject_claim BEFORE UPDATE OF state ON headless_attempts
++         WHEN NEW.state = 'running' BEGIN
++            UPDATE headless_attempts SET base = 'injected claim fault' WHERE id = OLD.id;
++            SELECT RAISE(IGNORE);
++         END;",
++    )
++    .await;
++    let approval = app
++        .prepare_headless_with(&project, AiProvider::Codex, fake(successful_worker()))
++        .await
++        .unwrap();
++    let id = app
++        .approve_headless(&approval.token, "retry fixture".into())
++        .await
++        .unwrap();
++    timeout(Duration::from_secs(2), async {
++        loop {
++            let attempts = app.headless_attempts(&project).await.unwrap();
++            if attempts[0].base == "injected claim fault" {
++                assert_eq!(attempts[0].state, "queued");
++                let _actions = app.headless.actions.lock().await;
++                assert!(app.headless.state.lock().unwrap().running.is_empty());
++                break;
++            }
++            sleep(Duration::from_millis(15)).await;
++        }
++    })
++    .await
++    .expect("the claim fault must be exercised");
++    execute_sql(root.path(), "DROP TRIGGER reject_claim;").await;
++
++    // No admission, cancellation or worker completion wakes the queue here.
++    assert_eq!(state(&app, &project).await, "succeeded");
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 1);
++    assert_eq!(attempts[0].id, id);
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn standalone_approval_reports_locked_attempt_insert_and_preserves_snapshot_for_retry() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    let approval = app
++        .prepare_headless_with(&project, AiProvider::Codex, fake(successful_worker()))
++        .await
++        .unwrap();
++    let mut lock = crate::tests::hold_write_lock(&root.path().join("app/devdeck.sqlite"));
++    let result = app
++        .approve_headless(&approval.token, "keep this prompt".into())
++        .await;
++    drop(lock.stdin.take());
++    assert!(lock.wait().unwrap().success());
++    let error = format!("{:#}", result.unwrap_err());
++    assert!(error.contains("database is locked"), "{error}");
++    assert!(app.headless_attempts(&project).await.unwrap().is_empty());
++    let id = app
++        .approve_headless(&approval.token, "keep this prompt".into())
++        .await
++        .unwrap();
++    assert_eq!(state(&app, &project).await, "succeeded");
++    let attempts = app.headless_attempts(&project).await.unwrap();
++    assert_eq!(attempts.len(), 1);
++    assert_eq!(attempts[0].id, id);
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn failed_claim_keeps_fifo_position_through_reapproval_and_restart() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    let tail = create(&app, &project, "tail", &[]).await;
++    let head = create(&app, &project, "head", &[]).await;
++    execute_sql(
++        root.path(),
++        "CREATE TRIGGER reject_claim BEFORE INSERT ON headless_attempts
++        BEGIN SELECT RAISE(ABORT, 'injected claim failure'); END;",
++    )
++    .await;
++    approve(&app, &project, &head, successful_worker()).await;
++    wait_for_state(&app, &project, &head, "approvalRequired").await;
++    approve(&app, &project, &tail, successful_worker()).await;
++    approve(&app, &project, &head, successful_worker()).await;
++    wait_for_state(&app, &project, &head, "approvalRequired").await;
++    assert_eq!(task(&app, &project, &tail).await.state, "queued");
++    assert!(app.headless_attempts(&project).await.unwrap().is_empty());
++
++    execute_sql(root.path(), "DROP TRIGGER reject_claim;").await;
++    app.close().await.unwrap();
++    let app = App::open(&root.path().join("app")).await.unwrap();
++    approve(&app, &project, &tail, successful_worker()).await;
++    assert_eq!(task(&app, &project, &tail).await.state, "queued");
++    assert!(app.headless_attempts(&project).await.unwrap().is_empty());
++    approve(&app, &project, &head, successful_worker()).await;
++    wait_for_state(&app, &project, &head, "produced").await;
++    wait_for_state(&app, &project, &tail, "produced").await;
++    let ids: Vec<_> = app
++        .headless_attempts(&project)
++        .await
++        .unwrap()
++        .into_iter()
++        .map(|attempt| attempt.task_id.unwrap())
++        .collect();
++    assert_eq!(ids, [tail, head]);
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn failed_cancellation_keeps_pending_and_queued_task_approvals() {
++    let TestApp {
++        app, project, root, ..
++    } = test_app().await;
++    let head = create(&app, &project, "head", &[]).await;
++    let tail = create(&app, &project, "tail", &[]).await;
++    app.store
++        .queue_headless_task(head.parse().unwrap(), 0)
++        .await
++        .unwrap();
++    app.close().await.unwrap();
++    let app = App::open(&root.path().join("app")).await.unwrap();
++    let approval = prepare(&app, &project, &tail, successful_worker())
++        .await
++        .unwrap();
++    execute_sql(root.path(), "CREATE TRIGGER reject_cancel BEFORE UPDATE ON headless_tasks
++        WHEN NEW.state = 'cancelled' BEGIN SELECT RAISE(ABORT, 'injected cancellation failure'); END;").await;
++    assert!(app.cancel_headless_task(&project, &tail).await.is_err());
++    app.approve_headless(&approval.token, "still approved".into())
++        .await
++        .unwrap();
++    assert!(app.cancel_headless_task(&project, &tail).await.is_err());
++    assert_eq!(task(&app, &project, &tail).await.state, "queued");
++    execute_sql(root.path(), "DROP TRIGGER reject_cancel;").await;
++    app.cancel_headless_task(&project, &head).await.unwrap();
++    wait_for_state(&app, &project, &tail, "produced").await;
++    app.close().await.unwrap();
++}
+diff --git a/crates/app-core/src/lib.rs b/crates/app-core/src/lib.rs
+index e759b68..48a4ba8 100644
+--- a/crates/app-core/src/lib.rs
++++ b/crates/app-core/src/lib.rs
+@@ -94,9 +94,9 @@ impl App {
+         let store = Store::open(&data.join("devdeck.sqlite")).await?;
+         let (engine, changes) = Engine::new(store.recover().await?);
+         store.recover_focus().await?;
+-        store.recover_headless().await?;
++        let queued = store.recover_headless().await?;
+         let focus = focus::Handle::spawn(store.clone(), ownership.try_clone()?);
+-        let headless = headless::Runner::owned(ownership.try_clone()?);
++        let headless = headless::Runner::owned(ownership.try_clone()?, queued);
+         let mut app = Self::assemble(store, Arc::new(engine), changes, ownership);
+         app.focus = Some(focus);
+         app.headless = headless;
+@@ -530,7 +530,7 @@ mod tests {
+             .unwrap();
+     }
+ 
+-    fn hold_write_lock(path: &Path) -> std::process::Child {
++    pub(super) fn hold_write_lock(path: &Path) -> std::process::Child {
+         use std::{
+             io::{BufRead, BufReader},
+             process::{Command, Stdio},
+diff --git a/crates/persistence/migrations/0007_headless_tasks.sql b/crates/persistence/migrations/0007_headless_tasks.sql
+new file mode 100644
+index 0000000..1a92719
+--- /dev/null
++++ b/crates/persistence/migrations/0007_headless_tasks.sql
+@@ -0,0 +1,31 @@
++CREATE TABLE headless_tasks (
++    id INTEGER PRIMARY KEY,
++    project_id INTEGER NOT NULL REFERENCES projects(id),
++    name TEXT NOT NULL,
++    revision INTEGER NOT NULL DEFAULT 0,
++    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN (
++        'pending', 'queued', 'running', 'failed', 'cancelled', 'interrupted', 'produced', 'applied'
++    ))
++);
++CREATE INDEX headless_tasks_project ON headless_tasks(project_id, id);
++
++CREATE TABLE headless_dependencies (
++    task_id INTEGER NOT NULL REFERENCES headless_tasks(id),
++    prerequisite_id INTEGER NOT NULL REFERENCES headless_tasks(id),
++    PRIMARY KEY (task_id, prerequisite_id),
++    CHECK (task_id <> prerequisite_id)
++);
++
++ALTER TABLE headless_attempts ADD COLUMN task_id INTEGER REFERENCES headless_tasks(id);
++CREATE INDEX headless_attempts_task ON headless_attempts(task_id, id DESC);
++
++CREATE VIEW headless_ready_tasks AS
++SELECT task.id
++FROM headless_tasks task
++WHERE task.state IN ('pending', 'queued', 'failed', 'cancelled', 'interrupted')
++AND NOT EXISTS (
++    SELECT 1
++    FROM headless_dependencies link
++    JOIN headless_tasks prerequisite ON prerequisite.id = link.prerequisite_id
++    WHERE link.task_id = task.id AND prerequisite.state <> 'applied'
++);
+diff --git a/crates/persistence/migrations/0008_headless_queue_order.sql b/crates/persistence/migrations/0008_headless_queue_order.sql
+new file mode 100644
+index 0000000..43c11a2
+--- /dev/null
++++ b/crates/persistence/migrations/0008_headless_queue_order.sql
+@@ -0,0 +1,6 @@
++ALTER TABLE headless_tasks ADD COLUMN queue_sequence INTEGER;
++
++-- Older queued rows have no admission order. Use a deterministic fallback.
++UPDATE headless_tasks SET queue_sequence = id WHERE state = 'queued';
++CREATE UNIQUE INDEX headless_queue_order ON headless_tasks(queue_sequence)
++WHERE queue_sequence IS NOT NULL;
+diff --git a/crates/persistence/migrations/0009_queued_headless_attempts.sql b/crates/persistence/migrations/0009_queued_headless_attempts.sql
+new file mode 100644
+index 0000000..76e20c8
+--- /dev/null
++++ b/crates/persistence/migrations/0009_queued_headless_attempts.sql
+@@ -0,0 +1,20 @@
++CREATE TABLE headless_attempts_with_queue (
++    id INTEGER PRIMARY KEY,
++    project_id INTEGER NOT NULL REFERENCES projects(id),
++    provider TEXT NOT NULL CHECK (provider IN ('codex', 'antigravity')),
++    base TEXT NOT NULL,
++    state TEXT NOT NULL CHECK (state IN (
++        'queued', 'running', 'succeeded', 'failed', 'cancelled', 'interrupted',
++        'denied', 'invalidStream', 'unavailable', 'timedOut'
++    )),
++    task_id INTEGER REFERENCES headless_tasks(id),
++    CHECK (state <> 'queued' OR task_id IS NULL)
++);
++
++INSERT INTO headless_attempts_with_queue (id, project_id, provider, base, state, task_id)
++SELECT id, project_id, provider, base, state, task_id FROM headless_attempts;
++
++DROP TABLE headless_attempts;
++ALTER TABLE headless_attempts_with_queue RENAME TO headless_attempts;
++CREATE INDEX headless_attempts_project ON headless_attempts(project_id, id DESC);
++CREATE INDEX headless_attempts_task ON headless_attempts(task_id, id DESC);
+diff --git a/crates/persistence/src/headless.rs b/crates/persistence/src/headless.rs
+index 0eb948e..0d0305c 100644
+--- a/crates/persistence/src/headless.rs
++++ b/crates/persistence/src/headless.rs
+@@ -7,50 +7,160 @@ pub struct HeadlessAttempt {
+     pub provider: String,
+     pub base: String,
+     pub state: String,
++    pub task_id: Option<i64>,
+ }
+ 
+ impl Store {
+-    pub async fn recover_headless(&self) -> Result<()> {
+-        sqlx::query("UPDATE headless_attempts SET state = 'interrupted' WHERE state = 'running'")
+-            .execute(&self.0)
++    pub async fn recover_headless(&self) -> Result<Vec<(i64, i64)>> {
++        let mut tx = self.0.begin().await?;
++        sqlx::query("UPDATE headless_attempts SET state = 'interrupted' WHERE state IN ('queued', 'running')")
++            .execute(&mut *tx)
+             .await
+             .context("Recover headless attempts")?;
+-        Ok(())
++        sqlx::query("UPDATE headless_tasks SET state = 'interrupted' WHERE state = 'running'")
++            .execute(&mut *tx)
++            .await
++            .context("Recover headless tasks")?;
++        let queued = sqlx::query_as(
++            "SELECT project_id, id FROM headless_tasks WHERE state = 'queued' ORDER BY queue_sequence",
++        )
++        .fetch_all(&mut *tx)
++        .await
++        .context("Recover headless queue order")?;
++        tx.commit().await.context("Recover headless work")?;
++        Ok(queued)
+     }
+ 
+     pub async fn start_headless(&self, project: i64, provider: &str, base: &str) -> Result<i64> {
+-        sqlx::query_scalar(
++        self.claim_headless(project, None, provider, base).await
++    }
++
++    pub async fn queue_headless_attempt(
++        &self,
++        project: i64,
++        provider: &str,
++        base: &str,
++    ) -> Result<i64> {
++        let mut tx = self.0.begin().await?;
++        let id = sqlx::query_scalar(
+             "INSERT INTO headless_attempts (project_id, provider, base, state)
+-             VALUES (?1, ?2, ?3, 'running') RETURNING id",
++             VALUES (?1, ?2, ?3, 'queued') RETURNING id",
+         )
+         .bind(project)
+         .bind(provider)
+         .bind(base)
+-        .fetch_one(&self.0)
++        .fetch_one(&mut *tx)
+         .await
+-        .context("Record approved headless attempt")
++        .context("Record queued headless attempt")?;
++        tx.commit()
++            .await
++            .context("Commit queued headless attempt")?;
++        Ok(id)
+     }
+ 
+-    pub async fn finish_headless(&self, id: i64, state: &str) -> Result<()> {
++    pub async fn claim_headless_attempt(&self, id: i64) -> Result<()> {
++        self.update_queued_headless_attempt(id, "running").await
++    }
++
++    pub async fn cancel_queued_headless_attempt(&self, id: i64) -> Result<()> {
++        self.update_queued_headless_attempt(id, "cancelled").await
++    }
++
++    async fn update_queued_headless_attempt(&self, id: i64, state: &str) -> Result<()> {
+         let result = sqlx::query(
+-            "UPDATE headless_attempts SET state = ?2 WHERE id = ?1 AND state = 'running'",
++            "UPDATE headless_attempts SET state = ?2 WHERE id = ?1 AND state = 'queued'",
+         )
+         .bind(id)
+         .bind(state)
+         .execute(&self.0)
+         .await
+-        .context("Record headless outcome")?;
++        .context("Update queued headless attempt")?;
+         ensure!(
+             result.rows_affected() == 1,
+-            "Headless attempt is already settled"
++            "Headless attempt is no longer queued"
+         );
+         Ok(())
+     }
+ 
++    pub async fn claim_headless(
++        &self,
++        project: i64,
++        task: Option<i64>,
++        provider: &str,
++        base: &str,
++    ) -> Result<i64> {
++        let mut tx = self.0.begin().await?;
++        if let Some(task) = task {
++            let result = sqlx::query(
++                "UPDATE headless_tasks SET state = 'running', queue_sequence = NULL
++                 WHERE project_id = ?1 AND id = ?2 AND state = 'queued'
++                 AND id IN (SELECT id FROM headless_ready_tasks)",
++            )
++            .bind(project)
++            .bind(task)
++            .execute(&mut *tx)
++            .await
++            .context("Claim queued task")?;
++            ensure!(
++                result.rows_affected() == 1,
++                "Task is no longer queued and ready"
++            );
++        }
++        let id = sqlx::query_scalar(
++            "INSERT INTO headless_attempts (project_id, provider, base, state, task_id)
++             VALUES (?1, ?2, ?3, 'running', ?4) RETURNING id",
++        )
++        .bind(project)
++        .bind(provider)
++        .bind(base)
++        .bind(task)
++        .fetch_one(&mut *tx)
++        .await
++        .context("Record approved headless attempt")?;
++        tx.commit().await.context("Start headless attempt")?;
++        Ok(id)
++    }
++
++    pub async fn finish_headless(&self, id: i64, state: &str) -> Result<()> {
++        let mut tx = self.0.begin().await?;
++        let task: Option<i64> = sqlx::query_scalar(
++            "UPDATE headless_attempts SET state = ?2 WHERE id = ?1 AND state = 'running'
++             RETURNING task_id",
++        )
++        .bind(id)
++        .bind(state)
++        .fetch_optional(&mut *tx)
++        .await
++        .context("Record headless outcome")?
++        .context("Headless attempt is already settled")?;
++        if let Some(task) = task {
++            let task_state = match state {
++                "succeeded" => "produced",
++                "cancelled" | "interrupted" => state,
++                _ => "failed",
++            };
++            sqlx::query("UPDATE headless_tasks SET state = ?2 WHERE id = ?1")
++                .bind(task)
++                .bind(task_state)
++                .execute(&mut *tx)
++                .await
++                .context("Record task outcome")?;
++        }
++        tx.commit().await.context("Finish headless attempt")
++    }
++
+     pub async fn headless_attempts(&self, project: i64) -> Result<Vec<HeadlessAttempt>> {
+         sqlx::query_as(
+-            "SELECT id, provider, base, state FROM headless_attempts
+-             WHERE project_id = ?1 ORDER BY id DESC LIMIT 50",
++            "WITH history AS (
++                SELECT id, provider, base, state, task_id FROM headless_attempts
++                WHERE project_id = ?1 AND state NOT IN ('queued', 'running')
++                ORDER BY id DESC LIMIT 50
++             )
++             SELECT id, provider, base, state, task_id FROM history
++             UNION ALL
++             SELECT id, provider, base, state, task_id FROM headless_attempts
++             WHERE project_id = ?1 AND state IN ('queued', 'running')
++             ORDER BY id DESC",
+         )
+         .bind(project)
+         .fetch_all(&self.0)
+diff --git a/crates/persistence/src/headless_tasks.rs b/crates/persistence/src/headless_tasks.rs
+new file mode 100644
+index 0000000..22bf7f0
+--- /dev/null
++++ b/crates/persistence/src/headless_tasks.rs
+@@ -0,0 +1,163 @@
++use crate::Store;
++use anyhow::{Context, Result, ensure};
++
++#[derive(Debug, sqlx::FromRow)]
++pub struct HeadlessTask {
++    pub id: i64,
++    pub name: String,
++    pub state: String,
++    pub ready: bool,
++    pub dependencies: String,
++}
++
++impl Store {
++    pub async fn save_headless_task(
++        &self,
++        project: i64,
++        task: Option<i64>,
++        name: &str,
++        dependencies: &[i64],
++    ) -> Result<i64> {
++        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
++        let id: i64 = if let Some(task) = task {
++            sqlx::query_scalar(
++                "UPDATE headless_tasks SET name = ?3, revision = revision + 1
++                 WHERE project_id = ?1 AND id = ?2 AND state = 'pending' RETURNING id",
++            )
++            .bind(project)
++            .bind(task)
++            .bind(name)
++            .fetch_optional(&mut *tx)
++            .await?
++            .context("Only pending tasks in this project can be edited")?
++        } else {
++            sqlx::query_scalar(
++                "INSERT INTO headless_tasks (project_id, name) VALUES (?1, ?2) RETURNING id",
++            )
++            .bind(project)
++            .bind(name)
++            .fetch_one(&mut *tx)
++            .await?
++        };
++        sqlx::query("DELETE FROM headless_dependencies WHERE task_id = ?1")
++            .bind(id)
++            .execute(&mut *tx)
++            .await?;
++        for dependency in dependencies {
++            ensure!(id != *dependency, "A task cannot depend on itself");
++            let exists: bool = sqlx::query_scalar(
++                "SELECT EXISTS(SELECT 1 FROM headless_tasks WHERE project_id = ?1 AND id = ?2)",
++            )
++            .bind(project)
++            .bind(dependency)
++            .fetch_one(&mut *tx)
++            .await?;
++            ensure!(exists, "Unknown dependency {dependency} in this project");
++            let cycle: bool = sqlx::query_scalar(
++                "WITH RECURSIVE prerequisites(id) AS (
++                     SELECT ?1
++                     UNION
++                     SELECT link.prerequisite_id FROM headless_dependencies link
++                     JOIN prerequisites parent ON link.task_id = parent.id
++                 ) SELECT EXISTS(SELECT 1 FROM prerequisites WHERE id = ?2)",
++            )
++            .bind(dependency)
++            .bind(id)
++            .fetch_one(&mut *tx)
++            .await?;
++            ensure!(!cycle, "Task dependencies cannot form a cycle");
++            sqlx::query("INSERT INTO headless_dependencies VALUES (?1, ?2)")
++                .bind(id)
++                .bind(dependency)
++                .execute(&mut *tx)
++                .await?;
++        }
++        tx.commit().await.context("Save headless task")?;
++        Ok(id)
++    }
++
++    pub async fn headless_tasks(&self, project: i64) -> Result<Vec<HeadlessTask>> {
++        sqlx::query_as(
++            "SELECT task.id, task.name, task.state, ready.id IS NOT NULL AS ready,
++                COALESCE((SELECT group_concat(prerequisite_id ORDER BY prerequisite_id)
++                          FROM headless_dependencies WHERE task_id = task.id), '') AS dependencies
++             FROM headless_tasks task
++             LEFT JOIN headless_ready_tasks ready ON ready.id = task.id
++             WHERE task.project_id = ?1
++             ORDER BY task.queue_sequence NULLS LAST, task.id",
++        )
++        .bind(project)
++        .fetch_all(&self.0)
++        .await
++        .context("List headless tasks")
++    }
++
++    pub async fn headless_task_revision(&self, project: i64, task: i64) -> Result<Option<i64>> {
++        sqlx::query_scalar(
++            "SELECT task.revision FROM headless_ready_tasks ready
++              JOIN headless_tasks task ON task.id = ready.id
++              WHERE task.project_id = ?1 AND task.id = ?2",
++        )
++        .bind(project)
++        .bind(task)
++        .fetch_optional(&self.0)
++        .await
++        .context("Check task prerequisites")
++    }
++
++    pub async fn queue_headless_task(&self, task: i64, revision: i64) -> Result<()> {
++        let result = sqlx::query(
++            "UPDATE headless_tasks SET state = 'queued',
++                queue_sequence = COALESCE(queue_sequence,
++                    (SELECT COALESCE(MAX(queue_sequence), 0) + 1 FROM headless_tasks))
++             WHERE id = ?1 AND revision = ?2 AND id IN (SELECT id FROM headless_ready_tasks)",
++        )
++        .bind(task)
++        .bind(revision)
++        .execute(&self.0)
++        .await
++        .context("Queue approved task")?;
++        ensure!(
++            result.rows_affected() == 1,
++            "Task changed or is no longer ready"
++        );
++        Ok(())
++    }
++
++    pub async fn cancel_queued_headless_task(&self, project: i64, task: i64) -> Result<()> {
++        let result = sqlx::query(
++            "UPDATE headless_tasks SET state = 'cancelled', revision = revision + 1, queue_sequence = NULL
++             WHERE project_id = ?1 AND id = ?2 AND state IN ('pending', 'queued')",
++        )
++        .bind(project)
++        .bind(task)
++        .execute(&self.0)
++        .await
++        .context("Cancel queued task")?;
++        ensure!(result.rows_affected() == 1, "Task is no longer active");
++        Ok(())
++    }
++
++    /// Called after the corresponding successful attempt has been applied.
++    pub async fn mark_headless_applied(&self, attempt: i64) -> Result<()> {
++        let result = sqlx::query(
++            "UPDATE headless_tasks SET state = 'applied'
++             WHERE state IN ('produced', 'applied') AND id = (
++                 SELECT task_id FROM headless_attempts
++                 WHERE id = ?1 AND state = 'succeeded' AND id = (
++                     SELECT MAX(newest.id) FROM headless_attempts newest
++                     WHERE newest.task_id = headless_attempts.task_id
++                 )
++             )",
++        )
++        .bind(attempt)
++        .execute(&self.0)
++        .await
++        .context("Record applied task result")?;
++        ensure!(
++            result.rows_affected() == 1,
++            "Attempt has no result to apply"
++        );
++        Ok(())
++    }
++}
+diff --git a/crates/persistence/src/lib.rs b/crates/persistence/src/lib.rs
+index ac1672f..b0133aa 100644
+--- a/crates/persistence/src/lib.rs
++++ b/crates/persistence/src/lib.rs
+@@ -19,9 +19,11 @@ pub struct ProjectRecord {
+ 
+ mod focus;
+ mod headless;
++mod headless_tasks;
+ mod profiles;
+ pub use focus::{FocusRecord, FocusSegment, FocusTotal};
+ pub use headless::HeadlessAttempt;
++pub use headless_tasks::HeadlessTask;
+ pub use profiles::RunProfileRecord;
+ 
+ impl Store {
+diff --git a/crates/persistence/tests/headless.rs b/crates/persistence/tests/headless.rs
+index 3ebc15c..f525396 100644
+--- a/crates/persistence/tests/headless.rs
++++ b/crates/persistence/tests/headless.rs
+@@ -51,3 +51,169 @@ async fn headless_migrates_existing_projects_and_recovers_only_in_flight_attempt
+     );
+     assert!(reopened.finish_headless(second, "succeeded").await.is_err());
+ }
++
++#[tokio::test]
++async fn scheduler_migrates_v6_and_preserves_unscheduled_attempts() {
++    let root = tempfile::tempdir().unwrap();
++    let db = root.path().join("scheduler.sqlite");
++    let mut connection = SqliteConnection::connect_with(
++        &SqliteConnectOptions::new()
++            .filename(&db)
++            .create_if_missing(true),
++    )
++    .await
++    .unwrap();
++    connection.ensure_migrations_table().await.unwrap();
++    for migration in sqlx::migrate!()
++        .iter()
++        .filter(|migration| migration.version < 7)
++    {
++        connection.apply(migration).await.unwrap();
++    }
++    sqlx::query("INSERT INTO projects (id, path) VALUES (1, '/fixture')")
++        .execute(&mut connection)
++        .await
++        .unwrap();
++    sqlx::query("INSERT INTO headless_attempts VALUES (1, 1, 'codex', 'original', 'succeeded')")
++        .execute(&mut connection)
++        .await
++        .unwrap();
++    connection.close().await.unwrap();
++
++    let store = Store::open(&db).await.unwrap();
++    store.recover_headless().await.unwrap();
++    let task = store
++        .save_headless_task(1, None, "new task", &[])
++        .await
++        .unwrap();
++    store.queue_headless_task(task, 0).await.unwrap();
++    let id = store
++        .claim_headless(1, Some(task), "codex", "new")
++        .await
++        .unwrap();
++    store.finish_headless(id, "succeeded").await.unwrap();
++    let attempts = store.headless_attempts(1).await.unwrap();
++    assert_eq!(attempts[0].task_id, Some(task));
++    assert_eq!(attempts[1].id, 1);
++    assert_eq!(attempts[1].task_id, None);
++    assert_eq!(attempts[1].base, "original");
++    assert_eq!(attempts[1].state, "succeeded");
++    assert!(store.mark_headless_applied(1).await.is_err());
++}
++
++#[tokio::test]
++async fn scheduler_migrates_v7_queue_and_keeps_reapproved_positions() {
++    let root = tempfile::tempdir().unwrap();
++    let db = root.path().join("queue.sqlite");
++    let mut connection = SqliteConnection::connect_with(
++        &SqliteConnectOptions::new()
++            .filename(&db)
++            .create_if_missing(true),
++    )
++    .await
++    .unwrap();
++    connection.ensure_migrations_table().await.unwrap();
++    for migration in sqlx::migrate!()
++        .iter()
++        .filter(|migration| migration.version < 8)
++    {
++        connection.apply(migration).await.unwrap();
++    }
++    sqlx::query("INSERT INTO projects (id, path) VALUES (1, '/first'), (2, '/second')")
++        .execute(&mut connection)
++        .await
++        .unwrap();
++    sqlx::query(
++        "INSERT INTO headless_tasks (id, project_id, name, state)
++         VALUES (4, 2, 'second', 'queued'), (1, 1, 'first', 'queued'), (3, 1, 'running', 'running')",
++    )
++    .execute(&mut connection)
++    .await
++    .unwrap();
++    connection.close().await.unwrap();
++
++    let store = Store::open(&db).await.unwrap();
++    assert_eq!(store.recover_headless().await.unwrap(), [(1, 1), (2, 4)]);
++    assert_eq!(
++        store.headless_tasks(1).await.unwrap()[1].state,
++        "interrupted"
++    );
++
++    let new = store.save_headless_task(1, None, "new", &[]).await.unwrap();
++    store.queue_headless_task(new, 0).await.unwrap();
++    store.queue_headless_task(1, 0).await.unwrap();
++    assert_eq!(
++        store.recover_headless().await.unwrap(),
++        [(1, 1), (2, 4), (1, new)]
++    );
++    store.cancel_queued_headless_task(2, 4).await.unwrap();
++    assert_eq!(store.recover_headless().await.unwrap(), [(1, 1), (1, new)]);
++}
++
++#[tokio::test]
++async fn standalone_queue_migration_preserves_linked_attempts_and_recovers_queued_rows() {
++    let root = tempfile::tempdir().unwrap();
++    let db = root.path().join("queued-attempts.sqlite");
++    let mut connection = SqliteConnection::connect_with(
++        &SqliteConnectOptions::new()
++            .filename(&db)
++            .create_if_missing(true),
++    )
++    .await
++    .unwrap();
++    connection.ensure_migrations_table().await.unwrap();
++    for migration in sqlx::migrate!()
++        .iter()
++        .filter(|migration| migration.version < 9)
++    {
++        connection.apply(migration).await.unwrap();
++    }
++    sqlx::raw_sql(
++        "INSERT INTO projects (id, path) VALUES (1, '/fixture');
++         INSERT INTO headless_tasks (id, project_id, name, state) VALUES (2, 1, 'original', 'produced');
++         INSERT INTO headless_attempts (id, project_id, task_id, provider, base, state)
++         VALUES (3, 1, 2, 'codex', 'original-base', 'succeeded');",
++    )
++    .execute(&mut connection)
++    .await
++    .unwrap();
++    connection.close().await.unwrap();
++
++    let store = Store::open(&db).await.unwrap();
++    let running = store
++        .queue_headless_attempt(1, "codex", "running-base")
++        .await
++        .unwrap();
++    store.claim_headless_attempt(running).await.unwrap();
++    assert!(store.claim_headless_attempt(running).await.is_err());
++    assert!(store.cancel_queued_headless_attempt(running).await.is_err());
++    let queued = store
++        .queue_headless_attempt(1, "codex", "queued-base")
++        .await
++        .unwrap();
++    assert_eq!(store.headless_attempts(1).await.unwrap()[0].state, "queued");
++    drop(store);
++
++    let reopened = Store::open(&db).await.unwrap();
++    assert!(reopened.recover_headless().await.unwrap().is_empty());
++    let attempts = reopened.headless_attempts(1).await.unwrap();
++    assert_eq!(attempts.len(), 3);
++    assert_eq!(
++        (attempts[0].id, attempts[0].state.as_str()),
++        (queued, "interrupted")
++    );
++    assert_eq!(
++        (attempts[1].id, attempts[1].state.as_str()),
++        (running, "interrupted")
++    );
++    assert_eq!(
++        (
++            attempts[2].id,
++            attempts[2].task_id,
++            attempts[2].base.as_str()
++        ),
++        (3, Some(2), "original-base")
++    );
++    reopened.mark_headless_applied(3).await.unwrap();
++    assert!(reopened.claim_headless_attempt(queued).await.is_err());
++}
+diff --git a/docs/development/headless-runner.md b/docs/development/headless-runner.md
+index 07259fc..93f0d66 100644
+--- a/docs/development/headless-runner.md
++++ b/docs/development/headless-runner.md
+@@ -1,9 +1,21 @@
+ # Shipped headless runner
+ 
+-In Projects, open **Headless runs**, select a provider and prepare the tracked snapshot. DevDeck shows the exact Git commit and approved HTTPS destinations. **Approve and run** sends the prompt and allows the selected provider to read the snapshot. Preparing, discarding or letting approval expire starts no provider. An interrupted attempt needs a fresh preparation and approval.
++In Projects, open **Headless runs**, select a provider and prepare the tracked snapshot. DevDeck shows the exact Git commit and approved HTTPS destinations. **Approve and run** confirms the run after SQLite records its queued attempt. If SQLite rejects the write, the form keeps the snapshot and prompt for retry. When a worker slot opens, the selected provider receives the prompt and can read the snapshot. **Cancel run** withdraws a queued run or stops its worker. Preparing, discarding or letting approval expire starts no provider. An interrupted attempt needs a fresh preparation and approval.
+ 
+ The runner reads committed Git objects and keeps local edits, untracked files, Git metadata and populated submodule worktrees out of the snapshot. It preserves tracked file modes and symlinks. The sandbox roots absolute symlinks inside its own filesystem. Workspace changes are disposable. Patch review and integration are covered by TASK-022.
+ 
++## Scheduled tasks
++
++Add a task in **Headless runs** and select any existing tasks in the same project as prerequisites. DevDeck rejects unknown prerequisites, self-dependencies and cycles. A task becomes ready for snapshot preparation when all prerequisites have been applied. The approval shows a fresh tracked snapshot at the current committed base.
++
++**Approve and queue** places the task behind earlier approvals. At most two workers run across all projects, including standalone runs. A slot stays occupied until its process tree is reaped and its outcome recorded. Cancel a queued task to withdraw its approval, or cancel a running task to stop its worker. Either way its dependants stay blocked.
++
++Task definitions, prerequisites, queue positions and attempt history live in SQLite. A restart marks in-flight work and queued standalone attempts interrupted and restores queued tasks in admission order. Prompts and approval tokens stay in memory. Each restored task keeps its position while it waits for a fresh snapshot and approval. Workers start later entries only after earlier entries have been approved or cancelled. If SQLite rejects a scheduled claim, the task keeps its position and requires fresh approval. Failed, cancelled and interrupted tasks require a fresh snapshot and explicit retry approval.
++
++Headless runs lists all active attempts alongside the 50 most recent settled attempts. If SQLite rejects a standalone claim, the queued attempt keeps its position and is retried up to five times with backoff from 100 ms to 1.6 s. After those retries it remains queued and cancellable, and the next scheduler event can try the claim again. Claim retries happen before the provider starts. A scheduled snapshot can be discarded before submission. If discard fails, the approval form keeps the prompt.
++
++A successful worker records **Result produced**. Its dependants can prepare a snapshot only after the integration code records the exact successful attempt as applied through `App::mark_headless_applied`. TASK-022 owns applying the patch and calling that hook. Run `python3 tools/devdeck_verify/task-021-native.py` on a configured Fedora desktop to exercise the scheduled task controls with a synthetic provider.
++
+ ## Runtime boundary
+ 
+ The Fedora runtime requires Python 3, util-linux (`unshare`, `mount` and `setpriv`), unprivileged user namespaces, seccomp user notifications and pidfd support on x86-64 or AArch64. The bootstrap checks the PID and network namespaces, verifies the mounts and the syscall policy, and starts the provider only after these checks pass. The provider can write in a private tmpfs workspace capped at 512 MiB and 65,536 inodes. System binaries and runtime files are read-only. DevDeck supplies a fresh home and does not mount the user's home, project, or session sockets.
+diff --git a/tools/devdeck_verify/task-021-native.py b/tools/devdeck_verify/task-021-native.py
+new file mode 100644
+index 0000000..5308026
+--- /dev/null
++++ b/tools/devdeck_verify/task-021-native.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Exercise the scheduled task controls in the Fedora WebView."""
++
++from importlib import import_module
++from pathlib import Path
++from shutil import which
++import json
++import sqlite3
++import subprocess
++import sys
++
++sys.dont_write_bytecode = True
++headless = import_module("task-020-native")
++native = headless.native
++click = headless.projects.click
++
++
++def add_task(driver, name, prerequisite=None):
++    driver.script("""
++const input = document.querySelector('input[name=taskName]');
++Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, arguments[0]);
++input.dispatchEvent(new Event('input', { bubbles: true }));
++if (arguments[1]) {
++    const select = document.querySelector('select[name=prerequisites]');
++    [...select.options].find(option => option.textContent.startsWith(arguments[1])).selected = true;
++    select.dispatchEvent(new Event('change', { bubbles: true }));
++}
++""", name, prerequisite)
++    click(driver, "//button[not(@disabled)][normalize-space(.)='Add task']")
++    row = f"//ul[@aria-label='Scheduled tasks']/li[span[starts-with(., '{name} (#')]]"
++    native.until(lambda: driver.script("return document.body.innerText.includes(arguments[0]);", f"{name} (#"),
++                 f"Task was not displayed: {name}")
++    return row
++
++
++def exercise(driver, directory, units, binary, display, title, *, deadline_case):
++    headless.exercise(driver, directory, units, binary, display, title, deadline_case=deadline_case)
++    base = add_task(driver, "Base task")
++    child = add_task(driver, "Dependent task", "Base task")
++    click(driver, base + "//button[not(@disabled)][normalize-space(.)='Prepare task snapshot']")
++    native.until(lambda: driver.script("return !!document.querySelector('textarea[name=prompt]');"),
++                 "Task snapshot was not ready for approval")
++    driver.script('document.querySelector("textarea[name=prompt]").value = "native synthetic prompt";')
++    click(driver, "//button[not(@disabled)][normalize-space(.)='Approve and queue']")
++    native.until(lambda: driver.script("return document.body.innerText.includes('Failed');"),
++                 "Failed task outcome was not displayed")
++    click(driver, child + "//button[not(@disabled)][normalize-space(.)='Cancel task']")
++    native.until(lambda: driver.script("return document.body.innerText.includes('Cancelled');"),
++                 "Cancellation was not displayed")
++    with sqlite3.connect(native.database_path(directory)) as conn:
++        tasks = conn.execute("SELECT name, state FROM headless_tasks ORDER BY id").fetchall()
++        native.require(tasks == [("Base task", "failed"), ("Dependent task", "cancelled")],
++                       f"Unexpected task outcomes: {tasks}")
++        dependencies = conn.execute("""
++            SELECT task.name, prerequisite.name FROM headless_dependencies link
++            JOIN headless_tasks task ON task.id = link.task_id
++            JOIN headless_tasks prerequisite ON prerequisite.id = link.prerequisite_id
++        """).fetchall()
++        native.require(dependencies == [("Dependent task", "Base task")],
++                       f"Unexpected task dependencies: {dependencies}")
++        attempts = conn.execute("SELECT state FROM headless_attempts WHERE task_id IS NOT NULL").fetchall()
++        native.require(attempts == [("denied",)], f"Unexpected scheduled attempts: {attempts}")
++
++
++def main():
++    for tool in ("cargo", "git", "node", "npm", "tauri-driver", "WebKitWebDriver", "xprop"):
++        native.require(which(tool), f"Missing native prerequisite: {tool}")
++    display = native.XWindow()
++    subprocess.run(["npm", "run", "build"], cwd=native.DESKTOP, check=True)
++    metadata = json.loads(native.command("cargo", "metadata", "--offline", "--locked", "--no-deps",
++                                         "--format-version", "1"))
++    build_root = Path(metadata["target_directory"])
++    build_root.mkdir(parents=True, exist_ok=True)
++    with native.scratch_directory(dir=build_root) as directory:
++        binary, title = native.build_native(directory, offline=True)
++        native.run_native(binary, display, title, deadline_case=False, exercise=exercise)
++    print("TASK-021 NATIVE PASS")
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except Exception as error:
++        sys.exit(f"TASK-021 NATIVE FAIL: {error}")
