@@ -24,6 +24,7 @@ Owner decisions (2026-12-09) that apply in every session without being restated:
 - **Regressions.** Always repair. If still present at 5/6 attempts, pause that task only and move on.
 - **Flaky tests.** Measure base against candidate repeatedly, each with its own private `CARGO_TARGET_DIR`. Flaky only in the candidate means a real bug; still flaky after one repair means pause that task and move on.
 - **Repeated findings** in the same area: add one BACKLOG hardening task for that area.
+- **Dependencies.** A crate already present in `Cargo.lock` is auto-approved as a new dependency edge, including moving a dev-dependency to a normal one. Record it in the task's acceptance commit. Ask the owner, through `CURRENT_DECISION_REQUEST.md`, only for crates new to the lockfile or new system packages, and keep running other work while waiting. This overrides the generic "no new dependencies or lockfile edits without approval" rule below for already-locked crates only.
 - **Pausing.** A task-only pause sets the task BLOCKED, preserves its candidate on `devdeck/executive-review`, writes `CURRENT_DECISION_REQUEST.md` and lets the loop continue. Pause the whole loop only when nothing is runnable: write `CURRENT_DECISION_REQUEST.md` with a recommendation, stop the runner cleanly (stop marker, wait for the attempt, `systemctl --user stop devdeck-development`), push both branches, then wait.
 
 ## Skills
