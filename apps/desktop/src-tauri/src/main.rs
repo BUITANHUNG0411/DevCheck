@@ -10,8 +10,10 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 use tauri::{Manager, RunEvent, Runtime, State, async_runtime::RwLock, ipc::Response};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 type CommandResult<T> = Result<T, String>;
 type Core = RwLock<Option<App>>;
@@ -485,14 +487,29 @@ async fn finish_shutdown(core: &Core) -> anyhow::Result<()> {
     shutdown.and(reconciliation)
 }
 
+/// How long exit waits for queued log lines to reach stderr.
+const LOG_FLUSH: Duration = Duration::from_millis(500);
+
 fn main() {
     devdeck_terminal::run_profile_exec_if_requested();
+    // BL-006: log lines go through a bounded queue to a writer thread, so a stalled
+    // stderr drops lines instead of blocking an executor thread.
+    let logs = log_sink::NonBlocking::spawn(std::io::stderr(), log_sink::CAPACITY).ok();
+    let writer = match logs.clone() {
+        Some(logs) => BoxMakeWriter::new(logs),
+        None => BoxMakeWriter::new(std::io::stderr),
+    };
+    let flush_logs = move || {
+        if let Some(logs) = &logs {
+            logs.flush(LOG_FLUSH);
+        }
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "warn,devdeck_terminal=info,devdeck_core=info".into()),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(writer)
         .init();
     let application = with_commands(tauri::Builder::default())
         .manage(Exiting(AtomicBool::new(false)))
@@ -507,10 +524,11 @@ fn main() {
         Ok(app) => app,
         Err(error) => {
             tracing::error!(%error, "Start DevDeck");
+            flush_logs();
             std::process::exit(1);
         }
     };
-    application.run(|app, event| {
+    application.run(move |app, event| {
         if let RunEvent::ExitRequested {
             api, code: None, ..
         } = event
@@ -518,6 +536,7 @@ fn main() {
             api.prevent_exit();
             if !app.state::<Exiting>().0.swap(true, Ordering::AcqRel) {
                 let app = app.clone();
+                let flush_logs = flush_logs.clone();
                 tauri::async_runtime::spawn(async move {
                     let code = match finish_shutdown(&app.state::<Core>()).await {
                         Ok(()) => 0,
@@ -526,12 +545,15 @@ fn main() {
                             1
                         }
                     };
+                    tauri::async_runtime::spawn_blocking(flush_logs).await.ok();
                     app.exit(code);
                 });
             }
         }
     });
 }
+
+mod log_sink;
 
 #[cfg(test)]
 mod tests {
