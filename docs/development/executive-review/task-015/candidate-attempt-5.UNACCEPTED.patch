@@ -1,0 +1,3594 @@
+diff --git a/apps/desktop/src-tauri/permissions/workspace.toml b/apps/desktop/src-tauri/permissions/workspace.toml
+index 98607f0..e63b365 100644
+--- a/apps/desktop/src-tauri/permissions/workspace.toml
++++ b/apps/desktop/src-tauri/permissions/workspace.toml
+@@ -1,6 +1,6 @@
+ [[permission]]
+ identifier = "allow-workspace"
+-description = "Permit the local workspace to use terminal, project, and media commands."
++description = "Permit the local workspace to use terminal, project, run profile, and media commands."
+ commands.allow = [
+     "terminal_list",
+     "terminal_create",
+@@ -17,4 +17,8 @@ commands.allow = [
+     "project_discover",
+     "project_git_status",
+     "project_launch",
++    "run_profile_list",
++    "run_profile_save",
++    "run_profile_delete",
++    "run_profile_start",
+ ]
+diff --git a/apps/desktop/src-tauri/src/ipc_tests.rs b/apps/desktop/src-tauri/src/ipc_tests.rs
+index 5ad42dd..be34bea 100644
+--- a/apps/desktop/src-tauri/src/ipc_tests.rs
++++ b/apps/desktop/src-tauri/src/ipc_tests.rs
+@@ -296,3 +296,45 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
+     );
+     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+ }
++
++#[test]
++fn run_profile_ipc_is_main_only_and_validates_before_launch() {
++    let database = Database::new();
++    database.sql("conn.execute(\"INSERT INTO projects VALUES (1, '/tmp')\")");
++    let app = database.host();
++    let main = database.window(&app, "main");
++    let other = database.window(&app, "other");
++    let profile = r#"{"project":"1","profile":{"name":"Compile","executable":"/bin/false","args":["a b",""],"directory":""}}"#;
++    invoke(&main, "run_profile_save", profile).unwrap();
++    let list = invoke(&main, "run_profile_list", r#"{"project":"1"}"#)
++        .unwrap()
++        .deserialize::<Vec<devdeck_core::profiles::RunProfile>>()
++        .unwrap();
++    assert_eq!(list[0].args, ["a b", ""]);
++    let invalid_override =
++        r#"{"project":"1","name":"Compile","environment":{"NOT=VALID":"synthetic-value"}}"#;
++    let error = invoke(&main, "run_profile_start", invalid_override).unwrap_err();
++    assert!(!error.contains("synthetic-value"));
++    assert!(
++        error.contains("Invalid environment variable name"),
++        "{error}"
++    );
++    assert!(
++        invoke(
++            &main,
++            "run_profile_delete",
++            r#"{"project":"1","name":"Compile"}"#
++        )
++        .is_ok()
++    );
++    for command in [
++        "run_profile_list",
++        "run_profile_save",
++        "run_profile_start",
++        "run_profile_delete",
++    ] {
++        let error = invoke(&other, command, "{}").unwrap_err();
++        assert!(error.contains("not allowed"), "{command}: {error}");
++    }
++    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
++}
+diff --git a/apps/desktop/src-tauri/src/main.rs b/apps/desktop/src-tauri/src/main.rs
+index 3c8ab85..6908411 100644
+--- a/apps/desktop/src-tauri/src/main.rs
++++ b/apps/desktop/src-tauri/src/main.rs
+@@ -1,6 +1,7 @@
+-use devdeck_core::App;
++use devdeck_core::{App, profiles::RunProfile};
+ use devdeck_terminal::{Launch, Session};
+ use std::{
++    collections::BTreeMap,
+     path::PathBuf,
+     sync::atomic::{AtomicBool, Ordering},
+ };
+@@ -92,6 +93,58 @@ async fn project_launch(core: State<'_, Core>, id: String) -> CommandResult<Sess
+         .map_err(readable)
+ }
+ 
++#[tauri::command]
++async fn run_profile_list(
++    core: State<'_, Core>,
++    project: String,
++) -> CommandResult<Vec<RunProfile>> {
++    let core = core.read().await;
++    active_core(&core)?
++        .run_profiles(&project)
++        .await
++        .map_err(readable)
++}
++
++#[tauri::command]
++async fn run_profile_save(
++    core: State<'_, Core>,
++    project: String,
++    profile: RunProfile,
++) -> CommandResult<()> {
++    let core = core.read().await;
++    active_core(&core)?
++        .save_run_profile(&project, profile)
++        .await
++        .map_err(readable)
++}
++
++#[tauri::command]
++async fn run_profile_delete(
++    core: State<'_, Core>,
++    project: String,
++    name: String,
++) -> CommandResult<()> {
++    let core = core.read().await;
++    active_core(&core)?
++        .delete_run_profile(&project, &name)
++        .await
++        .map_err(readable)
++}
++
++#[tauri::command]
++async fn run_profile_start(
++    core: State<'_, Core>,
++    project: String,
++    name: String,
++    environment: BTreeMap<String, String>,
++) -> CommandResult<Session> {
++    let core = core.read().await;
++    active_core(&core)?
++        .run_profile(&project, &name, environment)
++        .await
++        .map_err(readable)
++}
++
+ #[tauri::command]
+ async fn terminal_create(
+     core: State<'_, Core>,
+@@ -206,6 +259,10 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+         project_discover,
+         project_git_status,
+         project_launch,
++        run_profile_list,
++        run_profile_save,
++        run_profile_delete,
++        run_profile_start,
+     ])
+ }
+ 
+@@ -231,6 +288,7 @@ async fn finish_shutdown(core: &Core) -> anyhow::Result<()> {
+ }
+ 
+ fn main() {
++    devdeck_terminal::run_profile_exec_if_requested();
+     tracing_subscriber::fmt()
+         .with_env_filter(
+             tracing_subscriber::EnvFilter::try_from_default_env()
+diff --git a/apps/desktop/src/Projects.tsx b/apps/desktop/src/Projects.tsx
+index afa4728..4963f33 100644
+--- a/apps/desktop/src/Projects.tsx
++++ b/apps/desktop/src/Projects.tsx
+@@ -1,6 +1,8 @@
+ import { useEffect, useRef, useState, type FormEvent } from 'react';
+ import { desktop, errorMessage, projectApi, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
+ 
++import { RunProfiles } from './RunProfiles';
++
+ type Discovery = Awaited<ReturnType<typeof projectApi.discover>>;
+ 
+ const gitMessages = {
+@@ -63,6 +65,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
+   const [projects, setProjects] = useState<Project[] | null>(null);
+   const [discovery, setDiscovery] = useState<Discovery | null>(null);
+   const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
++  const [profileProjectId, setProfileProjectId] = useState('');
+   const [busy, setBusy] = useState(desktop);
+   const [error, setError] = useState('');
+   const mounted = useRef(false);
+@@ -106,6 +109,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
+     <p className="state-label unavailable">Local project registration is unavailable.</p>
+   </div>;
+ 
++  const profileProject = projects?.find(project => project.id === profileProjectId && project.available);
+   const registered = new Set(projects?.map(project => project.path));
+   return <div className="project-workspace">
+     <section className="panel project-panel" aria-labelledby="project-list-heading">
+@@ -138,6 +142,9 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
+               const result = await projectApi.gitStatus(project.id);
+               if (mounted.current) setGit({ path: project.path, result });
+             })}>Git status</button>}
++          {project.available && <button type="button" disabled={busy}
++            aria-label={`Run profiles for ${project.path}`} aria-pressed={profileProjectId === project.id}
++            onClick={() => setProfileProjectId(project.id)}>Run profiles</button>}
+         </li>)}
+       </ul>}
+       {git && <section aria-labelledby="project-git-heading">
+@@ -145,6 +152,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
+         <ProjectGitStatus result={git.result} />
+       </section>}
+     </section>
++    {profileProject && <RunProfiles key={profileProject.id} project={profileProject} onLaunch={onLaunch} />}
+     <section className="panel project-panel" aria-labelledby="project-register-heading">
+       <h2 id="project-register-heading">Register a directory</h2>
+       <form onSubmit={event => submit(event, register)}>
+diff --git a/apps/desktop/src/RunProfiles.tsx b/apps/desktop/src/RunProfiles.tsx
+new file mode 100644
+index 0000000..6bc2e63
+--- /dev/null
++++ b/apps/desktop/src/RunProfiles.tsx
+@@ -0,0 +1,138 @@
++import { useEffect, useRef, useState, type FormEvent } from 'react';
++import { errorMessage, runProfileApi, type Project, type RunProfile, type Session } from './terminal-api';
++
++export function RunProfiles({ project, onLaunch }: { project: Project; onLaunch: (session: Session) => void }) {
++  const [profiles, setProfiles] = useState<RunProfile[] | null>(null);
++  const [selected, setSelected] = useState('');
++  const [overrides, setOverrides] = useState<number[]>([]);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++  const nextOverride = useRef(0);
++  const mounted = useRef(false);
++  const editing = profiles?.find(profile => profile.name === selected);
++
++  useEffect(() => {
++    mounted.current = true;
++    let current = true;
++    runProfileApi.list(project.id).then(
++      result => { if (current) setProfiles(result); },
++      failure => { if (current) setError(errorMessage(failure)); },
++    );
++    return () => { current = false; mounted.current = false; };
++  }, [project.id]);
++
++  async function perform(action: () => Promise<void>) {
++    setBusy(true);
++    setError('');
++    try {
++      await action();
++    } catch (failure) {
++      setError(errorMessage(failure));
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  function save(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    const data = new FormData(event.currentTarget);
++    void perform(async () => {
++      let args: unknown;
++      try {
++        args = JSON.parse(String(data.get('args')));
++      } catch {
++        throw new Error('Enter arguments as a JSON list of strings.');
++      }
++      if (!Array.isArray(args) || !args.every(arg => typeof arg === 'string')) {
++        throw new Error('Enter arguments as a JSON list of strings.');
++      }
++      const name = String(data.get('name'));
++      await runProfileApi.save(project.id, {
++        name, args, executable: String(data.get('executable')), directory: String(data.get('directory')),
++      });
++      setProfiles(await runProfileApi.list(project.id));
++      setSelected(name);
++    });
++  }
++
++  function start(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (!editing) return;
++    const data = new FormData(event.currentTarget);
++    const values = new Map<string, string>();
++    for (const id of overrides) {
++      const name = String(data.get(`key-${id}`));
++      if (values.has(name)) {
++        setError('Use each environment variable name once.');
++        return;
++      }
++      values.set(name, String(data.get(`value-${id}`)));
++    }
++    setOverrides([]);
++    void perform(async () => {
++      const session = await runProfileApi.start(project.id, editing.name, Object.fromEntries(values));
++      if (mounted.current) onLaunch(session);
++    });
++  }
++
++  return <section className="panel project-panel" aria-labelledby="run-profiles-heading">
++    <h2 id="run-profiles-heading">Run profiles</h2>
++    <p className="muted">{project.path}</p>
++    {error && <p role="alert">{error}</p>}
++    {profiles === null && !error && <p role="status">Loading run profiles…</p>}
++    {profiles !== null && <>
++      <label>Profile
++        <select value={selected} disabled={busy} onChange={event => {
++          setSelected(event.target.value);
++          setOverrides([]);
++          setError('');
++        }}>
++          <option value="">New profile</option>
++          {profiles.map(profile => <option key={profile.name}>{profile.name}</option>)}
++        </select>
++      </label>
++      <form key={selected} aria-label="Profile settings" onSubmit={save}>
++        <label>Profile name<input name="name" required maxLength={80}
++          defaultValue={editing?.name} readOnly={!!editing} /></label>
++        <label>Executable path<input name="executable" required maxLength={4095}
++          defaultValue={editing?.executable} placeholder="/usr/bin/cargo" /></label>
++        <label>Arguments (JSON list)
++          <textarea name="args" rows={2} maxLength={512 * 1024}
++            defaultValue={JSON.stringify(editing?.args ?? [])} placeholder='["build", "--release"]' />
++        </label>
++        <label>Working subdirectory<input name="directory" maxLength={4095}
++          defaultValue={editing?.directory} placeholder="Project root" /></label>
++        <div className="project-actions">
++          <button type="submit" disabled={busy}>Save profile</button>
++          {editing && <button type="button" disabled={busy} onClick={() => void perform(async () => {
++            await runProfileApi.remove(project.id, editing.name);
++            setProfiles(await runProfileApi.list(project.id));
++            setSelected('');
++            setOverrides([]);
++          })}>Delete profile</button>}
++        </div>
++      </form>
++      {editing && <form aria-label="Run saved profile" onSubmit={start}>
++        {!!overrides.length && <fieldset>
++          <legend>Environment for this run</legend>
++          {overrides.map((id, index) => <div key={id} className="project-actions">
++            <label>Variable name<input name={`key-${id}`} required maxLength={128}
++              pattern="[A-Za-z_][A-Za-z0-9_]*" /></label>
++            <label>Value<input name={`value-${id}`} type="password" autoComplete="off"
++              maxLength={16 * 1024} /></label>
++            <button type="button" aria-label={`Remove override ${index + 1}`} disabled={busy}
++              onClick={() => setOverrides(current => current.filter(key => key !== id))}>Remove</button>
++          </div>)}
++        </fieldset>}
++        <div className="project-actions">
++          <button type="button" disabled={busy || overrides.length === 64}
++            onClick={() => {
++              const id = nextOverride.current++;
++              setOverrides(current => [...current, id]);
++            }}>Add environment override</button>
++          <button className="primary" type="submit" disabled={busy}>Run profile</button>
++        </div>
++      </form>}
++    </>}
++  </section>;
++}
+diff --git a/apps/desktop/src/main.tsx b/apps/desktop/src/main.tsx
+index e66803a..6324e23 100644
+--- a/apps/desktop/src/main.tsx
++++ b/apps/desktop/src/main.tsx
+@@ -13,6 +13,11 @@ type Dialog = { kind: 'create'; pane: Pane } | { kind: 'rename' | 'stop'; sessio
+ const HISTORY_PAGE_SIZE = 50;
+ type ListStatus = { kind: 'loading' | 'ready' | 'unavailable' } | { kind: 'error'; message: string };
+ 
++function stopLabel(session: Session) {
++  if (session.scopeCleanupPending) return 'Retry cleanup';
++  return session.launch.kind === 'run' ? 'Cancel run' : 'Close terminal';
++}
++
+ function App() {
+   const [page, setPage] = useState<Destination>('Overview');
+   const headingRef = useRef<HTMLHeadingElement>(null);
+@@ -227,7 +232,7 @@ function App() {
+     </button>);
+   }
+ 
+-  const dialogTitle = dialog?.kind === 'create' ? 'New terminal' : dialog?.kind === 'rename' ? 'Rename terminal' : 'Close terminal';
++  const dialogTitle = dialog?.kind === 'create' ? 'New terminal' : dialog?.kind === 'rename' ? 'Rename terminal' : dialog ? stopLabel(dialog.session) : '';
+   const workspace = page === 'Terminal';
+   const showSplit = workspace && openPanes.length === 2;
+ 
+@@ -318,6 +323,7 @@ function App() {
+               const id = paneIds[pane];
+               const active = id ? sessionById.get(id) : undefined;
+               if (!workspace && !active && listStatus.kind !== 'ready' && listStatus.kind !== 'error') return null;
++              const retryRunCleanup = active?.launch.kind === 'run' && active.scopeCleanupPending;
+               return <section key={pane} aria-label={workspace ? `Terminal pane ${pane + 1}` : undefined}
+                 className="workbench" hidden={!workspace && focusedPane !== pane}
+                 onFocusCapture={() => { if (workspace) setFocusedPane(pane); }}>
+@@ -334,13 +340,13 @@ function App() {
+                       {active && <>
+                         <button className="icon-button" aria-label="Rename terminal" disabled={busy}
+                           onClick={() => startDialog({ kind: 'rename', session: active })}><Pencil size={15} /></button>
+-                        {finished(active.state)
+-                          ? <button className="icon-button" aria-label="Restart terminal" disabled={busy}
++                        {finished(active.state) && !retryRunCleanup
++                          ? active.launch.kind !== 'run' && <button className="icon-button" aria-label="Restart terminal" disabled={busy}
+                               onClick={() => {
+                                 setFocusedPane(pane);
+                                 void perform(async () => showLaunched(pane, await terminalApi.restart(active.id), active.id));
+                               }}><RotateCcw size={15} /></button>
+-                          : <button className="icon-button" aria-label="Close terminal" disabled={busy}
++                          : <button className="icon-button" aria-label={stopLabel(active)} disabled={busy}
+                               onClick={() => startDialog({ kind: 'stop', session: active })}><Square size={15} /></button>}
+                       </>}
+                     </div>
+@@ -382,11 +388,15 @@ function App() {
+         <div className="dialog-header"><h2 id="dialog-title">{dialogTitle}</h2><button type="button" className="icon-button" aria-label="Dismiss dialog" disabled={busy} onClick={() => dialogRef.current?.close()}><X size={18} /></button></div>
+         {dialog.kind !== 'stop' && <label>Session name<input name="name" required maxLength={80} defaultValue={dialog.kind === 'rename' ? dialog.session.name : 'Shell'} /></label>}
+         {dialog.kind === 'create' && <label>Working directory<input name="cwd" placeholder="Home directory" /></label>}
+-        {dialog.kind === 'stop' && <p>Close {dialog.session.name} and stop its managed shell?</p>}
++        {dialog.kind === 'stop' && <p>{dialog.session.scopeCleanupPending
++          ? <>Retry stopping the remaining processes for {dialog.session.name}?</>
++          : dialog.session.launch.kind === 'run'
++            ? <>Cancel {dialog.session.name} and stop its processes?</>
++            : <>Close {dialog.session.name} and stop its managed shell?</>}</p>}
+         {dialogError && <p className="error" role="alert">{dialogError}</p>}
+         <div className="dialog-actions">
+           <button type="button" className="secondary" disabled={busy} onClick={() => dialogRef.current?.close()}>Cancel</button>
+-          <button type="submit" className={dialog.kind === 'stop' ? 'danger' : 'primary'} disabled={busy}>{dialog.kind === 'create' ? 'Create terminal' : dialog.kind === 'rename' ? 'Save name' : 'Close terminal'}</button>
++          <button type="submit" className={dialog.kind === 'stop' ? 'danger' : 'primary'} disabled={busy}>{dialog.kind === 'create' ? 'Create terminal' : dialog.kind === 'rename' ? 'Save name' : dialogTitle}</button>
+         </div>
+       </form>
+     </dialog>}
+diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
+index 9df07c3..a6d99c0 100644
+--- a/apps/desktop/src/styles.css
++++ b/apps/desktop/src/styles.css
+@@ -26,7 +26,7 @@
+ * { box-sizing: border-box; }
+ body { margin: 0; }
+ h1, h2, h3, p { margin: 0; }
+-button, input { font: inherit; }
++button, input, select, textarea { font: inherit; }
+ button {
+   display: inline-flex;
+   align-items: center;
+@@ -42,7 +42,7 @@ button {
+ button:hover:not(:disabled) { border-color: var(--accent); }
+ button:disabled { opacity: 0.6; cursor: default; }
+ :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+-input:not([type='radio']) {
++input:not([type='radio']), select, textarea {
+   min-width: 0;
+   padding: 0.5rem;
+   border: 1px solid var(--line);
+@@ -255,3 +255,7 @@ dialog form { gap: 1rem; }
+ .project-paths { padding-inline-start: 0; list-style: none; }
+ .project-paths li { padding-block: 6px; overflow-wrap: anywhere; }
+ .project-git-changes { max-height: 24rem; overflow: auto; overflow-wrap: anywhere; }
++
++[aria-labelledby='run-profiles-heading'] { display: grid; gap: 12px; }
++[aria-labelledby='run-profiles-heading'] fieldset { min-width: 0; border: 1px solid var(--line); }
++[aria-labelledby='run-profiles-heading'] fieldset .project-actions { justify-content: start; padding-block: 4px; }
+diff --git a/apps/desktop/src/terminal-api.ts b/apps/desktop/src/terminal-api.ts
+index a189dce..7cb1bfd 100644
+--- a/apps/desktop/src/terminal-api.ts
++++ b/apps/desktop/src/terminal-api.ts
+@@ -5,7 +5,7 @@ export type SessionState = 'creating' | 'starting' | 'running' | 'exited' | 'fai
+ export interface Session {
+   id: string;
+   name: string;
+-  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent'; projectId: string | null; agentId: string | null };
++  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent' | 'run'; projectId: string | null; agentId: string | null };
+   state: SessionState;
+   pid: number | null;
+   processGroup: number | null;
+@@ -14,6 +14,7 @@ export interface Session {
+   exitCode: number | null;
+   exitSignal: string | null;
+   error: string | null;
++  scopeCleanupPending?: boolean;
+ }
+ 
+ export const desktop = isTauri();
+@@ -102,3 +103,18 @@ export const projectApi = {
+   gitStatus: (id: string) => invoke<GitInspection>('project_git_status', { id }),
+   launch: (id: string) => invoke<Session>('project_launch', { id }),
+ };
++
++export interface RunProfile {
++  name: string;
++  executable: string;
++  args: string[];
++  directory: string;
++}
++
++export const runProfileApi = {
++  list: (project: string) => invoke<RunProfile[]>('run_profile_list', { project }),
++  save: (project: string, profile: RunProfile) => invoke<void>('run_profile_save', { project, profile }),
++  remove: (project: string, name: string) => invoke<void>('run_profile_delete', { project, name }),
++  start: (project: string, name: string, environment: Record<string, string>) =>
++    invoke<Session>('run_profile_start', { project, name, environment }),
++};
+diff --git a/apps/desktop/tests/shell.spec.ts b/apps/desktop/tests/shell.spec.ts
+index 5a903a0..26b07d6 100644
+--- a/apps/desktop/tests/shell.spec.ts
++++ b/apps/desktop/tests/shell.spec.ts
+@@ -323,6 +323,14 @@ async function mockWorkspace(page: import('@playwright/test').Page, history: Ses
+             const start = args.after ? history.findIndex(session => session.id === args.after?.id) + 1 : 0;
+             return history.slice(start, start + 50);
+           }
++          if (command === 'terminal_stop') {
++            const session = [...sessions, ...history].find(item => item.id === args.id);
++            if (session?.scopeCleanupPending) {
++              session.scopeCleanupPending = false;
++              return;
++            }
++            throw new Error('No pending cleanup');
++          }
+           if (command === 'terminal_rename') {
+             await new Promise<void>((resolve, reject) => {
+               mock.settleRename = error => error ? reject(new Error(error)) : resolve();
+@@ -720,3 +728,28 @@ test('TASK-013 projects show loading, empty, errors and stale paths and confirm
+   await expect(list.getByText('Directory unavailable', { exact: true })).toBeVisible();
+   await expect(launch).toHaveCount(0);
+ });
++
++test('TASK-015 keeps cleanup available for a finished run until the retry succeeds', async ({ page }) => {
++  const run: Session = {
++    ...workspaceSessions[0],
++    id: 'cancelled-run',
++    name: 'Cancelled build',
++    launch: { ...workspaceSessions[0].launch, kind: 'run' },
++    state: 'terminated',
++    scopeCleanupPending: true,
++    error: 'Terminal scope could not be stopped',
++  };
++  await mockWorkspace(page, [run]);
++  await page.getByRole('button', { name: 'Terminal history' }).click();
++  await page.getByRole('region', { name: 'History' }).getByRole('button', { name: /Cancelled build/ }).click();
++  const cleanup = page.getByRole('button', { name: 'Retry cleanup', exact: true });
++  await expect(cleanup).toBeVisible();
++  await cleanup.click();
++  await page.getByRole('dialog', { name: 'Retry cleanup' }).getByRole('button', { name: 'Retry cleanup' }).click();
++  await expect(page.getByRole('dialog')).toBeHidden();
++  await expect(cleanup).toBeHidden();
++  expect(await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
++    .filter(call => call.command === 'terminal_stop'))).toEqual([
++    { command: 'terminal_stop', args: { id: 'cancelled-run' } },
++  ]);
++});
+diff --git a/crates/app-core/src/lib.rs b/crates/app-core/src/lib.rs
+index a854212..edffbcf 100644
+--- a/crates/app-core/src/lib.rs
++++ b/crates/app-core/src/lib.rs
+@@ -1,10 +1,13 @@
+ pub mod git;
+ pub mod media;
++pub mod profiles;
+ pub mod projects;
+ 
+ use anyhow::{Context, Result, anyhow, ensure};
+ use devdeck_persistence::Store;
+-use devdeck_terminal::{Engine, Launch, LifecycleQueue, LifecycleUpdate, Session};
++use devdeck_terminal::{
++    Engine, Launch, LifecycleQueue, LifecycleUpdate, RunEnvironment, Session, SessionKind,
++};
+ use std::{
+     fs::{File, OpenOptions},
+     path::Path,
+@@ -162,9 +165,22 @@ impl App {
+     /// synchronously. An App-owned task handles the initial insert, admission recheck
+     /// and start or rejection, even if the caller drops the future.
+     pub async fn launch(&self, name: &str, mut launch: Launch) -> Result<Session> {
++        ensure!(
++            !matches!(launch.kind, SessionKind::Run),
++            "Run this profile again from Projects"
++        );
+         if let Some(id) = &launch.project_id {
+             launch.cwd = self.project_directory(id).await?;
+         }
++        self.launch_session(name, launch, Default::default()).await
++    }
++
++    async fn launch_session(
++        &self,
++        name: &str,
++        launch: Launch,
++        environment: RunEnvironment,
++    ) -> Result<Session> {
+         let mut admitted = false;
+         self.admission.send_if_modified(|admission| {
+             admitted = !admission.closed;
+@@ -176,7 +192,7 @@ impl App {
+         let session = self.engine.register(name, launch)?;
+         let engine = Arc::clone(&self.engine);
+         tokio::spawn(async move {
+-            let result = resolve_launch(&engine, &slot.0, &session.id).await;
++            let result = resolve_launch(&engine, &slot.0, &session.id, environment).await;
+             drop(slot);
+             result
+         })
+@@ -265,6 +281,7 @@ async fn resolve_launch(
+     engine: &Engine,
+     admission: &watch::Sender<Admission>,
+     id: &str,
++    environment: RunEnvironment,
+ ) -> Result<Session> {
+     if let Err(error) = engine.save(id).await {
+         // The insert did not commit; nothing durable needs resolving.
+@@ -288,7 +305,7 @@ async fn resolve_launch(
+     }
+     // A shutdown that closes admission after this check still stops the supervisor:
+     // this task holds a pending slot, and supervisors observe the shutdown request.
+-    if let Err(start_error) = engine.start(id) {
++    if let Err(start_error) = engine.start_with_environment(id, environment) {
+         // Thread creation and other pre-spawn failures already move the entry to
+         // Failed. Acknowledge that state before releasing this launch's lease slot.
+         if let Err(save_error) = engine.save(id).await {
+@@ -425,6 +442,16 @@ mod actor {
+     }
+ }
+ 
++#[cfg(test)]
++fn test_scope_control(root: &Path) -> std::path::PathBuf {
++    use std::os::unix::fs::PermissionsExt;
++
++    let ctl = root.join("test-scope-control");
++    std::fs::write(&ctl, "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n").unwrap();
++    std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
++    ctl
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -493,7 +520,7 @@ mod tests {
+             vec![],
+             ScopeManager {
+                 run,
+-                ctl: "/bin/true".into(),
++                ctl: super::test_scope_control(root.path()),
+             },
+         );
+         let store = Store::open(&path).await.unwrap();
+@@ -715,7 +742,7 @@ mod tests {
+         let ctl = root.path().join("ctl");
+         std::fs::write(
+             &ctl,
+-            "#!/bin/sh\n[ \"$2\" = stop ] && { echo 'injected stop failure' >&2; exit 1; }\nexit 0\n",
++            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n[ \"$2\" = stop ] && { echo 'injected stop failure' >&2; exit 1; }\nexit 0\n",
+         )
+         .unwrap();
+         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+@@ -1070,7 +1097,7 @@ mod tests {
+             vec![],
+             ScopeManager {
+                 run,
+-                ctl: "/bin/true".into(),
++                ctl: super::test_scope_control(root.path()),
+             },
+         );
+         let store = Store::open(&path).await.unwrap();
+@@ -1359,7 +1386,7 @@ mod tests {
+                 vec![],
+                 ScopeManager {
+                     run,
+-                    ctl: "/bin/true".into(),
++                    ctl: super::test_scope_control(root.path()),
+                 },
+             );
+             let app = App::assemble(store, Arc::new(engine), changes, ownership);
+@@ -1422,7 +1449,7 @@ mod tests {
+         std::fs::write(
+             &ctl,
+             format!(
+-                "#!/bin/sh\nif [ \"$*\" = \"--user show-environment\" ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0; fi\nexit 0\n",
++                "#!/bin/sh\nif [ \"$*\" = \"--user show-environment\" ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0; fi\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\nexit 0\n",
+                 entered.display(),
+                 proceed.display()
+             ),
+@@ -1631,7 +1658,7 @@ mod tests {
+             recovered,
+             ScopeManager {
+                 run,
+-                ctl: "/bin/true".into(),
++                ctl: super::test_scope_control(root.path()),
+             },
+         );
+         let app = App::assemble(
+@@ -1650,8 +1677,11 @@ mod tests {
+         .await
+         .unwrap();
+ 
+-        // Writes for an unrelated session fill the queue while SQLite is locked.
+-        let mut lock = hold_write_lock(&path);
++        // Keep the runtime available to commit the Running write while the
++        // fixture waits to acquire its lock, before filling the queue.
++        let mut lock = tokio::task::spawn_blocking(move || hold_write_lock(&path))
++            .await
++            .unwrap();
+         let fill = |round: usize| {
+             (0..256).any(|index| {
+                 app.engine()
+@@ -1703,7 +1733,7 @@ mod tests {
+             vec![history.clone()],
+             ScopeManager {
+                 run,
+-                ctl: "/bin/true".into(),
++                ctl: super::test_scope_control(root.path()),
+             },
+         );
+         let store = Store::open(&root.path().join("devdeck.sqlite"))
+@@ -1799,7 +1829,7 @@ mod tests {
+             vec![history.clone()],
+             ScopeManager {
+                 run,
+-                ctl: "/bin/true".into(),
++                ctl: super::test_scope_control(root.path()),
+             },
+         );
+         let store = Store::open(&root.path().join("devdeck.sqlite"))
+@@ -1891,7 +1921,7 @@ mod tests {
+         let ctl = root.path().join("ctl");
+         std::fs::write(
+             &ctl,
+-            "#!/bin/sh\ncase \"$*\" in *SIGHUP*) echo 'injected SIGHUP failure' >&2; exit 1;; esac\nexit 0\n",
++            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\ncase \"$*\" in *SIGHUP*) echo 'injected SIGHUP failure' >&2; exit 1;; esac\nexit 0\n",
+         )
+         .unwrap();
+         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+@@ -1945,7 +1975,7 @@ mod tests {
+         let ctl = root.path().join("ctl");
+         std::fs::write(
+             &ctl,
+-            "#!/bin/sh\ncase \"$*\" in *stop*) exit 1;; esac\nexit 0\n",
++            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\ncase \"$*\" in *stop*) exit 1;; esac\nexit 0\n",
+         )
+         .unwrap();
+         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+@@ -1986,6 +2016,7 @@ mod tests {
+             &ctl,
+             r#"#!/bin/sh
+ case "$2" in
++    show) printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';;
+     stop)
+         if [ -e "$0.first-stop" ]; then
+             : > "$0.retrying"
+@@ -2064,7 +2095,7 @@ exit 0
+         let ctl = root.path().join("ctl");
+         std::fs::write(
+             &ctl,
+-            "#!/bin/sh\ncase \"$*\" in *SIGHUP*) exit 1;; *stop*) : > \"$0.stopped\";; esac\n",
++            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\ncase \"$*\" in *SIGHUP*) exit 1;; *stop*) : > \"$0.stopped\";; esac\n",
+         )
+         .unwrap();
+         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+@@ -2110,3 +2141,6 @@ exit 0
+         app.close().await.unwrap();
+     }
+ }
++
++#[cfg(test)]
++mod run_profiles_tests;
+diff --git a/crates/app-core/src/profiles.rs b/crates/app-core/src/profiles.rs
+new file mode 100644
+index 0000000..8f2dba0
+--- /dev/null
++++ b/crates/app-core/src/profiles.rs
+@@ -0,0 +1,153 @@
++use crate::{App, projects::revalidate};
++use anyhow::{Context, Result, ensure};
++use devdeck_persistence::RunProfileRecord;
++use devdeck_terminal::{Launch, RunEnvironment, Session, SessionKind};
++use serde::{Deserialize, Serialize};
++use std::{
++    collections::BTreeMap,
++    path::{Component, Path},
++};
++
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub struct RunProfile {
++    pub name: String,
++    pub executable: String,
++    pub args: Vec<String>,
++    /// A relative path from the registered project root. Empty means the root.
++    pub directory: String,
++}
++
++impl From<RunProfileRecord> for RunProfile {
++    fn from(record: RunProfileRecord) -> Self {
++        Self {
++            name: record.name,
++            executable: record.executable,
++            args: record.args,
++            directory: record.directory,
++        }
++    }
++}
++
++fn validate_name(name: &str) -> Result<()> {
++    ensure!(
++        !name.is_empty()
++            && name == name.trim()
++            && name.chars().count() <= 80
++            && !name.chars().any(char::is_control),
++        "Use a profile name of 1–80 printable characters without surrounding whitespace"
++    );
++    Ok(())
++}
++
++impl RunProfile {
++    fn validate(&self) -> Result<()> {
++        validate_name(&self.name)?;
++        ensure!(
++            self.executable.len() <= 4095
++                && !self.executable.contains('\0')
++                && Path::new(&self.executable).is_absolute(),
++            "Enter an absolute executable path"
++        );
++        ensure!(
++            self.args.len() <= 256
++                && self
++                    .args
++                    .iter()
++                    .all(|arg| arg.len() <= 16 * 1024 && !arg.contains('\0'))
++                && self.args.iter().map(String::len).sum::<usize>() <= 64 * 1024,
++            "Use up to 256 arguments totaling at most 64 KiB, without NUL bytes"
++        );
++        ensure!(
++            self.directory.len() <= 4095
++                && !self.directory.contains('\0')
++                && Path::new(&self.directory)
++                    .components()
++                    .all(|part| { matches!(part, Component::Normal(_) | Component::CurDir) }),
++            "Working directory must stay inside the project"
++        );
++        Ok(())
++    }
++}
++
++impl App {
++    pub async fn run_profiles(&self, project: &str) -> Result<Vec<RunProfile>> {
++        let project = self.registered_project(project).await?;
++        Ok(self
++            .store
++            .run_profiles(project.id)
++            .await?
++            .into_iter()
++            .map(RunProfile::from)
++            .collect())
++    }
++
++    pub async fn save_run_profile(&self, project: &str, profile: RunProfile) -> Result<()> {
++        profile.validate()?;
++        let project = self.registered_project(project).await?;
++        self.store
++            .save_run_profile(
++                project.id,
++                RunProfileRecord {
++                    name: profile.name,
++                    executable: profile.executable,
++                    args: profile.args,
++                    directory: profile.directory,
++                },
++            )
++            .await
++    }
++
++    pub async fn delete_run_profile(&self, project: &str, name: &str) -> Result<()> {
++        validate_name(name)?;
++        let project = self.registered_project(project).await?;
++        self.store.delete_run_profile(project.id, name).await
++    }
++
++    pub async fn run_profile(
++        &self,
++        project: &str,
++        name: &str,
++        environment: BTreeMap<String, String>,
++    ) -> Result<Session> {
++        validate_name(name)?;
++        let environment = RunEnvironment::new(environment)?;
++        let record = self.registered_project(project).await?;
++        let profile = RunProfile::from(
++            self.store
++                .run_profile(record.id, name)
++                .await?
++                .context("Unknown run profile")?,
++        );
++        profile.validate()?;
++        let directory = profile.directory;
++        let cwd = tokio::task::spawn_blocking(move || {
++            let mut cwd = revalidate(&record.path)?;
++            // Build the absolute path without dot segments. The engine rejects
++            // symlinks during canonicalization and reopens it securely at spawn.
++            cwd.extend(
++                Path::new(&directory)
++                    .components()
++                    .filter_map(|part| match part {
++                        Component::Normal(name) => Some(name),
++                        _ => None,
++                    }),
++            );
++            Ok::<_, anyhow::Error>(cwd)
++        })
++        .await
++        .context("Check profile working directory")??;
++        self.launch_session(
++            &profile.name,
++            Launch {
++                executable: profile.executable.into(),
++                args: profile.args,
++                cwd,
++                kind: SessionKind::Run,
++                project_id: Some(project.into()),
++                agent_id: None,
++            },
++            environment,
++        )
++        .await
++    }
++}
+diff --git a/crates/app-core/src/projects.rs b/crates/app-core/src/projects.rs
+index f0a1b94..efaf1ea 100644
+--- a/crates/app-core/src/projects.rs
++++ b/crates/app-core/src/projects.rs
+@@ -242,7 +242,7 @@ mod tests {
+             vec![],
+             ScopeManager {
+                 run,
+-                ctl: "/bin/true".into(),
++                ctl: crate::test_scope_control(root.path()),
+             },
+         );
+         let store = Store::open(&root.path().join("devdeck.sqlite"))
+diff --git a/crates/app-core/src/run_profiles_tests.rs b/crates/app-core/src/run_profiles_tests.rs
+new file mode 100644
+index 0000000..9f7bbca
+--- /dev/null
++++ b/crates/app-core/src/run_profiles_tests.rs
+@@ -0,0 +1,345 @@
++use super::{App, profiles::RunProfile};
++use devdeck_persistence::Store;
++use devdeck_terminal::{Engine, ScopeManager, SessionState};
++use std::{
++    fs,
++    os::unix::fs::{PermissionsExt, symlink},
++    path::Path,
++    sync::Arc,
++};
++use tokio::time::{Duration, timeout};
++
++fn script(path: &Path, source: &str) {
++    fs::write(path, source).unwrap();
++    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
++}
++
++async fn fixture(root: &Path, active: bool) -> (App, String) {
++    let run = root.join("run");
++    script(
++        &run,
++        r#"#!/usr/bin/python3
++import os
++import sys
++
++args = sys.argv[1:]
++assert args[0] == "--expand-environment=no"
++assert all("synthetic value" not in arg for arg in args)
++assert "DEVDECK_TASK_015_TEST_VALUE" not in os.environ
++launcher, mode, prefix, count, cwd, device, inode, *argv = args[args.index("--") + 1:]
++assert launcher == f"/proc/{os.getppid()}/exe"
++assert mode == "--devdeck-run-exec"
++assert os.getcwd() == cwd
++directory = os.stat(cwd)
++assert (directory.st_dev, directory.st_ino) == (int(device), int(inode))
++for index in range(int(count)):
++    key, value = os.environ.pop(f"{prefix}{index}").split("=", 1)
++    os.environ[key] = value
++try:
++    os.execve(argv[0], argv, os.environ)
++except OSError as error:
++    sys.exit(str(error))
++"#,
++    );
++    let ctl = root.join("ctl");
++    script(
++        &ctl,
++        if active {
++            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n"
++        } else {
++            "#!/bin/sh\ncase \"$2\" in show) echo LoadState=not-found; exit 1;; esac\n"
++        },
++    );
++    let (engine, changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++    let store = Store::open(&root.join("devdeck.sqlite")).await.unwrap();
++    let app = App::assemble(
++        store,
++        Arc::new(engine),
++        changes,
++        fs::File::open(root).unwrap(),
++    );
++    let project = root.join("project");
++    fs::create_dir(&project).unwrap();
++    let id = app
++        .register_project(project.to_str().unwrap())
++        .await
++        .unwrap()
++        .id;
++    (app, id)
++}
++
++fn profile(executable: &Path, args: &[&str], directory: &str) -> RunProfile {
++    RunProfile {
++        name: "Build".into(),
++        executable: executable.to_str().unwrap().into(),
++        args: args.iter().map(|arg| (*arg).into()).collect(),
++        directory: directory.into(),
++    }
++}
++
++async fn output(app: &App, id: &str, mut offset: u64) -> (u64, Vec<u8>) {
++    let mut bytes = Vec::new();
++    let mut first = None;
++    loop {
++        let chunk = timeout(Duration::from_secs(4), app.engine().read(id, offset))
++            .await
++            .unwrap()
++            .unwrap();
++        first.get_or_insert(chunk.offset);
++        offset = chunk.offset + chunk.bytes.len() as u64;
++        bytes.extend(chunk.bytes);
++        if chunk.finished {
++            return (first.unwrap(), bytes);
++        }
++    }
++}
++
++#[tokio::test]
++async fn saved_profile_keeps_literal_arguments_and_reports_short_lived_nonzero_exit() {
++    let root = tempfile::tempdir().unwrap();
++    let (app, project) = fixture(root.path(), false).await;
++    let executable = root.path().join("build= ü");
++    script(&executable, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\nexit 27\n");
++    let args = ["with space", "\"literal\"", "", "สวัสดี", "${HOME} $HOME"];
++    let saved = profile(&executable, &args, "");
++    app.save_run_profile(&project, saved.clone()).await.unwrap();
++    assert_eq!(app.run_profiles(&project).await.unwrap(), [saved]);
++    let run = app
++        .run_profile(&project, "Build", Default::default())
++        .await
++        .unwrap();
++    let (_, bytes) = output(&app, &run.id, 0).await;
++    assert_eq!(
++        String::from_utf8(bytes).unwrap(),
++        args.iter()
++            .map(|arg| format!("<{arg}>\r\n"))
++            .collect::<String>()
++    );
++    assert_eq!(app.engine().session(&run.id).unwrap().exit_code, Some(27));
++
++    let missing = root.path().join("missing");
++    app.save_run_profile(&project, profile(&missing, &[], ""))
++        .await
++        .unwrap();
++    let failed = app
++        .run_profile(&project, "Build", Default::default())
++        .await
++        .unwrap();
++    let (_, bytes) = output(&app, &failed.id, 0).await;
++    let failed = app.engine().session(&failed.id).unwrap();
++    assert!(failed.error.is_some() || failed.exit_code.is_some_and(|code| code != 0));
++    assert!(failed.error.is_some() || String::from_utf8_lossy(&bytes).contains("missing"));
++    app.shutdown().await.unwrap();
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn profile_revalidates_root_and_rejects_working_directory_escapes() {
++    let root = tempfile::tempdir().unwrap();
++    let (app, project) = fixture(root.path(), true).await;
++    let work = root.path().join("project/work");
++    fs::create_dir(&work).unwrap();
++    symlink(root.path(), root.path().join("project/link")).unwrap();
++    assert!(
++        app.save_run_profile(&project, profile(Path::new("/bin/pwd"), &[], "../"))
++            .await
++            .is_err()
++    );
++    assert!(
++        app.save_run_profile(&project, profile(Path::new("/bin/pwd"), &[], "/"))
++            .await
++            .is_err()
++    );
++    app.save_run_profile(&project, profile(Path::new("/bin/pwd"), &[], "link"))
++        .await
++        .unwrap();
++    assert!(
++        app.run_profile(&project, "Build", Default::default())
++            .await
++            .is_err()
++    );
++    app.save_run_profile(&project, profile(Path::new("/bin/pwd"), &[], "work"))
++        .await
++        .unwrap();
++    let run = app
++        .run_profile(&project, "Build", Default::default())
++        .await
++        .unwrap();
++    assert_eq!(
++        output(&app, &run.id, 0).await.1,
++        format!("{}\r\n", work.display()).as_bytes()
++    );
++    fs::rename(&work, root.path().join("outside")).unwrap();
++    symlink(root.path().join("outside"), &work).unwrap();
++    assert!(
++        app.run_profile(&project, "Build", Default::default())
++            .await
++            .is_err()
++    );
++    fs::rename(root.path().join("project"), root.path().join("previous")).unwrap();
++    symlink(root.path().join("previous"), root.path().join("project")).unwrap();
++    assert!(
++        app.run_profile(&project, "Build", Default::default())
++            .await
++            .is_err()
++    );
++    app.shutdown().await.unwrap();
++    app.close().await.unwrap();
++}
++
++#[tokio::test]
++async fn profile_overrides_are_per_run_and_output_is_live_bounded_and_never_persisted() {
++    let root = tempfile::tempdir().unwrap();
++    let (app, project) = fixture(root.path(), true).await;
++    let executable = root.path().join("build= ü");
++    let key = "DEVDECK_TASK_015_TEST_VALUE";
++    let value = "synthetic value; \"quoted\" $HOME";
++    script(
++        &executable,
++        r#"#!/bin/sh
++printf 'live-marker:<%s>\n' "${DEVDECK_TASK_015_TEST_VALUE-unset}"
++if [ -n "${DEVDECK_TASK_015_TEST_VALUE+x}" ]; then
++    while [ ! -f release ]; do sleep .01; done
++    head -c 600000 /dev/zero | tr '\000' x
++    printf 'tail-marker\n'
++fi
++"#,
++    );
++    app.save_run_profile(&project, profile(&executable, &[], ""))
++        .await
++        .unwrap();
++    let run = app
++        .run_profile(&project, "Build", [(key.into(), value.into())].into())
++        .await
++        .unwrap();
++    let expected = format!("live-marker:<{value}>\r\n");
++    let mut initial = Vec::new();
++    timeout(Duration::from_secs(4), async {
++        while initial.len() < expected.len() {
++            let chunk = app
++                .engine()
++                .read(&run.id, initial.len() as u64)
++                .await
++                .unwrap();
++            assert!(!chunk.finished);
++            initial.extend(chunk.bytes);
++        }
++    })
++    .await
++    .unwrap();
++    assert_eq!(initial, expected.as_bytes());
++    let other = app
++        .run_profile(&project, "Build", Default::default())
++        .await
++        .unwrap();
++    assert_eq!(
++        output(&app, &other.id, 0).await.1,
++        b"live-marker:<unset>\r\n"
++    );
++    assert!(std::env::var_os(key).is_none());
++
++    fs::write(root.path().join("project/release"), "").unwrap();
++    timeout(Duration::from_secs(4), app.engine().join(&run.id))
++        .await
++        .unwrap()
++        .unwrap();
++    let (offset, tail) = output(&app, &run.id, 0).await;
++    assert!(offset > 0);
++    assert_eq!(tail.len(), 512 * 1024);
++    assert!(tail.ends_with(b"tail-marker\r\n"));
++    app.shutdown().await.unwrap();
++    app.close().await.unwrap();
++
++    for file in ["devdeck.sqlite", "devdeck.sqlite-wal"] {
++        if let Ok(bytes) = fs::read(root.path().join(file)) {
++            for forbidden in [value, key, "live-marker", "tail-marker"] {
++                assert!(
++                    !bytes
++                        .windows(forbidden.len())
++                        .any(|chunk| chunk == forbidden.as_bytes()),
++                    "{forbidden} persisted"
++                );
++            }
++        }
++    }
++}
++
++#[tokio::test]
++async fn cancel_profile_forces_owned_scope_cleanup_even_when_graceful_signal_fails() {
++    cancel_with_graceful_signal_failure(false).await;
++}
++
++#[tokio::test]
++async fn cancel_profile_kills_stalled_scope_command_and_escalates_within_deadline() {
++    cancel_with_graceful_signal_failure(true).await;
++}
++
++async fn cancel_with_graceful_signal_failure(stalls: bool) {
++    let hup_command = if stalls {
++        "echo $$ > \"$0.pid\"; exec /bin/sleep 20"
++    } else {
++        "exit 1"
++    };
++    let root = tempfile::tempdir().unwrap();
++    let (app, project) = fixture(root.path(), true).await;
++    script(
++        &root.path().join("ctl"),
++        &format!(
++            r#"#!/bin/sh
++case "$2" in
++    show) printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';;
++    kill|stop) printf '%s\n' "$*" >> "$(dirname "$0")/scope-operations";;
++esac
++case "$*" in *SIGHUP*) {hup_command};; esac
++exit 0
++"#
++        ),
++    );
++    app.save_run_profile(&project, profile(Path::new("/bin/sleep"), &["20"], ""))
++        .await
++        .unwrap();
++    let run = app
++        .run_profile(&project, "Build", Default::default())
++        .await
++        .unwrap();
++    let engine = app.engine();
++    let pid = timeout(Duration::from_secs(4), async {
++        loop {
++            let current = engine.session(&run.id).unwrap();
++            if current.state == SessionState::Running {
++                break current.pid.unwrap();
++            }
++            assert!(!current.state.finished(), "{:?}", current.error);
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .unwrap();
++    timeout(Duration::from_secs(3), async {
++        engine.stop(&run.id).await.unwrap();
++        engine.join(&run.id).await.unwrap();
++    })
++    .await
++    .unwrap();
++    assert_eq!(
++        engine.session(&run.id).unwrap().state,
++        SessionState::Terminated
++    );
++    assert_eq!(engine.unreaped_scopes(), 0);
++    assert!(!Path::new(&format!("/proc/{pid}")).exists());
++    if stalls {
++        let pid = fs::read_to_string(root.path().join("ctl.pid")).unwrap();
++        assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
++    }
++    let unit = format!("devdeck-{}.scope", run.id);
++    let operations = fs::read_to_string(root.path().join("scope-operations")).unwrap();
++    assert!(operations.contains(&format!(
++        "--user kill --kill-whom=all --signal SIGHUP {unit}\n"
++    )));
++    assert!(operations.contains(&format!(
++        "--user kill --kill-whom=all --signal SIGKILL {unit}\n"
++    )));
++    assert!(operations.contains(&format!("--user stop {unit}\n")));
++    app.shutdown().await.unwrap();
++    app.close().await.unwrap();
++}
+diff --git a/crates/persistence/migrations/0004_run_profiles.sql b/crates/persistence/migrations/0004_run_profiles.sql
+new file mode 100644
+index 0000000..6057bc6
+--- /dev/null
++++ b/crates/persistence/migrations/0004_run_profiles.sql
+@@ -0,0 +1,8 @@
++CREATE TABLE run_profiles (
++    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
++    name TEXT NOT NULL,
++    executable TEXT NOT NULL,
++    arguments TEXT NOT NULL,
++    directory TEXT NOT NULL,
++    PRIMARY KEY (project_id, name)
++) STRICT;
+diff --git a/crates/persistence/src/lib.rs b/crates/persistence/src/lib.rs
+index 2e01d16..e88979e 100644
+--- a/crates/persistence/src/lib.rs
++++ b/crates/persistence/src/lib.rs
+@@ -17,6 +17,9 @@ pub struct ProjectRecord {
+     pub path: String,
+ }
+ 
++mod profiles;
++pub use profiles::RunProfileRecord;
++
+ impl Store {
+     pub async fn open(path: &Path) -> Result<Self> {
+         let options = SqliteConnectOptions::new()
+diff --git a/crates/persistence/src/profiles.rs b/crates/persistence/src/profiles.rs
+new file mode 100644
+index 0000000..0389514
+--- /dev/null
++++ b/crates/persistence/src/profiles.rs
+@@ -0,0 +1,80 @@
++use super::Store;
++use anyhow::{Context, Result};
++
++#[derive(Debug)]
++pub struct RunProfileRecord {
++    pub name: String,
++    pub executable: String,
++    pub args: Vec<String>,
++    pub directory: String,
++}
++
++fn decode(
++    (name, executable, arguments, directory): (String, String, String, String),
++) -> Result<RunProfileRecord> {
++    Ok(RunProfileRecord {
++        name,
++        executable,
++        args: serde_json::from_str(&arguments).context("Invalid saved profile arguments")?,
++        directory,
++    })
++}
++
++impl Store {
++    pub async fn run_profiles(&self, project: i64) -> Result<Vec<RunProfileRecord>> {
++        sqlx::query_as(
++            "SELECT name, executable, arguments, directory FROM run_profiles
++             WHERE project_id = ?1 ORDER BY name",
++        )
++        .bind(project)
++        .fetch_all(&self.0)
++        .await
++        .context("List run profiles")?
++        .into_iter()
++        .map(decode)
++        .collect()
++    }
++
++    pub async fn run_profile(&self, project: i64, name: &str) -> Result<Option<RunProfileRecord>> {
++        sqlx::query_as(
++            "SELECT name, executable, arguments, directory FROM run_profiles
++             WHERE project_id = ?1 AND name = ?2",
++        )
++        .bind(project)
++        .bind(name)
++        .fetch_optional(&self.0)
++        .await
++        .context("Read run profile")?
++        .map(decode)
++        .transpose()
++    }
++
++    pub async fn save_run_profile(&self, project: i64, profile: RunProfileRecord) -> Result<()> {
++        sqlx::query(
++            "INSERT INTO run_profiles (project_id, name, executable, arguments, directory)
++             VALUES (?1, ?2, ?3, ?4, ?5)
++             ON CONFLICT(project_id, name) DO UPDATE SET
++                executable = excluded.executable, arguments = excluded.arguments,
++                directory = excluded.directory",
++        )
++        .bind(project)
++        .bind(profile.name)
++        .bind(profile.executable)
++        .bind(serde_json::to_string(&profile.args).context("Encode profile arguments")?)
++        .bind(profile.directory)
++        .execute(&self.0)
++        .await
++        .context("Save run profile")?;
++        Ok(())
++    }
++
++    pub async fn delete_run_profile(&self, project: i64, name: &str) -> Result<()> {
++        sqlx::query("DELETE FROM run_profiles WHERE project_id = ?1 AND name = ?2")
++            .bind(project)
++            .bind(name)
++            .execute(&self.0)
++            .await
++            .context("Delete run profile")?;
++        Ok(())
++    }
++}
+diff --git a/crates/persistence/tests/run_profiles.rs b/crates/persistence/tests/run_profiles.rs
+new file mode 100644
+index 0000000..5648dea
+--- /dev/null
++++ b/crates/persistence/tests/run_profiles.rs
+@@ -0,0 +1,67 @@
++use devdeck_persistence::{RunProfileRecord, Store};
++use sqlx::{Connection, SqliteConnection, migrate::Migrate, sqlite::SqliteConnectOptions};
++
++#[tokio::test]
++async fn profiles_survive_reopen_and_preserve_existing_projects_from_v3() {
++    let root = tempfile::tempdir().unwrap();
++    for upgrade in [false, true] {
++        let path = root.path().join(format!("profiles-{upgrade}.sqlite"));
++        if upgrade {
++            let mut db = SqliteConnection::connect_with(
++                &SqliteConnectOptions::new()
++                    .filename(&path)
++                    .create_if_missing(true),
++            )
++            .await
++            .unwrap();
++            db.ensure_migrations_table().await.unwrap();
++            for migration in sqlx::migrate!().iter().filter(|m| m.version <= 3) {
++                db.apply(migration).await.unwrap();
++            }
++            sqlx::query("INSERT INTO projects VALUES (42, '/work/one')")
++                .execute(&mut db)
++                .await
++                .unwrap();
++        }
++        let store = Store::open(&path).await.unwrap();
++        let project = store.register_project("/work/one").await.unwrap();
++        if upgrade {
++            assert_eq!(project.id, 42);
++        }
++        let other = store.register_project("/work/two").await.unwrap();
++        let args = vec!["a b".into(), "\"'".into(), "".into(), "ฟ้า".into()];
++        store
++            .save_run_profile(
++                project.id,
++                RunProfileRecord {
++                    name: "Compile".into(),
++                    executable: "/opt/my tool".into(),
++                    args: args.clone(),
++                    directory: "sub".into(),
++                },
++            )
++            .await
++            .unwrap();
++        drop(store);
++
++        let store = Store::open(&path).await.unwrap();
++        let profiles = store.run_profiles(project.id).await.unwrap();
++        assert_eq!(profiles.len(), 1);
++        assert_eq!(profiles[0].name, "Compile");
++        assert_eq!(profiles[0].executable, "/opt/my tool");
++        assert_eq!(profiles[0].directory, "sub");
++        assert_eq!(profiles[0].args, args);
++        assert!(
++            store
++                .run_profile(other.id, "Compile")
++                .await
++                .unwrap()
++                .is_none()
++        );
++        store
++            .delete_run_profile(project.id, "Compile")
++            .await
++            .unwrap();
++        assert!(store.run_profiles(project.id).await.unwrap().is_empty());
++    }
++}
+diff --git a/crates/terminal-engine/src/lib.rs b/crates/terminal-engine/src/lib.rs
+index dd94ab7..c13155a 100644
+--- a/crates/terminal-engine/src/lib.rs
++++ b/crates/terminal-engine/src/lib.rs
+@@ -1,4 +1,6 @@
+ pub mod directory;
++#[doc(hidden)]
++pub use pty::run_profile_exec_if_requested;
+ mod pty;
+ #[doc(hidden)]
+ pub mod test_support;
+@@ -6,15 +8,14 @@ pub mod test_support;
+ use anyhow::{Context, Result, bail, ensure};
+ use serde::{Deserialize, Serialize};
+ use std::{
+-    collections::{HashMap, VecDeque},
++    collections::{BTreeMap, HashMap, VecDeque},
+     path::PathBuf,
+     sync::{
+-        Arc, Mutex, Weak,
+-        atomic::AtomicU64,
+-        atomic::{AtomicBool, AtomicUsize, Ordering},
++        Arc, Mutex, OnceLock, Weak,
++        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+         mpsc,
+     },
+-    time::{Duration, SystemTime, UNIX_EPOCH},
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+ };
+ use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
+ 
+@@ -54,6 +55,36 @@ impl Launch {
+ pub enum SessionKind {
+     Shell,
+     Agent,
++    Run,
++}
++
++/// Per-launch values deliberately kept out of session metadata and diagnostics.
++#[derive(Default)]
++pub struct RunEnvironment(BTreeMap<String, String>);
++
++impl RunEnvironment {
++    pub fn new(values: BTreeMap<String, String>) -> Result<Self> {
++        ensure!(values.len() <= 64, "Use up to 64 environment overrides");
++        let mut bytes = 0;
++        for (key, value) in &values {
++            let mut name = key.bytes();
++            ensure!(
++                key.len() <= 128
++                    && name
++                        .next()
++                        .is_some_and(|ch| ch == b'_' || ch.is_ascii_alphabetic())
++                    && name.all(|ch| ch == b'_' || ch.is_ascii_alphanumeric()),
++                "Invalid environment variable name"
++            );
++            ensure!(
++                value.len() <= 16 * 1024 && !value.contains('\0'),
++                "Invalid environment value"
++            );
++            bytes += key.len() + value.len();
++        }
++        ensure!(bytes <= 64 * 1024, "Environment overrides exceed 64 KiB");
++        Ok(Self(values))
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+@@ -105,6 +136,12 @@ pub struct Session {
+     pub exit_code: Option<u32>,
+     pub exit_signal: Option<String>,
+     pub error: Option<String>,
++    #[serde(
++        default,
++        skip_deserializing,
++        skip_serializing_if = "std::ops::Not::not"
++    )]
++    pub scope_cleanup_pending: bool,
+ }
+ 
+ impl Session {
+@@ -122,6 +159,7 @@ impl Session {
+             exit_code: None,
+             exit_signal: None,
+             error: None,
++            scope_cleanup_pending: false,
+         }
+     }
+ }
+@@ -150,6 +188,12 @@ struct Entry {
+     unqueued: Weak<Unqueued>,
+     update_sequence: Arc<AtomicU64>,
+     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
++    stop_requested: OnceLock<Instant>,
++    scope_invocation: OnceLock<String>,
++    scope_cleanup_pending: AtomicBool,
++    // Serializes cleanup with explicit retries. Only this engine's owned scopes
++    // can be pending, and the flag tracks whether the direct child was collected.
++    pending_scope_cleanup: Mutex<Option<bool>>,
+     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+ }
+ 
+@@ -560,6 +604,10 @@ impl Entry {
+     fn session(&self, shutdown_error: Option<&PersistenceError>) -> Session {
+         let state = self.state.lock().unwrap();
+         let mut session = state.session.clone();
++        // Include the live cleanup action in IPC snapshots only. History cannot own a scope.
++        if shutdown_error.is_some() {
++            session.scope_cleanup_pending = self.scope_cleanup_pending.load(Ordering::Acquire);
++        }
+         let message =
+             shutdown_error.and_then(|error| (*error.lock().unwrap()).or(state.persistence_error));
+         if let Some(message) = message {
+@@ -591,7 +639,6 @@ impl Entry {
+ enum Operation {
+     Input(Vec<u8>),
+     Resize(u16, u16),
+-    Stop,
+ }
+ 
+ struct Command {
+@@ -646,7 +693,7 @@ pub struct Engine {
+     unqueued: Arc<Unqueued>,
+     update_sequence: Arc<AtomicU64>,
+     manager: ScopeManager,
+-    shutdown_requested: Arc<AtomicBool>,
++    shutdown_requested: Arc<OnceLock<Instant>>,
+     supervisors: Arc<Supervisors>,
+     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
+     spawn_supervisor: test_support::SpawnSupervisor,
+@@ -708,6 +755,10 @@ impl Engine {
+                 unqueued: Arc::downgrade(&self.unqueued),
+                 update_sequence: Arc::clone(&self.update_sequence),
+                 supervisor: Mutex::new(None),
++                stop_requested: OnceLock::new(),
++                scope_invocation: OnceLock::new(),
++                scope_cleanup_pending: AtomicBool::new(false),
++                pending_scope_cleanup: Mutex::new(None),
+                 ended_output: Arc::clone(&self.ended_output),
+             }),
+         );
+@@ -761,7 +812,19 @@ impl Engine {
+     }
+ 
+     pub fn start(&self, id: &str) -> Result<()> {
++        self.start_with_environment(id, RunEnvironment::default())
++    }
++
++    pub fn start_with_environment(&self, id: &str, environment: RunEnvironment) -> Result<()> {
+         let entry = self.entry(id)?;
++        ensure!(
++            environment.0.is_empty()
++                || matches!(
++                    entry.state.lock().unwrap().session.launch.kind,
++                    SessionKind::Run
++                ),
++            "Environment overrides require a run profile"
++        );
+         entry.transition(SessionState::Starting, |_| {})?;
+         let (tx, rx) = mpsc::sync_channel(64);
+         let launch = {
+@@ -779,17 +842,24 @@ impl Engine {
+         match (self.spawn_supervisor)(
+             std::thread::Builder::new().name("devdeck-pty".into()),
+             Box::new(move || {
+-                if !pty::run(
++                let mut pending = worker.pending_scope_cleanup.lock().unwrap();
++                let cleanup = pty::run(
+                     &worker,
+                     &launch,
++                    environment,
+                     &manager,
+                     &rx,
+                     &shutdown_requested,
+                     check_collection,
+-                ) {
+-                    // Record before the guard drops so supervisor waiters observe it.
++                );
++                if !cleanup.complete() {
+                     supervisor.0.unreaped.fetch_add(1, Ordering::AcqRel);
++                    if !cleanup.scope_stopped {
++                        *pending = Some(cleanup.child_collected);
++                        worker.scope_cleanup_pending.store(true, Ordering::Release);
++                    }
+                 }
++                drop(pending);
+                 drop(supervisor);
+             }),
+         ) {
+@@ -957,16 +1027,46 @@ impl Engine {
+         self.send(id, Operation::Resize(cols, rows)).await
+     }
+ 
++    /// Requests cancellation independently of the input and resize queue.
+     pub async fn stop(&self, id: &str) -> Result<()> {
+-        if self.session(id)?.state.finished() {
+-            return Ok(());
++        let entry = self.entry(id)?;
++        {
++            let state = entry.state.lock().unwrap();
++            if !state.session.state.finished() {
++                ensure!(
++                    state.session.state == SessionState::Starting || state.commands.is_some(),
++                    "Terminal is unavailable"
++                );
++                entry.stop_requested.get_or_init(Instant::now);
++                return Ok(());
++            }
++            if !entry.scope_cleanup_pending.load(Ordering::Acquire) {
++                return Ok(());
++            }
+         }
+-        self.send(id, Operation::Stop).await
++
++        let manager = self.manager.clone();
++        self.supervisors.active.fetch_add(1, Ordering::AcqRel);
++        let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
++        tokio::task::spawn_blocking(move || {
++            let mut pending = entry.pending_scope_cleanup.lock().unwrap();
++            if let Some(child_collected) = *pending {
++                pty::retry_scope_cleanup(&entry, &manager)?;
++                *pending = None;
++                entry.scope_cleanup_pending.store(false, Ordering::Release);
++                if child_collected {
++                    supervisor.0.unreaped.fetch_sub(1, Ordering::AcqRel);
++                }
++            }
++            Ok(())
++        })
++        .await
++        .context("Wait for terminal scope cleanup")?
+     }
+ 
+     /// Signals all supervisors independently of their bounded command queues.
+     pub fn request_shutdown(&self) {
+-        self.shutdown_requested.store(true, Ordering::Release);
++        self.shutdown_requested.get_or_init(Instant::now);
+     }
+ 
+     pub fn has_active_supervisors(&self) -> bool {
+@@ -1103,6 +1203,136 @@ fn now() -> u64 {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn run_environment_rejects_empty_assignment_and_nul_keys() {
++        for key in ["", "KEY=VALUE", "KEY\0VALUE"] {
++            assert!(RunEnvironment::new([(key.into(), "value".into())].into()).is_err());
++        }
++    }
++
++    #[tokio::test]
++    async fn cancel_run_while_input_queue_is_full_stops_the_process_tree() {
++        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
++        use tokio::time::{sleep, timeout};
++
++        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
++        fs::create_dir(&root).unwrap();
++        let fixture = |name: &str, body: &str| {
++            let path = root.join(name);
++            fs::write(&path, body).unwrap();
++            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
++            path
++        };
++        let run = fixture("run", "#!/bin/sh\nshift 14\nexec \"$@\"\n");
++        let job = fixture(
++            "job",
++            r#"#!/usr/bin/python3
++import os
++from pathlib import Path
++import signal
++import subprocess
++import sys
++import time
++
++signal.signal(signal.SIGHUP, signal.SIG_IGN)
++child = subprocess.Popen(["/bin/sleep", "8"])
++Path(sys.argv[0] + ".child").write_text(str(child.pid))
++request = Path(sys.argv[0] + ".kill")
++while child.poll() is None:
++    if request.exists():
++        child.kill()
++        break
++    time.sleep(.01)
++child.wait()
++Path(sys.argv[0] + ".reaped").touch()
++os.execv("/bin/sleep", ["sleep", "8"])
++"#,
++        );
++        let ctl = fixture(
++            "ctl",
++            r#"#!/bin/sh
++case "$2" in
++    show)
++        if [ ! -f "$0.checking" ]; then
++            while [ ! -s "${0%/*}/job.child" ]; do sleep .01; done
++            : > "$0.checking"
++            while [ ! -f "$0.release" ]; do sleep .01; done
++            echo LoadState=not-found
++            exit 1
++        fi
++        printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
++        ;;
++    kill)
++        if [ "$5" = SIGKILL ] && [ ! -f "${0%/*}/job.reaped" ]; then
++            : > "${0%/*}/job.kill"
++            while [ ! -f "${0%/*}/job.reaped" ]; do sleep .01; done
++        fi
++        ;;
++esac
++exit 0
++"#,
++        );
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let session = engine
++            .register(
++                "full queue",
++                Launch {
++                    executable: job,
++                    args: vec![],
++                    cwd: root.clone(),
++                    kind: SessionKind::Run,
++                    project_id: Some("test".into()),
++                    agent_id: None,
++                },
++            )
++            .unwrap();
++        engine.start(&session.id).unwrap();
++        timeout(Duration::from_secs(2), async {
++            while !root.join("ctl.checking").exists() {
++                sleep(Duration::from_millis(5)).await;
++            }
++        })
++        .await
++        .unwrap();
++        let pid = fs::read_to_string(root.join("job.child")).unwrap();
++        let child = PathBuf::from(format!("/proc/{}", pid.trim()));
++        assert!(child.exists());
++
++        let entry = engine.entry(&session.id).unwrap();
++        {
++            let state = entry.state.lock().unwrap();
++            let sender = state.commands.as_ref().unwrap();
++            loop {
++                let (result, _) = oneshot::channel();
++                match sender.try_send(Command {
++                    operation: Operation::Input(vec![b'x']),
++                    result,
++                }) {
++                    Ok(()) => {}
++                    Err(mpsc::TrySendError::Full(_)) => break,
++                    Err(error) => panic!("{error}"),
++                }
++            }
++        }
++        let requested = engine.stop(&session.id).await;
++        fs::write(root.join("ctl.release"), "").unwrap();
++        if requested.is_err() {
++            // Finish fixture cleanup even if cancellation regresses to a queue error.
++            engine.request_shutdown();
++        }
++        timeout(Duration::from_secs(5), engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++        let stopped = engine.session(&session.id).unwrap();
++        assert_eq!(stopped.state, SessionState::Terminated);
++        assert_eq!(engine.unreaped_scopes(), 0);
++        assert!(!Path::new(&format!("/proc/{}", stopped.pid.unwrap())).exists());
++        assert!(!child.exists());
++        fs::remove_dir_all(root).unwrap();
++        requested.unwrap();
++    }
++
+     #[tokio::test]
+     async fn lifecycle_queue_drains_outstanding_send_permit_after_close() {
+         let (engine, mut updates) = Engine::new(Vec::new());
+diff --git a/crates/terminal-engine/src/pty.rs b/crates/terminal-engine/src/pty.rs
+index 1c8803e..c5e4592 100644
+--- a/crates/terminal-engine/src/pty.rs
++++ b/crates/terminal-engine/src/pty.rs
+@@ -1,28 +1,37 @@
+-use super::{Command, Entry, Launch, Operation, ScopeManager, SessionState};
++use super::{
++    Command, Entry, Launch, Operation, RunEnvironment, ScopeManager, SessionKind, SessionState,
++};
+ use crate::directory::open_canonical_directory_cstr;
+ use anyhow::{Context, Result, bail, ensure};
+ use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
+ use std::{
+-    collections::VecDeque,
+-    ffi::CString,
++    collections::{BTreeMap, VecDeque},
++    ffi::{CString, OsString},
+     fs::File,
+     io::{self, Read, Write},
+     mem::MaybeUninit,
+     os::{
+         fd::{AsRawFd, FromRawFd, RawFd},
+-        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
++        unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream, process::CommandExt},
+     },
+     path::Path,
+     process::{Command as Process, Stdio},
+     sync::{
+-        Arc,
+-        atomic::{AtomicBool, Ordering},
++        Arc, OnceLock,
+         mpsc::{Receiver, RecvTimeoutError},
+     },
+     time::{Duration, Instant},
+ };
+ use tokio::sync::oneshot;
+ 
++const STOP_BUDGET: Duration = Duration::from_millis(4500);
++const SIGNAL_GRACE: Duration = Duration::from_millis(800);
++const CTL_LIMIT: Duration = Duration::from_millis(800);
++const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
++const POLL_INTERVAL: Duration = Duration::from_millis(10);
++const RUN_EXEC_MODE: &str = "--devdeck-run-exec";
++const RUN_ENV_PREFIX: &str = "DEVDECK_RUN_ENV_";
++
+ const INPUT_LIMIT: usize = 256 * 1024;
+ const INPUT_FRAME_LIMIT: usize = 64;
+ 
+@@ -92,6 +101,18 @@ struct DirectChild {
+     handle: Option<Box<dyn Child + Send + Sync>>,
+     collected: bool,
+     check_collection: CheckCollection,
++    activation_ended: Option<Instant>,
++}
++
++pub(super) struct Cleanup {
++    pub child_collected: bool,
++    pub scope_stopped: bool,
++}
++
++impl Cleanup {
++    pub fn complete(&self) -> bool {
++        self.child_collected && self.scope_stopped
++    }
+ }
+ 
+ /// Supervises one session. A spawned child and its scope must both be cleaned up
+@@ -99,20 +120,22 @@ struct DirectChild {
+ pub(super) fn run(
+     entry: &Arc<Entry>,
+     launch: &Launch,
++    environment: RunEnvironment,
+     manager: &ScopeManager,
+     commands: &Receiver<Command>,
+-    shutdown_requested: &AtomicBool,
++    shutdown_requested: &OnceLock<Instant>,
+     check_collection: CheckCollection,
+-) -> bool {
++) -> Cleanup {
+     let mut input = PendingInput::default();
+     let mut child = DirectChild {
+         handle: None,
+         collected: false,
+         check_collection,
++        activation_ended: None,
+     };
+     let result = supervise(
+         entry,
+-        launch,
++        (launch, environment),
+         manager,
+         commands,
+         shutdown_requested,
+@@ -120,49 +143,61 @@ pub(super) fn run(
+         &mut child,
+     );
+     input.fail("Terminal closed before input delivery");
+-    if let Err(error) = result {
+-        let state = entry.state.lock().unwrap().session.state;
+-        let next = if state == SessionState::Starting {
+-            SessionState::Failed
+-        } else {
+-            SessionState::Lost
+-        };
+-        let unit = scope_unit(entry);
+-        let collected = match child.handle.as_deref_mut() {
+-            None => true,
+-            Some(_) if child.collected => true,
+-            Some(_) if error.is::<ChildNotCollected>() => false,
+-            Some(handle) => match collect_child(handle, check_collection) {
+-                Ok(_) => true,
+-                Err(cleanup) => {
+-                    tracing::error!(%cleanup, "Terminal child could not be collected");
+-                    false
+-                }
+-            },
+-        };
+-        let scope_stopped = match reap_scope(manager, &unit) {
+-            Ok(()) => true,
+-            Err(reap) => {
+-                tracing::error!(%reap, "Terminal scope could not be stopped");
+-                child.handle.is_none()
+-            }
+-        };
+-        tracing::warn!(?next, "Terminal supervisor failed");
+-        // `finish` already queued the collected status and cleanup diagnostic
+-        // in the terminal transition.
+-        if !matches!(state, SessionState::Exited | SessionState::Terminated)
+-            && let Err(transition_error) =
+-                entry.transition(next, |session| session.error = Some(error.to_string()))
+-        {
+-            tracing::error!(%transition_error, "Could not record terminal supervisor failure");
++    let error = match result {
++        Ok(scope_stopped) => {
++            return Cleanup {
++                child_collected: true,
++                scope_stopped,
++            };
+         }
+-        return post_spawn_cleanup_succeeded(collected, scope_stopped);
++        Err(error) => error,
++    };
++    let deadline = cleanup_requested_at(entry, shutdown_requested, child.activation_ended)
++        .unwrap_or_else(Instant::now)
++        + STOP_BUDGET;
++    let state = entry.state.lock().unwrap().session.state;
++    let next = if state == SessionState::Starting {
++        SessionState::Failed
++    } else {
++        SessionState::Lost
++    };
++    let collected = match child.handle.as_deref_mut() {
++        None => true,
++        Some(_) if child.collected => true,
++        Some(_) if error.is::<ChildNotCollected>() => false,
++        Some(handle) => match collect_child(handle, check_collection, deadline) {
++            Ok(_) => true,
++            Err(cleanup) => {
++                tracing::error!(%cleanup, "Terminal child could not be collected");
++                false
++            }
++        },
++    };
++    let cleanup = if child.handle.is_some() {
++        reap_scope(
++            manager,
++            entry,
++            deadline,
++            entry.stop_requested.get().is_some(),
++        )
++    } else {
++        Ok(())
++    };
++    let scope_stopped = cleanup.is_ok();
++    let error = if let Err(cleanup) = cleanup {
++        tracing::error!(%cleanup, "Terminal scope could not be stopped");
++        format!("{error}. {cleanup}")
++    } else {
++        error.to_string()
++    };
++    tracing::warn!(?next, "Terminal supervisor failed");
++    if let Err(transition_error) = entry.transition(next, |session| session.error = Some(error)) {
++        tracing::error!(%transition_error, "Could not record terminal supervisor failure");
++    }
++    Cleanup {
++        child_collected: collected,
++        scope_stopped,
+     }
+-    true
+-}
+-
+-fn post_spawn_cleanup_succeeded(child_collected: bool, scope_stopped: bool) -> bool {
+-    child_collected && scope_stopped
+ }
+ 
+ /// Name of the transient systemd user scope that owns this session's process tree.
+@@ -170,22 +205,108 @@ fn scope_unit(entry: &Entry) -> String {
+     format!("devdeck-{}.scope", entry.state.lock().unwrap().session.id)
+ }
+ 
+-/// Refuses to launch unless the systemd user manager is reachable, so no process runs uncontained.
+-fn require_user_manager(manager: &ScopeManager) -> Result<()> {
+-    let output = Process::new(&manager.ctl)
+-        .args(["--user", "show-environment"])
++fn stop_requested_at(entry: &Entry, shutdown: &OnceLock<Instant>) -> Option<Instant> {
++    entry
++        .stop_requested
++        .get()
++        .into_iter()
++        .chain(shutdown.get())
++        .min()
++        .copied()
++}
++
++fn cleanup_requested_at(
++    entry: &Entry,
++    shutdown: &OnceLock<Instant>,
++    activation_ended: Option<Instant>,
++) -> Option<Instant> {
++    // A shell or agent can still enter the scope for the full startup window.
++    // Reserve a cleanup budget after that handoff for a stop requested during it.
++    stop_requested_at(entry, shutdown)
++        .map(|requested| activation_ended.map_or(requested, |ended| requested.max(ended)))
++}
++
++pub(super) fn retry_scope_cleanup(entry: &Entry, manager: &ScopeManager) -> Result<()> {
++    reap_scope(manager, entry, Instant::now() + STOP_BUDGET, true)
++}
++
++/// Runs a scope command without letting a stalled systemctl or its output block cleanup.
++fn scope_ctl(
++    manager: &ScopeManager,
++    args: &[&str],
++    deadline: Instant,
++) -> Result<std::process::Output> {
++    ensure!(
++        Instant::now() < deadline,
++        "Terminal scope command timed out"
++    );
++    let (stderr, child_stderr) = UnixStream::pair().context("Open systemctl diagnostics")?;
++    stderr.set_nonblocking(true)?;
++    let child_stderr: std::os::fd::OwnedFd = child_stderr.into();
++    // Only capture the requested scope properties. The manager environment may contain secrets.
++    let stdout = if args.first() == Some(&"show") {
++        let (reader, writer) = UnixStream::pair().context("Open systemctl property output")?;
++        reader.set_nonblocking(true)?;
++        Some((reader, std::os::fd::OwnedFd::from(writer)))
++    } else {
++        None
++    };
++    let (stdout, child_stdout) = stdout.map_or((None, Stdio::null()), |(reader, writer)| {
++        (Some(reader), Stdio::from(writer))
++    });
++    let mut child = Process::new(&manager.ctl)
++        .env("LC_ALL", "C")
++        .arg("--user")
++        .args(args)
+         .stdin(Stdio::null())
+-        .stdout(Stdio::null())
+-        .stderr(Stdio::piped())
+-        .output()
+-        .context("Start systemd user manager check; refusing to launch uncontained")?;
+-    ensure_success(
+-        output,
+-        "systemd user manager is unavailable; refusing to launch uncontained",
+-    )
++        .stdout(child_stdout)
++        .stderr(child_stderr)
++        .spawn()
++        .context("Start terminal scope command")?;
++    let status = loop {
++        match child.try_wait() {
++            Ok(Some(status)) => break status,
++            Ok(None) if Instant::now() < deadline => {
++                std::thread::sleep(
++                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
++                );
++            }
++            result => {
++                let _ = child.kill();
++                // SIGKILL normally makes the direct systemctl child waitable at once.
++                // Keep a child stuck in the kernel from blocking the supervisor.
++                if !matches!(child.try_wait(), Ok(Some(_))) {
++                    std::thread::spawn(move || {
++                        let _ = child.wait();
++                    });
++                }
++                result.context("Check terminal scope command")?;
++                bail!("Terminal scope command timed out");
++            }
++        }
++    };
++    let mut detail = Vec::new();
++    let _ = stderr.take(8192).read_to_end(&mut detail);
++    let mut properties = Vec::new();
++    if let Some(stdout) = stdout {
++        match stdout.take(8193).read_to_end(&mut properties) {
++            Ok(_) => {}
++            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
++            Err(error) => return Err(error).context("Read terminal scope properties"),
++        }
++        ensure!(
++            properties.len() <= 8192,
++            "Terminal scope properties exceed output limit"
++        );
++    }
++    Ok(std::process::Output {
++        status,
++        stdout: properties,
++        stderr: detail,
++    })
+ }
+ 
+-fn ensure_success(output: std::process::Output, context: &str) -> Result<()> {
++fn ensure_success(output: &std::process::Output, context: &str) -> Result<()> {
+     if output.status.success() {
+         return Ok(());
+     }
+@@ -193,20 +314,116 @@ fn ensure_success(output: std::process::Output, context: &str) -> Result<()> {
+     bail!("{context}: {}", detail.trim())
+ }
+ 
++fn require_user_manager(manager: &ScopeManager, is_run: bool) -> Result<()> {
++    let output = if is_run {
++        scope_ctl(manager, &["show-environment"], Instant::now() + CTL_LIMIT)
++    } else {
++        // Keep the existing startup handshake for admitted shells and agents.
++        Process::new(&manager.ctl)
++            .args(["--user", "show-environment"])
++            .stdin(Stdio::null())
++            .stdout(Stdio::null())
++            .stderr(Stdio::piped())
++            .output()
++            .map_err(Into::into)
++    }
++    .context("Check systemd user manager; refusing to launch uncontained")?;
++    ensure_success(
++        &output,
++        "systemd user manager is unavailable; refusing to launch uncontained",
++    )
++}
++
++#[derive(Default)]
++struct ScopeStatus {
++    active: bool,
++    invocation_id: Option<String>,
++}
++
++fn scope_status(manager: &ScopeManager, unit: &str, deadline: Instant) -> Result<ScopeStatus> {
++    let output = scope_ctl(
++        manager,
++        &[
++            "show",
++            "-p",
++            "LoadState",
++            "-p",
++            "ActiveState",
++            "-p",
++            "InvocationID",
++            "--all",
++            "--",
++            unit,
++        ],
++        deadline,
++    )
++    .context("Check terminal scope")?;
++    let properties =
++        std::str::from_utf8(&output.stdout).context("Read terminal scope properties")?;
++    let property = |name: &str| {
++        properties
++            .lines()
++            .filter_map(|line| line.split_once('='))
++            .find_map(|(key, value)| (key == name).then_some(value))
++    };
++    if property("LoadState") == Some("not-found")
++        || (!output.status.success()
++            && String::from_utf8_lossy(&output.stderr).trim()
++                == format!("Unit {unit} could not be found."))
++    {
++        return Ok(ScopeStatus::default());
++    }
++    ensure_success(&output, "Check terminal scope")?;
++    let state = property("ActiveState").context("Missing terminal scope ActiveState")?;
++    let invocation = property("InvocationID").context("Missing terminal scope InvocationID")?;
++    let invocation_id = match invocation {
++        "" | "00000000000000000000000000000000" => {
++            ensure!(state == "inactive", "Terminal scope has no InvocationID");
++            None
++        }
++        id if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
++            Some(id.to_owned())
++        }
++        _ => bail!("Invalid terminal scope InvocationID"),
++    };
++    Ok(ScopeStatus {
++        active: state == "active",
++        invocation_id,
++    })
++}
++
+ /// Waits until systemd reports the session scope active, proving scope assignment before use.
+-fn wait_for_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
++fn wait_for_scope(
++    manager: &ScopeManager,
++    unit: &str,
++    mut run: Option<&mut (dyn Child + Send + Sync)>,
++    entry: &Entry,
++    shutdown: &OnceLock<Instant>,
++) -> Result<Option<ExitStatus>> {
+     let deadline = Instant::now() + Duration::from_secs(5);
+     loop {
+-        let active = Process::new(&manager.ctl)
+-            .args(["--user", "is-active", "--quiet", unit])
+-            .stdin(Stdio::null())
+-            .stdout(Stdio::null())
+-            .stderr(Stdio::null())
+-            .status()
+-            .context("Check terminal scope")?
+-            .success();
+-        if active {
+-            return Ok(());
++        let requested = stop_requested_at(entry, shutdown);
++        let probe_deadline = if run.is_some() {
++            // Allow a run launcher a grace period to enter its scope before cleanup.
++            let stop_deadline = requested.map_or(deadline, |at| at + SIGNAL_GRACE);
++            deadline.min(Instant::now() + CTL_LIMIT).min(stop_deadline)
++        } else {
++            // Shells and agents retain the full activation window even after a
++            // close. A stop against a scope that has yet to load can miss it.
++            deadline
++        };
++        let status = scope_status(manager, unit, probe_deadline)?;
++        if let Some(id) = status.invocation_id.filter(|_| status.active) {
++            // There is one activation handoff per session. Cleanup only reads this identity.
++            let _ = entry.scope_invocation.set(id);
++            return Ok(None);
++        }
++        // systemd-run execs the command only after entering the scope. A
++        // short-lived run may have already exited before the manager probe observes it.
++        if let Some(child) = run.as_deref_mut()
++            && let Some(exit) = child.try_wait().context("Check run status")?
++        {
++            return Ok(Some(exit));
+         }
+         ensure!(
+             Instant::now() < deadline,
+@@ -216,62 +433,102 @@ fn wait_for_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
+     }
+ }
+ 
+-/// Sends a signal to every process in the session scope through systemd.
+-/// A scope that is not loaded holds no processes, so there is nothing to signal.
+-fn scope_kill(manager: &ScopeManager, unit: &str, signal: &str) -> Result<()> {
+-    let output = Process::new(&manager.ctl)
+-        .args([
+-            "--user",
+-            "kill",
+-            "--kill-whom=all",
+-            "--signal",
+-            signal,
+-            unit,
+-        ])
+-        .stdin(Stdio::null())
+-        .stdout(Stdio::null())
+-        .stderr(Stdio::piped())
+-        .output()
+-        .context("Signal terminal scope")?;
+-    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not loaded") {
+-        return Ok(());
++#[derive(Debug)]
++struct ScopeReplaced;
++
++impl std::fmt::Display for ScopeReplaced {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("Terminal scope InvocationID changed; skipped cleanup")
+     }
+-    ensure_success(output, "Signal terminal scope")
+ }
+ 
+-/// Stops the scope and waits for systemd to remove it, so descendants cannot outlive the session.
+-/// A scope that is not loaded holds no processes and counts as stopped.
+-fn reap_scope(manager: &ScopeManager, unit: &str) -> Result<()> {
+-    let _ = Process::new(&manager.ctl)
+-        .args([
+-            "--user",
+-            "kill",
+-            "--kill-whom=all",
+-            "--signal",
+-            "SIGKILL",
+-            unit,
+-        ])
+-        .stdin(Stdio::null())
+-        .stdout(Stdio::null())
+-        .stderr(Stdio::null())
+-        .status();
+-    let output = Process::new(&manager.ctl)
+-        .args(["--user", "stop", unit])
+-        .stdin(Stdio::null())
+-        .stdout(Stdio::null())
+-        .stderr(Stdio::piped())
+-        .output()
+-        .context("Stop terminal scope")?;
+-    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not loaded") {
+-        return Ok(());
++impl std::error::Error for ScopeReplaced {}
++
++/// Checks the retained identity before every mutation, even between kill and stop.
++fn scope_action(
++    manager: &ScopeManager,
++    entry: &Entry,
++    action: &[&str],
++    deadline: Instant,
++) -> Result<bool> {
++    let unit = scope_unit(entry);
++    let status = scope_status(manager, &unit, deadline.min(Instant::now() + CTL_LIMIT))?;
++    let Some(current_id) = status.invocation_id else {
++        if entry.scope_invocation.get().is_some() {
++            tracing::warn!(%unit, ?action, "Terminal scope no longer exists; skipped cleanup command");
++        }
++        return Ok(false);
++    };
++    let original = entry
++        .scope_invocation
++        .get()
++        .context("Terminal scope identity was never established; skipped cleanup")?;
++    ensure!(*original == current_id, ScopeReplaced);
++
++    let mut args = action.to_vec();
++    args.push(&unit);
++    let output = scope_ctl(manager, &args, deadline.min(Instant::now() + CTL_LIMIT))?;
++    let context = if action[0] == "kill" {
++        "Signal terminal scope"
++    } else {
++        "Stop terminal scope"
++    };
++    // The original scope can disappear after the probe as its last process exits.
++    if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("not loaded") {
++        tracing::warn!(%unit, ?action, "Terminal scope unloaded during cleanup command");
++        return Ok(false);
++    }
++    ensure_success(&output, context)?;
++    Ok(true)
++}
++
++fn scope_kill(
++    manager: &ScopeManager,
++    entry: &Entry,
++    signal: &str,
++    deadline: Instant,
++) -> Result<bool> {
++    scope_action(
++        manager,
++        entry,
++        &["kill", "--kill-whom=all", "--signal", signal],
++        deadline,
++    )
++}
++
++fn reap_scope_once(manager: &ScopeManager, entry: &Entry, deadline: Instant) -> Result<()> {
++    match scope_kill(manager, entry, "SIGKILL", deadline) {
++        Ok(false) => return Ok(()),
++        Err(error) if error.is::<ScopeReplaced>() => return Err(error),
++        _ => {}
++    }
++    scope_action(manager, entry, &["stop"], deadline)?;
++    Ok(())
++}
++
++/// Stop and wait for the original scope, retrying recoverable failures within one budget.
++fn reap_scope(manager: &ScopeManager, entry: &Entry, deadline: Instant, retry: bool) -> Result<()> {
++    let mut first_error = None;
++    loop {
++        match reap_scope_once(manager, entry, deadline) {
++            Ok(()) => return Ok(()),
++            Err(error) if error.is::<ScopeReplaced>() || !retry => return Err(error),
++            Err(error) => {
++                first_error.get_or_insert(error);
++            }
++        }
++        let remaining = deadline.saturating_duration_since(Instant::now());
++        if remaining <= CLEANUP_RETRY_INTERVAL {
++            return Err(first_error.unwrap());
++        }
++        std::thread::sleep(CLEANUP_RETRY_INTERVAL);
+     }
+-    ensure_success(output, "Stop terminal scope")
+ }
+ 
+ fn spawn_project_command(
+-    builder: &CommandBuilder,
+     master_fd: RawFd,
+     path: &Path,
++    build: impl FnOnce((u64, u64)) -> CommandBuilder,
+     before_spawn: impl FnOnce(),
+ ) -> Result<std::process::Child> {
+     let path =
+@@ -282,6 +539,7 @@ fn spawn_project_command(
+         .metadata()
+         .context("Read project directory identity")?;
+     let identity = (metadata.dev(), metadata.ino());
++    let builder = build(identity);
+ 
+     // SAFETY: master_fd belongs to the open PTY master. The ioctl opens its paired slave.
+     let slave_fd = unsafe {
+@@ -360,16 +618,177 @@ fn spawn_project_command(
+     }
+ }
+ 
++fn scope_command(
++    manager: &ScopeManager,
++    unit: &str,
++    launch: &Launch,
++    run: Option<(RunEnvironment, (u64, u64))>,
++) -> CommandBuilder {
++    // systemd-run stays in the foreground as the PTY's job, so the scope keeps the controlling terminal.
++    let mut builder = CommandBuilder::new(&manager.run);
++    if run.is_some() {
++        builder.arg("--expand-environment=no");
++    }
++    builder.args([
++        "--user",
++        "--scope",
++        "--quiet",
++        "--collect",
++        &format!("--unit={}", unit.trim_end_matches(".scope")),
++    ]);
++    builder.arg("--");
++    if let Some((environment, (device, inode))) = run {
++        // systemd-run uses execvpe for scopes, which can interpret an ENOEXEC
++        // target as a shell script. Enter the scope with our own executable first.
++        let prefix = format!(
++            "{RUN_ENV_PREFIX}{}_",
++            unit.trim_end_matches(".scope").replace('-', "_")
++        );
++        builder.args([
++            &format!("/proc/{}/exe", std::process::id()),
++            RUN_EXEC_MODE,
++            &prefix,
++            &environment.0.len().to_string(),
++        ]);
++        builder.arg(launch.cwd.as_os_str());
++        builder.arg(device.to_string());
++        builder.arg(inode.to_string());
++        // Keep values out of argv and out of the scope launcher's own variables.
++        for (index, (name, value)) in environment.0.into_iter().enumerate() {
++            builder.env(format!("{prefix}{index}"), format!("{name}={value}"));
++        }
++    }
++    builder.arg(&launch.executable);
++    builder.args(&launch.args);
++    builder.env("TERM", "xterm-256color");
++    builder.env("COLORTERM", "truecolor");
++    builder
++}
++
++/// Handles the internal scope entry point before the desktop initializes.
++pub fn run_profile_exec_if_requested() {
++    let mut args = std::env::args_os().skip(1);
++    if args.next().as_deref() != Some(RUN_EXEC_MODE.as_ref()) {
++        return;
++    }
++    let error = run_profile_exec(args).unwrap_err();
++    eprintln!("Launch run executable: {error:#}");
++    std::process::exit(126);
++}
++
++fn run_profile_exec(mut args: impl Iterator<Item = OsString>) -> Result<()> {
++    let prefix = args
++        .next()
++        .and_then(|prefix| prefix.into_string().ok())
++        .filter(|prefix| prefix.starts_with(RUN_ENV_PREFIX))
++        .context("Invalid run environment")?;
++    let overrides = args
++        .next()
++        .and_then(|count| count.to_str()?.parse::<usize>().ok())
++        .filter(|count| *count <= 64)
++        .context("Invalid run environment")?;
++    let cwd = args.next().context("Missing run working directory")?;
++    let mut identity_part = || {
++        args.next()
++            .and_then(|value| value.to_str()?.parse::<u64>().ok())
++            .context("Invalid run working directory identity")
++    };
++    let identity = (identity_part()?, identity_part()?);
++    exec_profile(
++        args,
++        &prefix,
++        overrides,
++        std::env::vars_os().collect(),
++        Path::new(&cwd),
++        identity,
++    )
++}
++
++fn exec_profile(
++    args: impl Iterator<Item = OsString>,
++    prefix: &str,
++    overrides: usize,
++    mut environment: BTreeMap<OsString, OsString>,
++    cwd: &Path,
++    identity: (u64, u64),
++) -> Result<()> {
++    let args = args
++        .map(|arg| CString::new(arg.as_bytes()))
++        .collect::<std::result::Result<Vec<_>, _>>()?;
++    let executable = args.first().context("Missing run executable")?;
++    ensure!(
++        executable.as_bytes().starts_with(b"/"),
++        "Expected an absolute run executable"
++    );
++    let mut values = BTreeMap::new();
++    for index in 0..overrides {
++        let assignment = environment
++            .remove(std::ffi::OsStr::new(&format!("{prefix}{index}")))
++            .context("Missing run environment")?;
++        let assignment = assignment.to_str().context("Invalid run environment")?;
++        let (key, value) = assignment
++            .split_once('=')
++            .context("Invalid run environment")?;
++        values.insert(key.to_owned(), value.to_owned());
++    }
++    for (key, value) in RunEnvironment::new(values)?.0 {
++        environment.insert(key.into(), value.into());
++    }
++    let environment = environment
++        .into_iter()
++        .map(|(mut key, value)| {
++            key.push("=");
++            key.push(value);
++            CString::new(key.as_bytes())
++        })
++        .collect::<std::result::Result<Vec<_>, _>>()?;
++    let pointers = |items: &[CString]| {
++        items
++            .iter()
++            .map(|item| item.as_ptr())
++            .chain(std::iter::once(std::ptr::null()))
++            .collect::<Vec<_>>()
++    };
++    let argv = pointers(&args);
++    let envp = pointers(&environment);
++
++    let validate_directory = || -> Result<()> {
++        ensure!(
++            cwd.is_absolute(),
++            "Expected an absolute run working directory"
++        );
++        let resolved = crate::directory::open_canonical_directory(cwd)?.metadata()?;
++        let current = std::fs::metadata(".")?;
++        ensure!(
++            (resolved.dev(), resolved.ino()) == identity
++                && (current.dev(), current.ino()) == identity,
++            "Run working directory changed"
++        );
++        Ok(())
++    };
++    validate_directory().context("Project directory is unavailable")?;
++
++    // SAFETY: The CString storage outlives the call and both pointer arrays end in NULL.
++    unsafe { libc::execve(executable.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
++    Err(io::Error::last_os_error().into())
++}
++
+ fn supervise(
+     entry: &Arc<Entry>,
+-    launch: &Launch,
++    job: (&Launch, RunEnvironment),
+     manager: &ScopeManager,
+     commands: &Receiver<Command>,
+-    shutdown_requested: &AtomicBool,
++    shutdown_requested: &OnceLock<Instant>,
+     input: &mut PendingInput,
+     process: &mut DirectChild,
+-) -> Result<()> {
+-    require_user_manager(manager)?;
++) -> Result<bool> {
++    let (launch, environment) = job;
++    let is_run = matches!(launch.kind, SessionKind::Run);
++    require_user_manager(manager, is_run)?;
++    ensure!(
++        !is_run || stop_requested_at(entry, shutdown_requested).is_none(),
++        "Terminal launch was cancelled"
++    );
+     let unit = scope_unit(entry);
+     let pair = native_pty_system()
+         .openpty(size(80, 24))
+@@ -382,23 +801,22 @@ fn supervise(
+     }
+     let mut reader = pair.master.try_clone_reader().context("Open PTY reader")?;
+     let mut writer = pair.master.take_writer().context("Open PTY writer")?;
+-    // systemd-run stays in the foreground as the PTY's job, so the scope keeps the controlling terminal.
+-    let mut builder = CommandBuilder::new(&manager.run);
+-    builder.args([
+-        "--user",
+-        "--scope",
+-        "--quiet",
+-        "--collect",
+-        &format!("--unit={}", unit.trim_end_matches(".scope")),
+-        "--",
+-    ]);
+-    builder.arg(&launch.executable);
+-    builder.args(&launch.args);
+-    builder.env("TERM", "xterm-256color");
+-    builder.env("COLORTERM", "truecolor");
+-    let launched: Box<dyn Child + Send + Sync> = if launch.project_id.is_some() {
+-        Box::new(spawn_project_command(&builder, fd, &launch.cwd, || {})?)
++    let launched: Box<dyn Child + Send + Sync> = if is_run || launch.project_id.is_some() {
++        Box::new(spawn_project_command(
++            fd,
++            &launch.cwd,
++            |identity| {
++                scope_command(
++                    manager,
++                    &unit,
++                    launch,
++                    is_run.then_some((environment, identity)),
++                )
++            },
++            || {},
++        )?)
+     } else {
++        let mut builder = scope_command(manager, &unit, launch, None);
+         builder.cwd(&launch.cwd);
+         pair.slave
+             .spawn_command(builder)
+@@ -407,7 +825,15 @@ fn supervise(
+     let child = process.handle.insert(launched);
+     drop(pair.slave);
+     let pid = child.process_id();
+-    wait_for_scope(manager, &unit)?;
++    let activation = wait_for_scope(
++        manager,
++        &unit,
++        is_run.then_some(child.as_mut()),
++        entry,
++        shutdown_requested,
++    );
++    process.activation_ended = (!is_run).then(Instant::now);
++    let mut early_exit = activation?;
+     let group = pair
+         .master
+         .process_group_leader()
+@@ -417,22 +843,47 @@ fn supervise(
+         session.process_group = group;
+     })?;
+ 
+-    let mut stopping: Option<Instant> = None;
++    let mut stopping = None;
+     let mut output = [0; 8192];
+     let mut eof = false;
+     loop {
++        if stopping.is_none()
++            && let Some(requested) =
++                cleanup_requested_at(entry, shutdown_requested, process.activation_ended)
++        {
++            let deadline = requested + STOP_BUDGET;
++            entry.transition(SessionState::Terminating, |_| {})?;
++            input.fail("Terminal is closing");
++            // Leave time to verify the scope and escalate within the same deadline.
++            let force_at = match scope_kill(manager, entry, "SIGHUP", deadline) {
++                Ok(true) => (Instant::now() + SIGNAL_GRACE).min(deadline - CTL_LIMIT),
++                Ok(false) => Instant::now(),
++                Err(error) => {
++                    tracing::warn!(%error, "Graceful terminal stop failed; forcing it");
++                    Instant::now()
++                }
++            };
++            stopping = Some((force_at, deadline));
++        }
+         let readable = if eof {
+             false
+         } else {
+             drain(entry, &mut reader, &mut output, &mut eof)?
+         };
+-        let mut exit = child.try_wait().context("Check PTY child status")?;
+-        if exit.is_none() && stopping.is_some_and(|deadline| Instant::now() >= deadline) {
++        let mut exit = match early_exit.take() {
++            Some(exit) => Some(exit),
++            None => child.try_wait().context("Check PTY child status")?,
++        };
++        if exit.is_none()
++            && let Some((force_at, deadline)) = stopping
++            && Instant::now() >= force_at
++        {
+             exit = Some(force_stop(
+                 child.as_mut(),
+                 manager,
+-                &unit,
++                entry,
+                 process.check_collection,
++                deadline,
+             )?);
+         }
+         if let Some(exit) = exit {
+@@ -444,21 +895,9 @@ fn supervise(
+                     break;
+                 }
+             }
+-            return finish(entry, manager, &unit, exit, stopping.is_some());
+-        }
+-        if stopping.is_none()
+-            && shutdown_requested.load(Ordering::Acquire)
+-            && let Err(error) = begin_stop(entry, manager, &unit, &mut stopping, input)
+-        {
+-            // Keep the direct child through the failure: scope cleanup alone does not
+-            // prove it ended, so kill it and collect its exit status before finishing.
+-            tracing::warn!(%error, "Graceful terminal stop failed; forcing it");
+-            input.fail("Terminal is closing");
+-            let _ = scope_kill(manager, &unit, "SIGKILL");
+-            let exit = collect_child(child.as_mut(), process.check_collection)?;
+-            process.collected = true;
+-            entry.transition(SessionState::Terminating, |_| {})?;
+-            return finish(entry, manager, &unit, exit, true);
++            let deadline =
++                stopping.map_or_else(|| Instant::now() + STOP_BUDGET, |(_, deadline)| deadline);
++            return finish(entry, manager, exit, stopping.is_some(), deadline);
+         }
+         if eof {
+             input.fail("Terminal closed before input delivery");
+@@ -483,14 +922,20 @@ fn supervise(
+             Ok(command) => command,
+             Err(RecvTimeoutError::Timeout) => continue,
+             Err(RecvTimeoutError::Disconnected) => {
+-                let exit = force_stop(child.as_mut(), manager, &unit, process.check_collection)?;
++                let deadline =
++                    stopping.map_or_else(|| Instant::now() + STOP_BUDGET, |(_, deadline)| deadline);
++                let exit = force_stop(
++                    child.as_mut(),
++                    manager,
++                    entry,
++                    process.check_collection,
++                    deadline,
++                )?;
+                 process.collected = true;
+-                return finish(entry, manager, &unit, exit, stopping.is_some());
++                return finish(entry, manager, exit, stopping.is_some(), deadline);
+             }
+         };
+         let result = match command.operation {
+-            Operation::Stop if stopping.is_some() => Ok(()),
+-            Operation::Stop => begin_stop(entry, manager, &unit, &mut stopping, input),
+             _ if stopping.is_some() => Err(anyhow::anyhow!("Terminal is closing")),
+             Operation::Input(_) if eof => Err(anyhow::anyhow!("Terminal input is closed")),
+             Operation::Input(bytes) => {
+@@ -504,20 +949,6 @@ fn supervise(
+     }
+ }
+ 
+-fn begin_stop(
+-    entry: &Arc<Entry>,
+-    manager: &ScopeManager,
+-    unit: &str,
+-    stopping: &mut Option<Instant>,
+-    input: &mut PendingInput,
+-) -> Result<()> {
+-    scope_kill(manager, unit, "SIGHUP")?;
+-    entry.transition(SessionState::Terminating, |_| {})?;
+-    *stopping = Some(Instant::now() + Duration::from_millis(800));
+-    input.fail("Terminal is closing");
+-    Ok(())
+-}
+-
+ fn size(cols: u16, rows: u16) -> PtySize {
+     PtySize {
+         rows,
+@@ -550,11 +981,17 @@ fn drain(entry: &Entry, reader: &mut impl Read, output: &mut [u8], eof: &mut boo
+ fn force_stop(
+     child: &mut (dyn Child + Send + Sync),
+     manager: &ScopeManager,
+-    unit: &str,
++    entry: &Entry,
+     check_collection: CheckCollection,
++    deadline: Instant,
+ ) -> Result<ExitStatus> {
+-    scope_kill(manager, unit, "SIGKILL")?;
+-    collect_child(child, check_collection)
++    if let Err(error) = scope_kill(manager, entry, "SIGKILL", deadline) {
++        if entry.stop_requested.get().is_none() {
++            return Err(error);
++        }
++        tracing::warn!(%error, "Forced scope signal failed; collecting the direct child before cleanup");
++    }
++    collect_child(child, check_collection, deadline)
+ }
+ 
+ /// The supervisor gave up on a direct child whose exit status it could not collect, so
+@@ -574,13 +1011,14 @@ impl std::error::Error for ChildNotCollected {}
+ fn collect_child(
+     child: &mut (dyn Child + Send + Sync),
+     check_collection: CheckCollection,
++    deadline: Instant,
+ ) -> Result<ExitStatus> {
+     if let Err(error) = child.kill()
+         && error.raw_os_error() != Some(libc::ESRCH)
+     {
+         tracing::warn!(%error, "Kill terminal child");
+     }
+-    let deadline = Instant::now() + Duration::from_secs(2);
++    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+     loop {
+         match check_collection(child) {
+             Ok(Some(exit)) => return Ok(exit),
+@@ -593,21 +1031,22 @@ fn collect_child(
+         if Instant::now() >= deadline {
+             return Err(ChildNotCollected.into());
+         }
+-        std::thread::sleep(Duration::from_millis(10));
++        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+     }
+ }
+ 
+ fn finish(
+     entry: &Arc<Entry>,
+     manager: &ScopeManager,
+-    unit: &str,
+     exit: ExitStatus,
+     stopped: bool,
+-) -> Result<()> {
++    deadline: Instant,
++) -> Result<bool> {
+     // Record the collected direct-child status even when scope cleanup fails. The
+     // supervisor reports cleanup failure separately and shutdown still sees it as
+     // unreaped until cleanup succeeds.
+-    let cleanup = reap_scope(manager, unit);
++    let retry = entry.stop_requested.get().is_some();
++    let cleanup = reap_scope(manager, entry, deadline, retry);
+     let next = if stopped {
+         SessionState::Terminated
+     } else {
+@@ -618,13 +1057,483 @@ fn finish(
+         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());
+         session.error = cleanup.as_ref().err().map(ToString::to_string);
+     })?;
+-    cleanup
++    match cleanup {
++        Ok(()) => Ok(true),
++        Err(error) if retry || error.is::<ScopeReplaced>() => {
++            tracing::error!(%error, "Terminal scope could not be stopped");
++            Ok(false)
++        }
++        Err(_) => {
++            // Preserve the exit record before the final natural-exit or shutdown cleanup attempt.
++            if let Err(error) = reap_scope_once(manager, entry, deadline) {
++                tracing::error!(%error, "Terminal scope could not be stopped");
++                return Ok(false);
++            }
++            Ok(true)
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    use crate::Engine;
++    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
++    use tokio::time::{sleep, timeout};
++
++    struct ScopeFixture(PathBuf);
++
++    impl ScopeFixture {
++        fn new() -> Self {
++            let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
++            fs::create_dir(&path).unwrap();
++            Self(path)
++        }
++
++        fn script(&self, name: &str, source: &str) -> PathBuf {
++            let path = self.0.join(name);
++            fs::write(&path, source).unwrap();
++            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
++            path
++        }
++
++        async fn wait_for(&self, name: &str) {
++            timeout(Duration::from_secs(3), async {
++                while !self.0.join(name).exists() {
++                    sleep(POLL_INTERVAL).await;
++                }
++            })
++            .await
++            .unwrap();
++        }
++    }
++
++    impl Drop for ScopeFixture {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.0);
++        }
++    }
++
++    #[tokio::test]
++    async fn close_during_slow_shell_activation_still_stops_its_scope() {
++        let fixture = ScopeFixture::new();
++        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
++        let ctl = fixture.script(
++            "ctl",
++            r#"#!/bin/sh
++case "$2" in
++    show)
++        if [ ! -e "$0.checking" ]; then
++            : > "$0.checking"
++            sleep 4.7
++        fi
++        printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
++        ;;
++    kill) printf '%s\n' "$5" >> "$0.signals";;
++    stop) : > "$0.stopped";;
++esac
++"#,
++        );
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let mut launch = Launch::shell(fixture.0.clone(), "/bin/sleep".into());
++        launch.args = vec!["8".into()];
++        let session = engine.register("slow shell", launch).unwrap();
++        engine.start(&session.id).unwrap();
++        fixture.wait_for("ctl.checking").await;
++        engine.stop(&session.id).await.unwrap();
++        timeout(Duration::from_secs(7), engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++
++        assert!(fixture.0.join("ctl.stopped").exists());
++        let signals = fs::read_to_string(fixture.0.join("ctl.signals")).unwrap();
++        assert!(signals.contains("SIGHUP"));
++        assert!(signals.contains("SIGKILL"));
++        assert_eq!(
++            engine.session(&session.id).unwrap().state,
++            SessionState::Terminated
++        );
++        assert_eq!(engine.unreaped_scopes(), 0);
++    }
++
++    #[tokio::test]
++    async fn stop_retries_scope_cleanup_when_hup_exits_the_child_but_a_descendant_survives() {
++        const SUBREAPER: &str = "DEVDECK_TEST_SCOPE_SUBREAPER";
++        if std::env::var_os(SUBREAPER).is_none() {
++            let status = Process::new(std::env::current_exe().unwrap())
++                .args(["--exact", "pty::tests::stop_retries_scope_cleanup_when_hup_exits_the_child_but_a_descendant_survives", "--nocapture"])
++                .env(SUBREAPER, "1")
++                .status()
++                .unwrap();
++            assert!(status.success());
++            return;
++        }
++        // SAFETY: This isolated test process adopts only its own orphaned fixture processes.
++        assert_eq!(
++            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
++            0
++        );
++        let fixture = ScopeFixture::new();
++        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
++        let ctl = fixture.script(
++            "ctl",
++            r#"#!/bin/sh
++case "$2:$5" in
++    show:*) printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';;
++    kill:SIGHUP) : > "$0.hup";;
++    kill:SIGKILL) [ -e "$0.allow-stop" ];;
++    stop:*)
++        if [ ! -e "$0.allow-stop" ]; then
++            echo "injected scope stop failure" >&2
++            exit 1
++        fi
++        : > "$0.release"
++        while [ ! -e "$0.descendant-exited" ]; do sleep .01; done
++        ;;
++esac
++"#,
++        );
++        let job = fixture.script(
++            "job",
++            r#"#!/usr/bin/python3
++import os
++from pathlib import Path
++import signal
++import time
++
++signal.signal(signal.SIGHUP, signal.SIG_IGN)
++pid = os.fork()
++if pid == 0:
++    Path('descendant.tmp').write_text(str(os.getpid()))
++    Path('descendant.tmp').rename('descendant')
++    until = time.monotonic() + 8
++    while not Path('ctl.release').exists() and time.monotonic() < until:
++        time.sleep(.01)
++    Path('ctl.descendant-exited').touch()
++    os._exit(0)
++signal.signal(signal.SIGHUP, signal.SIG_DFL)
++while not Path('ctl.hup').exists():
++    time.sleep(.01)
++signal.raise_signal(signal.SIGHUP)
++"#,
++        );
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let session = engine
++            .register(
++                "surviving descendant",
++                Launch::shell(fixture.0.clone(), job),
++            )
++            .unwrap();
++        engine.start(&session.id).unwrap();
++        fixture.wait_for("descendant").await;
++        let pid = fs::read_to_string(fixture.0.join("descendant"))
++            .unwrap()
++            .parse::<libc::pid_t>()
++            .unwrap();
++
++        engine.stop(&session.id).await.unwrap();
++        timeout(
++            STOP_BUDGET + Duration::from_secs(1),
++            engine.join(&session.id),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++        let ended = engine.session(&session.id).unwrap();
++        assert!(ended.scope_cleanup_pending);
++        assert_eq!(ended.state, SessionState::Terminated);
++        assert!(ended.exit_signal.is_some());
++        assert!(ended.error.unwrap().contains("injected scope stop failure"));
++        assert_eq!(engine.unreaped_scopes(), 1);
++        assert!(!fixture.0.join("ctl.descendant-exited").exists());
++
++        fs::write(fixture.0.join("ctl.allow-stop"), "").unwrap();
++        let (first, second) = tokio::join!(engine.stop(&session.id), engine.stop(&session.id));
++        first.unwrap();
++        second.unwrap();
++        let stopped_by_retry = fixture.0.join("ctl.descendant-exited").exists();
++        // Release the fixture even when the implementation under test failed to do so.
++        fs::write(fixture.0.join("ctl.release"), "").unwrap();
++        timeout(Duration::from_secs(3), async {
++            loop {
++                // SAFETY: pid is the orphan adopted by this isolated subreaper.
++                let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
++                if reaped == pid {
++                    break;
++                }
++                assert_eq!(reaped, 0);
++                sleep(POLL_INTERVAL).await;
++            }
++        })
++        .await
++        .unwrap();
++        assert!(stopped_by_retry, "the descendant survived the retry");
++        assert!(!engine.session(&session.id).unwrap().scope_cleanup_pending);
++        assert_eq!(engine.unreaped_scopes(), 0);
++    }
++
++    #[tokio::test]
++    async fn deferred_retry_cannot_signal_a_replacement_scope() {
++        let fixture = ScopeFixture::new();
++        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
++        let ctl = fixture.script(
++            "ctl",
++            r#"#!/bin/sh
++case "$2" in
++    show)
++        if [ -e "$0.replaced" ]; then
++            echo InvocationID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++        else
++            echo InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++        fi
++        echo ActiveState=active
++        ;;
++    kill|stop)
++        if [ -e "$0.replaced" ]; then : > "$0.signalled-replacement"; fi
++        if [ "$2" = stop ]; then exit 1; fi
++        ;;
++esac
++"#,
++        );
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let mut launch = Launch::shell(fixture.0.clone(), "/bin/sh".into());
++        launch.args = vec!["-c".into(), "exit 12".into()];
++        let session = engine.register("original scope", launch).unwrap();
++        engine.start(&session.id).unwrap();
++        timeout(Duration::from_secs(3), engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++        let ended = engine.session(&session.id).unwrap();
++        assert_eq!(ended.exit_code, Some(12));
++        assert_eq!(engine.unreaped_scopes(), 1);
++        fs::write(fixture.0.join("ctl.replaced"), "").unwrap();
++
++        let error = engine.stop(&session.id).await.unwrap_err();
++        assert!(
++            error.to_string().contains("InvocationID changed"),
++            "{error:#}"
++        );
++        assert!(!fixture.0.join("ctl.signalled-replacement").exists());
++    }
++
++    #[tokio::test]
++    async fn slow_hup_delivery_still_allows_a_full_grace_period_before_sigkill() {
++        let fixture = ScopeFixture::new();
++        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
++        let ctl = fixture.script(
++            "ctl",
++            r#"#!/usr/bin/python3
++import sys
++import time
++from pathlib import Path
++
++args = sys.argv[1:]
++if args[1] == 'show':
++    print('ActiveState=active')
++    print('InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
++if args[1] == 'kill' and args[4] == 'SIGHUP':
++    time.sleep(.7)
++    Path(__file__ + '.hup').write_text(str(time.monotonic_ns()))
++if args[1] == 'kill' and args[4] == 'SIGKILL':
++    with Path(__file__ + '.kill').open('a') as log:
++        print(time.monotonic_ns(), file=log)
++"#,
++        );
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let mut launch = Launch::shell(fixture.0.clone(), "/bin/sleep".into());
++        launch.args = vec!["8".into()];
++        let session = engine.register("slow HUP", launch).unwrap();
++        engine.start(&session.id).unwrap();
++        wait_running(&engine, &session.id).await;
++        engine.stop(&session.id).await.unwrap();
++        timeout(Duration::from_secs(5), engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++
++        let timestamp = |name| {
++            fs::read_to_string(fixture.0.join(name))
++                .unwrap()
++                .lines()
++                .next()
++                .unwrap()
++                .parse::<u64>()
++                .unwrap()
++        };
++        let grace = Duration::from_nanos(timestamp("ctl.kill") - timestamp("ctl.hup"));
++        assert!(grace >= SIGNAL_GRACE, "only {grace:?} after HUP delivery");
++        assert_eq!(engine.unreaped_scopes(), 0);
++    }
++
++    #[tokio::test]
++    async fn cancellation_retries_transient_scope_cleanup_before_deadline() {
++        let fixture = ScopeFixture::new();
++        let run = fixture.script("run", "#!/bin/sh\nshift 6\nexec \"$@\"\n");
++        let ctl = fixture.script(
++            "ctl",
++            r#"#!/bin/sh
++case "$2" in
++    show) printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';;
++    stop)
++        count=$(wc -l < "$0.stops")
++        echo stop >> "$0.stops"
++        [ "$count" -ge 2 ]
++        ;;
++esac
++"#,
++        );
++        fs::write(fixture.0.join("ctl.stops"), "").unwrap();
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let mut launch = Launch::shell(fixture.0.clone(), "/bin/sleep".into());
++        launch.args = vec!["8".into()];
++        let session = engine.register("transient cleanup", launch).unwrap();
++        engine.start(&session.id).unwrap();
++        wait_running(&engine, &session.id).await;
++        let requested = Instant::now();
++        engine.stop(&session.id).await.unwrap();
++        timeout(STOP_BUDGET, engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++
++        let ended = engine.session(&session.id).unwrap();
++        assert_eq!(ended.state, SessionState::Terminated);
++        assert_eq!(ended.error, None);
++        assert!(!ended.scope_cleanup_pending);
++        assert_eq!(engine.unreaped_scopes(), 0);
++        assert_eq!(
++            fs::read_to_string(fixture.0.join("ctl.stops"))
++                .unwrap()
++                .lines()
++                .count(),
++            3
++        );
++        assert!(requested.elapsed() < STOP_BUDGET);
++        assert!(!Path::new(&format!("/proc/{}", ended.pid.unwrap())).exists());
++    }
++
++    async fn wait_running(engine: &Engine, id: &str) {
++        timeout(Duration::from_secs(3), async {
++            loop {
++                let session = engine.session(id).unwrap();
++                if session.state == SessionState::Running {
++                    break;
++                }
++                assert!(!session.state.finished(), "{:?}", session.error);
++                sleep(POLL_INTERVAL).await;
++            }
++        })
++        .await
++        .unwrap();
++    }
++
++    #[tokio::test]
++    async fn run_profile_refuses_a_working_directory_replaced_during_scope_activation() {
++        const TEST_PREFIX: &str = "DEVDECK_TEST_EXEC_ARG_";
++        if std::env::var_os(format!("{TEST_PREFIX}0")).is_some() {
++            let args =
++                (0..8).map(|index| std::env::var_os(format!("{TEST_PREFIX}{index}")).unwrap());
++            let error = run_profile_exec(args).unwrap_err();
++            eprintln!("{error:#}");
++            std::process::exit(126);
++        }
++
++        let fixture = ScopeFixture::new();
++        let work = fixture.0.join("project");
++        fs::create_dir(&work).unwrap();
++        let run = fixture.script(
++            "run",
++            r#"#!/bin/sh
++shift 7
++launcher=$1
++shift 2
++# Simulate a directory replacement after the launcher inherits the old cwd.
++mv "$3" "$3-moved"
++mkdir "$3"
++i=0
++for arg do
++    export "DEVDECK_TEST_EXEC_ARG_$i=$arg"
++    i=$((i + 1))
++done
++exec "$launcher" --exact pty::tests::run_profile_refuses_a_working_directory_replaced_during_scope_activation --nocapture
++"#,
++        );
++        let ctl = fixture.script("ctl", "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n");
++        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
++        let launch = Launch {
++            executable: "/bin/sh".into(),
++            args: vec!["-c".into(), ": > target-ran".into()],
++            cwd: work.clone(),
++            kind: SessionKind::Run,
++            project_id: Some("project".into()),
++            agent_id: None,
++        };
++        let session = engine.register("replaced directory", launch).unwrap();
++        engine.start(&session.id).unwrap();
++        timeout(Duration::from_secs(3), engine.join(&session.id))
++            .await
++            .unwrap()
++            .unwrap();
++
++        let moved = fixture.0.join("project-moved");
++        assert!(moved.is_dir() && work.is_dir());
++        assert!(!moved.join("target-ran").exists() && !work.join("target-ran").exists());
++        assert_eq!(engine.session(&session.id).unwrap().exit_code, Some(126));
++        let output = engine.read(&session.id, 0).await.unwrap();
++        assert!(
++            String::from_utf8_lossy(&output.bytes).contains("Project directory is unavailable")
++        );
++    }
++
++    #[test]
++    fn override_with_executable_text_without_shebang_fails_with_exec_format_error() {
++        const TEST_PATH: &str = "DEVDECK_TEST_ENOEXEC_PATH";
++        let prefix = "DEVDECK_RUN_ENV_test_";
++        if let Some(executable) = std::env::var_os(TEST_PATH) {
++            let cwd = std::env::current_dir().unwrap();
++            let metadata = fs::metadata(&cwd).unwrap();
++            let error = exec_profile(
++                std::iter::once(executable),
++                prefix,
++                1,
++                [(
++                    format!("{prefix}0").into(),
++                    "BUILD_FLAG=synthetic value".into(),
++                )]
++                .into(),
++                &cwd,
++                (metadata.dev(), metadata.ino()),
++            )
++            .unwrap_err();
++            assert_eq!(
++                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
++                Some(libc::ENOEXEC)
++            );
++            std::process::exit(126);
++        }
++
++        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
++        std::fs::create_dir(&root).unwrap();
++        let executable = root.join("build= ü");
++        let marker = root.join("shell-ran");
++        std::fs::write(&executable, format!(": > '{}'\n", marker.display())).unwrap();
++        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
++        let status = Process::new(std::env::current_exe().unwrap())
++            .args(["--exact", "pty::tests::override_with_executable_text_without_shebang_fails_with_exec_format_error"])
++            .env(TEST_PATH, executable)
++            .stdout(Stdio::null())
++            .status()
++            .unwrap();
++        let ran_in_shell = marker.exists();
++        std::fs::remove_dir_all(root).unwrap();
++
++        assert_eq!(status.code(), Some(126));
++        assert!(!ran_in_shell);
++    }
++
+     #[test]
+     fn project_launch_refuses_a_directory_renamed_after_open() {
+         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+@@ -634,11 +1543,15 @@ mod tests {
+         let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+         let mut builder = CommandBuilder::new("/bin/sh");
+         builder.args(["-c", ": > shell-ran"]);
+-        let mut result =
+-            spawn_project_command(&builder, pair.master.as_raw_fd().unwrap(), &path, || {
++        let mut result = spawn_project_command(
++            pair.master.as_raw_fd().unwrap(),
++            &path,
++            |_| builder,
++            || {
+                 std::fs::rename(&path, &moved).unwrap();
+                 std::fs::create_dir(&path).unwrap();
+-            });
++            },
++        );
+         if let Ok(child) = &mut result {
+             child.wait().unwrap();
+         }
+@@ -654,8 +1567,20 @@ mod tests {
+ 
+     #[test]
+     fn child_collection_failure_with_successful_scope_cleanup_is_unreaped() {
+-        assert!(!post_spawn_cleanup_succeeded(false, true));
+-        assert!(post_spawn_cleanup_succeeded(true, true));
++        assert!(
++            !Cleanup {
++                child_collected: false,
++                scope_stopped: true
++            }
++            .complete()
++        );
++        assert!(
++            Cleanup {
++                child_collected: true,
++                scope_stopped: true
++            }
++            .complete()
++        );
+     }
+ 
+     struct LimitedWriter {
+diff --git a/crates/terminal-engine/tests/scope.rs b/crates/terminal-engine/tests/scope.rs
+index 2499c41..75ccb38 100644
+--- a/crates/terminal-engine/tests/scope.rs
++++ b/crates/terminal-engine/tests/scope.rs
+@@ -160,7 +160,7 @@ async fn post_spawn_scope_failures_collect_the_direct_child() {
+         fs::write(
+             &ctl,
+             format!(
+-                "#!/bin/sh\ncase \"$*\" in *is-active*) exit {active};; *SIGKILL*) exit 1;; esac\nexit 0\n"
++                "#!/bin/sh\ncase \"$2\" in show) if [ {active} = 1 ]; then echo LoadState=not-found; exit 1; fi; printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; kill) [ \"$5\" != SIGKILL ] || exit 1;; esac\nexit 0\n"
+             ),
+         )
+         .unwrap();
+diff --git a/docs/development/run-profiles.md b/docs/development/run-profiles.md
+new file mode 100644
+index 0000000..ea2b7ae
+--- /dev/null
++++ b/docs/development/run-profiles.md
+@@ -0,0 +1,11 @@
++# Run profiles
++
++Open **Projects → Run profiles** for a registered directory. Save a named profile with an absolute executable path, a JSON list of argument strings, and an optional working subdirectory. For example, `["build", "--package", "my package", ""]` passes four separate arguments, including an empty string. Existing profiles can be updated or deleted. A run uses the last saved settings.
++
++Use **Add environment override** to supply values for a single invocation. Values are passed to the program inside its transient systemd scope. SQLite stores the profile definition and terminal lifecycle metadata. Output stays in the terminal engine's bounded 512 KiB buffer and override values are dropped after launch. If the program prints an override value, it appears in that run's terminal output.
++
++Run output and exit status appear in the Terminal workspace. **Cancel run** stops the managed scope, including descendants. If cancellation arrives while systemd is activating the scope, the supervisor gives the scope the remaining grace period to become active before forcing cleanup. To repeat a run, start the saved profile again from Projects and enter any overrides it needs.
++
++The backend revalidates the project directory for every run, rejects absolute or parent-relative subdirectories, and rejects symlink components when opening the directory for spawn. Fedora’s systemd user manager places each run in its own scope. DevDeck enters the scope in an exec-only mode and checks that both the inherited working directory and the registered path still match the device and inode opened at launch, then calls `execve` with the literal arguments. An executable text file without a shebang fails with an exec-format error. Override values travel through the scope launcher’s environment under temporary internal names and are applied when the target starts. Cancellation shares one deadline across the graceful signal, the 800 ms grace period after delivery, and retries of forced cleanup. Each scope signal or stop checks the InvocationID recorded during activation. If cleanup is still pending when the deadline expires, the session shows the error and offers **Retry cleanup**.
++
++Offline coverage lives in the core run-profile tests and SQLite migration tests. Run `python3 tools/devdeck_verify/task-015-native.py` on Fedora with an active systemd user manager, X11 or XWayland, an EWMH window manager, `xprop`, Node and npm, installed frontend dependencies, `tauri-driver`, and `WebKitWebDriver`. The native scenario checks live output and exit status in the production WebView, literal arguments and working directory, and cancellation of a descendant that ignores the graceful signal.
+diff --git a/tools/devdeck_verify/task-015-native.py b/tools/devdeck_verify/task-015-native.py
+new file mode 100644
+index 0000000..c80e01c
+--- /dev/null
++++ b/tools/devdeck_verify/task-015-native.py
+@@ -0,0 +1,163 @@
++#!/usr/bin/env python3
++"""Verify named builds and cancellation in the production Fedora WebView."""
++
++from importlib import import_module
++from pathlib import Path
++from shutil import which
++from uuid import UUID
++import json
++import re
++import signal
++import subprocess
++import sys
++import time
++
++sys.dont_write_bytecode = True
++native = import_module("task-010-native")
++click = import_module("task-012-native").click
++
++PROJECTS = "//nav[@aria-label='Workspace']//button[normalize-space(.)='Projects']"
++
++
++def exercise(driver, directory, units, binary, display, title, *, deadline_case):
++    app_pid, window = native.open_app(driver, directory, binary, display, title)
++    other = native.until(lambda: display.for_pid(app_pid, native.OTHER_TITLE), "Fixture window missing")
++    display.close(other)
++    native.until(lambda: not display.for_pid(app_pid, native.OTHER_TITLE), "Fixture window did not close")
++
++    project = (directory / "project").resolve()
++    work = project / "src"
++    work.mkdir(parents=True)
++    build = project / "native build=ü"
++    build.write_text("""#!/bin/sh
++if [ "$1" = cancel ]; then
++    trap '' HUP
++    /usr/bin/sleep 60 &
++    printf 'CHILD=%s\\n' "$!"
++    wait
++else
++    printf 'BUILD_VISIBLE\\n'
++    printf '<%s>\\n' "$@"
++    printf 'OVERRIDE=<%s>\\n' "${DEVDECK_TASK_015_VALUE-unset}"
++    pwd -P
++    while [ ! -f release ]; do /usr/bin/sleep .05; done
++    exit 23
++fi
++""")
++    build.chmod(0o700)
++
++    click(driver, PROJECTS)
++    native.until(lambda: driver.script("return document.body.innerText.includes('No registered projects.');"),
++                 "Projects did not finish loading")
++    driver.script("""
++const form = document.querySelector('[aria-labelledby="project-register-heading"] form');
++form.elements.path.value = arguments[0];
++form.requestSubmit();
++""", str(project))
++
++    def profiles():
++        click(driver, "//button[not(@disabled)][@aria-label='Run profiles for " + str(project) + "']")
++
++    def start(name, args, override=None, executable=build):
++        profiles()
++        native.until(lambda: driver.script("return !!document.querySelector('[aria-label=\"Profile settings\"]');"),
++                     "Profile form did not load")
++        driver.script("""
++const form = document.querySelector('[aria-label="Profile settings"]');
++for (const [key, value] of Object.entries(arguments[0])) form.elements[key].value = value;
++form.requestSubmit();
++""", {"name": name, "executable": str(executable), "args": json.dumps(args), "directory": "src"})
++        if override is not None:
++            click(driver, "//button[not(@disabled)][normalize-space(.)='Add environment override']")
++            driver.script("""
++const form = document.querySelector('[aria-label="Run saved profile"]');
++form.querySelector('input[name^="key-"]').value = 'DEVDECK_TASK_015_VALUE';
++form.querySelector('input[type=password]').value = arguments[0];
++""", override)
++        click(driver, "//button[not(@disabled)][normalize-space(.)='Run profile']")
++
++        def session():
++            for entry in driver.api("list"):
++                if entry["name"] == name:
++                    units.add(f"devdeck-{UUID(entry['id'])}.scope")
++                    return entry
++            return None
++
++        return native.until(session, f"Profile {name} did not launch")
++
++    args = ["with space", "\"quoted\"", "", "สวัสดี", "$HOME ${HOME}"]
++    first = start("Build probe", args, "synthetic override")
++    expected = ("BUILD_VISIBLE\r\n" + "".join(f"<{arg}>\r\n" for arg in args)
++                + f"OVERRIDE=<synthetic override>\r\n{work}\r\n").encode()
++    native.read_until(driver, first, lambda data: expected in data)
++    native.until(lambda: driver.script("""
++const pane = document.querySelector('[aria-label="Terminal pane 1"]');
++return pane?.querySelector('.status')?.textContent.trim() === 'running' &&
++    [...pane.querySelectorAll('.xterm-rows > div')].some(row => row.textContent.includes('BUILD_VISIBLE'));
++"""), "Build output did not appear while the profile was running")
++    (work / "release").touch()
++    native.until(lambda: driver.script("""
++return document.querySelector('[aria-label="Terminal pane 1"]')?.textContent.includes('Exit code 23');
++"""), "The terminal did not display exit code 23")
++
++    click(driver, PROJECTS)
++    second = start("Cancel probe", ["cancel"])
++    child = int(native.read_until(driver, second, lambda data: re.search(rb"CHILD=(\d+)\r\n", data))[1])
++    owned = [(child, native.process_info(child)[1])]
++    unit = f"devdeck-{second['id']}.scope"
++    cgroup = Path(f"/proc/{child}/cgroup").read_text()
++    native.require(cgroup.rstrip().endswith("/" + unit), "Descendant was outside the run scope")
++    click(driver, "//section[@aria-label='Terminal pane 1']//button[@aria-label='Cancel run']")
++    began = time.monotonic()
++    click(driver, "//dialog//button[normalize-space(.)='Cancel run']")
++    native.until(lambda: not native.process_left(owned) and unit not in native.scopes(),
++                 "A run descendant or scope survived cancellation", timeout=5)
++    native.require(time.monotonic() - began < 5, "Cancellation exceeded the shutdown bound")
++    native.until(lambda: any(s["id"] == second["id"] and s["state"] == "terminated" for s in driver.api("list")),
++                 "Cancellation was not reported")
++
++    click(driver, PROJECTS)
++    text_program = project / "no shebang=ü"
++    text_program.write_text("printf 'UNEXPECTED SHELL\\n' > shell-ran\n")
++    text_program.chmod(0o700)
++    invalid = start("Exec format probe", [], "synthetic override", text_program)
++    native.read_until(driver, invalid, lambda data: b"Exec format error" in data)
++    native.until(lambda: any(s["id"] == invalid["id"] and s["exitCode"] == 126
++                             for s in driver.api("list")), "Exec format failure did not report exit code 126")
++    native.require(not (work / "shell-ran").exists(), "An executable text file ran through a shell")
++
++    display.close(window)
++    exit_path = directory / "app.exit"
++    native.until(exit_path.is_file, "App did not shut down")
++    native.require(exit_path.read_text().split()[0] == "0", "App exited with a shutdown error")
++    native.require("synthetic override" not in (directory / "app.log").read_text(),
++                   "DevDeck logged an override value")
++
++
++def main():
++    for tool in ("cargo", "node", "npm", "tauri-driver", "WebKitWebDriver", "systemctl", "xprop"):
++        native.require(which(tool), f"Missing native prerequisite: {tool}")
++    display = native.XWindow()
++    native.scopes()
++    subprocess.run(["npm", "run", "build"], cwd=native.DESKTOP, check=True)
++    target = json.loads(native.command("cargo", "metadata", "--offline", "--locked", "--no-deps",
++                                       "--format-version", "1"))
++    build_root = Path(target["target_directory"])
++    build_root.mkdir(parents=True, exist_ok=True)
++    with native.scratch_directory(dir=build_root) as directory:
++        binary, title = native.build_native(directory, offline=True)
++        native.run_native(binary, display, title, deadline_case=False, exercise=exercise)
++    print("TASK-015 NATIVE PASS")
++
++
++if __name__ == "__main__":
++    def interrupted(_signal, _frame):
++        raise RuntimeError("Native scenario interrupted")
++
++    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
++    signal.signal(signal.SIGTERM, interrupted)
++    signal.signal(signal.SIGINT, interrupted)
++    try:
++        main()
++    except Exception as error:
++        sys.exit(f"TASK-015 NATIVE FAIL: {error}")
