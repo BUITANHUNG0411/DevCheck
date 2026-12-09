@@ -166,3 +166,28 @@ export const focusApi = {
   history: (before: string | null) => invoke<FocusRecord[]>('focus_history', { before }),
   statistics: () => invoke<FocusTotal[]>('focus_statistics'),
 };
+
+export interface HeadlessApproval {
+  token: string;
+  project: string;
+  path: string;
+  provider: AiProvider;
+  base: string;
+  upstreams: string[];
+}
+
+export interface HeadlessAttempt {
+  id: string;
+  provider: AiProvider;
+  base: string;
+  state: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+    | 'denied' | 'invalidStream' | 'unavailable' | 'timedOut';
+}
+
+export const headlessApi = {
+  prepare: (project: string, provider: AiProvider) =>
+    invoke<HeadlessApproval>('headless_prepare', { project, provider }),
+  approve: (token: string, prompt: string) => invoke<string>('headless_approve', { token, prompt }),
+  cancel: (handle: string) => invoke<void>('headless_cancel', { handle }),
+  attempts: (project: string) => invoke<HeadlessAttempt[]>('headless_attempts', { project }),
+};

@@ -1,6 +1,7 @@
 pub mod ai_cli;
 pub mod focus;
 pub mod git;
+pub mod headless;
 pub mod media;
 pub mod profiles;
 pub mod projects;
@@ -44,6 +45,7 @@ pub struct App {
     /// `None` for an App assembled without a media monitor (tests).
     media: Option<media::Monitor>,
     focus: Option<focus::Handle>,
+    headless: headless::Runner,
 }
 
 /// Launch admission. `pending` counts launch tasks that have not resolved yet;
@@ -92,9 +94,12 @@ impl App {
         let store = Store::open(&data.join("devdeck.sqlite")).await?;
         let (engine, changes) = Engine::new(store.recover().await?);
         store.recover_focus().await?;
+        store.recover_headless().await?;
         let focus = focus::Handle::spawn(store.clone(), ownership.try_clone()?);
+        let headless = headless::Runner::owned(ownership.try_clone()?);
         let mut app = Self::assemble(store, Arc::new(engine), changes, ownership);
         app.focus = Some(focus);
+        app.headless = headless;
         app.media = Some(media);
         Ok(app)
     }
@@ -130,6 +135,7 @@ impl App {
             admission,
             media: None,
             focus: None,
+            headless: headless::Runner::default(),
         }
     }
 
@@ -148,6 +154,10 @@ impl App {
     /// [`App::shutdown`] to stop running terminals.
     pub async fn close(mut self) -> Result<()> {
         self.close_admission();
+        let headless = self
+            .headless
+            .shutdown(Instant::now() + SHUTDOWN_TIMEOUT)
+            .await;
         let focus = match self.focus.take() {
             Some(focus) => focus.close().await,
             None => Ok(()),
@@ -160,12 +170,14 @@ impl App {
             .and_then(|lease| {
                 // Both writers have drained. Unlock explicitly because a concurrent
                 // fork can still hold the file description until it execs.
-                if let Some(lease) = lease {
+                if let Some(lease) = lease
+                    && headless.is_ok()
+                {
                     lease.unlock().context("Release DevDeck data directory")?;
                 }
                 Ok(())
             });
-        focus.and(persistence)
+        headless.and(focus).and(persistence)
     }
 
     fn close_admission(&self) {
@@ -228,8 +240,12 @@ impl App {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.shutdown_before(Instant::now() + SHUTDOWN_TIMEOUT)
-            .await
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let (headless, terminal) = tokio::join!(
+            self.headless.shutdown(deadline),
+            self.shutdown_before(deadline)
+        );
+        headless.and(terminal)
     }
 
     async fn shutdown_before(&self, deadline: Instant) -> Result<()> {

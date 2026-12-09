@@ -2,6 +2,7 @@ use devdeck_core::{
     App,
     ai_cli::{AiCli, AiProvider},
     focus::{FocusAction, FocusRecord, FocusStatus, FocusTotal},
+    headless::{Approval, Attempt},
     profiles::RunProfile,
 };
 use devdeck_terminal::{Launch, Session};
@@ -167,6 +168,46 @@ async fn ai_cli_launch(
     let core = core.read().await;
     active_core(&core)?
         .launch_ai_cli(&project, provider)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_prepare(
+    core: State<'_, Core>,
+    project: String,
+    provider: AiProvider,
+) -> CommandResult<Approval> {
+    active_core(&*core.read().await)?
+        .prepare_headless(&project, provider)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_approve(
+    core: State<'_, Core>,
+    token: String,
+    prompt: String,
+) -> CommandResult<String> {
+    active_core(&*core.read().await)?
+        .approve_headless(&token, prompt)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_cancel(core: State<'_, Core>, handle: String) -> CommandResult<()> {
+    active_core(&*core.read().await)?
+        .cancel_headless(&handle)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_attempts(core: State<'_, Core>, project: String) -> CommandResult<Vec<Attempt>> {
+    active_core(&*core.read().await)?
+        .headless_attempts(&project)
         .await
         .map_err(readable)
 }
@@ -339,6 +380,10 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         project_launch,
         ai_cli_discover,
         ai_cli_launch,
+        headless_prepare,
+        headless_approve,
+        headless_cancel,
+        headless_attempts,
         run_profile_list,
         run_profile_save,
         run_profile_delete,

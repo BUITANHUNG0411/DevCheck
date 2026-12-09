@@ -678,9 +678,11 @@ dependencies = [
  "devdeck-persistence",
  "devdeck-terminal",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
  "zbus",
 ]
 

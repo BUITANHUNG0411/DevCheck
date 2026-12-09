@@ -18,8 +18,10 @@ pub struct ProjectRecord {
 }
 
 mod focus;
+mod headless;
 mod profiles;
 pub use focus::{FocusRecord, FocusSegment, FocusTotal};
+pub use headless::HeadlessAttempt;
 pub use profiles::RunProfileRecord;
 
 impl Store {

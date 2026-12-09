@@ -96,7 +96,7 @@ impl App {
     }
 }
 
-fn git_command(directory: &Path) -> Command {
+pub(crate) fn git_command(directory: &Path) -> Command {
     let mut command = Command::new(GIT);
     command
         .current_dir(directory)

@@ -9,9 +9,9 @@ anyhow.workspace = true
 devdeck-persistence = { path = "../persistence" }
 devdeck-terminal = { path = "../terminal-engine" }
 serde.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
+serde_json.workspace = true
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 tracing.workspace = true
 zbus = "6"
-
-[dev-dependencies]
-tempfile = "3"

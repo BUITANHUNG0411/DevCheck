@@ -417,3 +417,34 @@ fn ai_cli_ipc_limits_launch_to_known_providers_and_the_main_window() {
     assert!(error.contains("Invalid project ID"), "{error}");
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
 }
+
+#[test]
+fn headless_ipc_requires_local_window_and_prepared_approval() {
+    let database = Database::new();
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    let approval = r#"{"token":"00000000-0000-4000-8000-000000000000","prompt":"Synthetic"}"#;
+    for (command, body) in [
+        ("headless_prepare", r#"{"project":"1","provider":"codex"}"#),
+        ("headless_approve", approval),
+        ("headless_cancel", r#"{"handle":"1"}"#),
+        ("headless_attempts", r#"{"project":"1"}"#),
+    ] {
+        let denied = invoke(&other, command, body).unwrap_err();
+        assert!(denied.contains("not allowed"), "{denied}");
+    }
+    let unprepared = invoke(&main, "headless_approve", approval).unwrap_err();
+    assert!(
+        unprepared.contains("Prepare a headless snapshot first"),
+        "{unprepared}"
+    );
+    let malformed = invoke(
+        &main,
+        "headless_prepare",
+        r#"{"project":"../escape","provider":"codex"}"#,
+    )
+    .unwrap_err();
+    assert!(malformed.contains("Invalid project ID"), "{malformed}");
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}

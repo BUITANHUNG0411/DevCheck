@@ -38,13 +38,13 @@ pub struct AiCli {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
-enum Installation {
+pub(crate) enum Installation {
     Available { executable: PathBuf },
     Unavailable,
     Incompatible,
 }
 
-struct SearchPath {
+pub(crate) struct SearchPath {
     directories: Vec<PathBuf>,
     path_warning: Option<&'static str>,
 }
@@ -70,11 +70,11 @@ impl SearchPath {
         }
     }
 
-    fn from_environment() -> Self {
+    pub(crate) fn from_environment() -> Self {
         Self::new(env::var_os("PATH"), env::var_os("HOME").map(PathBuf::from))
     }
 
-    fn find(&self, provider: AiProvider) -> Installation {
+    pub(crate) fn find(&self, provider: AiProvider) -> Installation {
         let mut status = Installation::Unavailable;
         for directory in &self.directories {
             let candidate = directory.join(provider.executable());

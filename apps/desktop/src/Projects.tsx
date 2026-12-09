@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { aiCliApi, desktop, errorMessage, projectApi, type AiCli, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
 
 import { RunProfiles } from './RunProfiles';
+import { HeadlessRuns } from './HeadlessRuns';
 
 type Discovery = Awaited<ReturnType<typeof projectApi.discover>>;
 
@@ -67,6 +68,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
+  const [headlessProjectId, setHeadlessProjectId] = useState('');
   const [profileProjectId, setProfileProjectId] = useState('');
   const [ai, setAi] = useState<{ project: string; tools: AiCli[] } | null>(null);
   const [busy, setBusy] = useState(desktop);
@@ -113,6 +115,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
   </div>;
 
   const profileProject = projects?.find(project => project.id === profileProjectId && project.available);
+  const headlessProject = projects?.find(project => project.id === headlessProjectId);
   const aiProject = projects?.find(project => project.id === ai?.project && project.available);
   const registered = new Set(projects?.map(project => project.path));
   return <div className="project-workspace">
@@ -149,6 +152,9 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
           {project.available && <button type="button" disabled={busy}
             aria-label={`Run profiles for ${project.path}`} aria-pressed={profileProjectId === project.id}
             onClick={() => setProfileProjectId(project.id)}>Run profiles</button>}
+          <button type="button" disabled={busy}
+            aria-label={`Headless runs for ${project.path}`} aria-pressed={headlessProjectId === project.id}
+            onClick={() => setHeadlessProjectId(project.id)}>Headless runs</button>
           {project.available && <button type="button" disabled={busy}
             aria-label={`AI CLIs for ${project.path}`} aria-pressed={aiProject?.id === project.id}
             onClick={() => void run(async () => {
@@ -182,6 +188,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
         </li>)}
       </ul>
     </section>}
+    {headlessProject && <HeadlessRuns key={headlessProject.id} project={headlessProject} />}
     {profileProject && <RunProfiles key={profileProject.id} project={profileProject} onLaunch={onLaunch} />}
     <section className="panel project-panel" aria-labelledby="project-register-heading">
       <h2 id="project-register-heading">Register a directory</h2>

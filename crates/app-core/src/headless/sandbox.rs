@@ -1,0 +1,259 @@
+use super::{AiProvider, Outcome, stream};
+use anyhow::{Context, Result, ensure};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, Command},
+    sync::watch,
+    time::timeout,
+};
+
+const PYTHON: &str = "/usr/bin/python3";
+const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const RUN_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+
+pub(super) struct Provider {
+    pub program: String,
+    pub args: Vec<String>,
+    pub upstreams: &'static [&'static str],
+}
+
+pub(super) fn prepare_root(root: &Path) -> Result<()> {
+    for directory in [
+        "audit",
+        "usr",
+        "dev",
+        "etc",
+        "broker",
+        "provider",
+        "source",
+        "workspace",
+    ] {
+        std::fs::create_dir(root.join(directory))?;
+    }
+    std::fs::write(root.join("provider/audit.py"), include_str!("audit.py"))?;
+    std::fs::write(root.join("provider/proxy.py"), include_str!("proxy.py"))?;
+    for device in ["null", "random", "urandom"] {
+        std::fs::File::create(root.join("dev").join(device))?;
+    }
+    std::os::unix::fs::symlink("workspace/tmp", root.join("tmp"))?;
+    std::fs::write(
+        root.join("etc/passwd"),
+        "root:x:0:0:DevDeck sandbox:/workspace/home:/bin/sh\n",
+    )?;
+    for link in ["bin", "sbin", "lib", "lib64"] {
+        std::os::unix::fs::symlink(format!("usr/{link}"), root.join(link))?;
+    }
+    if let Some(bundle) = [
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+    ]
+    .into_iter()
+    .find(|bundle| Path::new(bundle).is_file())
+    {
+        std::fs::copy(bundle, root.join("etc/ca-bundle.crt"))?;
+    }
+    Ok(())
+}
+
+fn command(executable: &str) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn stop(child: &mut Child, namespace: bool) -> Result<bool> {
+    drop(child.stdin.take());
+    let grace = if namespace {
+        STOP_TIMEOUT
+    } else {
+        Duration::from_millis(500)
+    };
+    if let Ok(exit) = timeout(grace, child.wait()).await {
+        return Ok(exit?.success());
+    }
+    if namespace {
+        let pid = child.id().context("Missing headless wrapper PID")?;
+        let forced = timeout(
+            Duration::from_secs(1),
+            command(PYTHON)
+                .args(["-I", "-c", include_str!("force.py")])
+                .args([pid.to_string(), std::process::id().to_string()])
+                .status(),
+        )
+        .await;
+        // Even if the helper raced a natural exit, waiting successfully on the
+        // wrapper confirms that it reaped its namespace init.
+        let exit = timeout(Duration::from_secs(1), child.wait())
+            .await
+            .context("Headless namespace exit could not be confirmed")??;
+        ensure!(
+            forced.is_ok_and(|result| result.is_ok_and(|status| status.success()))
+                || exit.code().is_some(),
+            "Headless namespace exit could not be confirmed"
+        );
+    } else {
+        child.kill().await?;
+    }
+    Ok(false)
+}
+
+fn proxy(root: &Path, provider: &Provider) -> Result<Option<Child>> {
+    if provider.upstreams.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        command(PYTHON)
+            .args(["-I", "../provider/proxy.py"])
+            .current_dir(root.join("broker"))
+            .arg("proxy")
+            .args(provider.upstreams)
+            .spawn()?,
+    ))
+}
+
+fn launch(root: &Path, provider: &Provider, host_net: &Path) -> Result<Child> {
+    Ok(command("/usr/bin/unshare")
+        .env("DEVDECK_HOST_NET", host_net)
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+            "--pid",
+            "--net",
+            "--ipc",
+            "--fork",
+            "--kill-child=SIGKILL",
+            "--",
+            PYTHON,
+            "-I",
+            "-c",
+            include_str!("sandbox.py"),
+        ])
+        .arg(root)
+        .arg(if provider.upstreams.is_empty() {
+            "offline"
+        } else {
+            "proxy"
+        })
+        .arg(&provider.program)
+        .args(&provider.args)
+        .spawn()?)
+}
+
+async fn send_frame(input: &mut (impl AsyncWriteExt + Unpin), frame: &[u8]) -> Result<()> {
+    input.write_u32(frame.len().try_into()?).await?;
+    input.write_all(frame).await?;
+    Ok(())
+}
+
+pub(super) async fn run(
+    root: &Path,
+    kind: AiProvider,
+    provider: &Provider,
+    secret: &str,
+    prompt: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<Outcome> {
+    let mut broker = None;
+    let mut namespace = None;
+    let setup = async {
+        broker = proxy(root, provider)?;
+        if let Some(child) = &mut broker {
+            ensure!(
+                stream::marker(child.stdout.as_mut().context("Proxy status pipe")?).await,
+                "Provider proxy failed to start"
+            );
+        }
+        let host_net = tokio::fs::read_link("/proc/self/ns/net").await?;
+        namespace = Some(launch(root, provider, &host_net)?);
+        let child = namespace.as_mut().context("Missing sandbox")?;
+        ensure!(
+            stream::marker(child.stdout.as_mut().context("Sandbox status pipe")?).await,
+            "Headless containment unavailable"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let setup = tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err(Outcome::Cancelled),
+        result = timeout(SETUP_TIMEOUT, setup) => match result {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Outcome::Unavailable),
+        },
+    };
+    let outcome = match setup {
+        Ok(()) => {
+            let child = namespace.as_mut().context("Missing sandbox")?;
+            let output = child.stdout.as_mut().context("Provider output pipe")?;
+            let input = child.stdin.as_mut().context("Provider input pipe")?;
+            let read = async {
+                if send_frame(input, secret.as_bytes()).await.is_err()
+                    || send_frame(input, prompt.as_bytes()).await.is_err()
+                {
+                    return Outcome::Failed;
+                }
+                stream::read(output, kind).await
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|cancelled| *cancelled) => Outcome::Cancelled,
+                result = timeout(RUN_TIMEOUT, read) => result.unwrap_or(Outcome::TimedOut),
+            }
+        }
+        Err(outcome) => outcome,
+    };
+    // Retain ownership through setup timeout/cancellation, stream EOF and
+    // namespace shutdown. Inspect trusted policy marks only after both writers stop.
+    let exit = if let Some(child) = &mut namespace {
+        let natural_exit = if outcome == Outcome::Succeeded {
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|cancelled| *cancelled) => None,
+                exit = timeout(STOP_TIMEOUT, child.wait()) => exit.ok(),
+            }
+        } else {
+            None
+        };
+        match natural_exit {
+            Some(result) => result.map(|status| status.success()).map_err(Into::into),
+            None => stop(child, true).await,
+        }
+    } else {
+        Ok(false)
+    };
+    let broker_exit = if let Some(child) = &mut broker {
+        stop(child, false).await?
+    } else {
+        true
+    };
+    let exit = exit?;
+    if *cancel.borrow() {
+        return Ok(Outcome::Cancelled);
+    }
+    for path in ["provider/denied", "broker/denied"] {
+        match tokio::fs::read(root.join(path)).await {
+            Ok(mark) if mark == b"1" => return Ok(Outcome::Denied),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Read sandbox policy outcome"),
+        }
+    }
+    Ok(
+        if (!exit || !broker_exit) && outcome == Outcome::Succeeded {
+            Outcome::Failed
+        } else {
+            outcome
+        },
+    )
+}
