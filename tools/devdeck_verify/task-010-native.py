@@ -472,22 +472,39 @@ def available_ports():
         return outer.getsockname()[1], inner.getsockname()[1]
 
 
+def report_cleanup(failures):
+    """Print every failed cleanup step once, in order, as one summary (BL-024)."""
+    if failures:
+        lines = [f"Native cleanup: {len(failures)} step(s) failed"]
+        lines += [f"  {label}: {error}" for label, error, _ in failures]
+        print("\n".join(lines), file=sys.stderr)
+
+
 @contextmanager
 def cleanup_steps():
-    errors = []
+    """Run cleanup steps, collecting every failure instead of stopping at the first.
+
+    A scenario failure raised inside the block is never replaced: the cleanup summary is
+    printed and the original exception propagates. Without a scenario failure, the block
+    raises one RuntimeError that names every fatal step."""
+    failures = []
 
     def attempt(label, operation, *, fatal=True):
         try:
             return operation()
         except Exception as error:
-            print(f"Native cleanup ({label}): {error}", file=sys.stderr)
-            if fatal:
-                errors.append(label)
+            failures.append((label, error, fatal))
             return None
 
-    yield attempt
-    if errors:
-        raise RuntimeError(f"Native cleanup failed: {', '.join(errors)}")
+    try:
+        yield attempt
+    except BaseException:
+        report_cleanup(failures)
+        raise
+    report_cleanup(failures)
+    fatal = [label for label, _, is_fatal in failures if is_fatal]
+    if fatal:
+        raise RuntimeError(f"Native cleanup failed: {', '.join(fatal)}")
 
 
 @contextmanager

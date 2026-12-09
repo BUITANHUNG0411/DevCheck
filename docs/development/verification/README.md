@@ -28,6 +28,9 @@ The shared build is created per run (see below). Offline unit tests:
 Only `all` writes `docs/development/verification/TASK-024-results.md`. The supervisor
 runs `all`; a single sub-command is for debugging and writes no results file.
 
+A child verifier that exceeds its timeout gets SIGTERM and a 30 s grace period to run its own
+cleanup, then SIGKILL (`stop_child_group` in `task-024-native.py`).
+
 Exit status is 0 only when every record is PASS. Any FAIL, BLOCKED or NOT RUN record
 exits 1, so a partial run never reads as a pass.
 
@@ -56,12 +59,12 @@ The `shutdown` sub-command proves the reuse. Its log records one `cargo build` o
 
 | Sub-command | Items | Method |
 | --- | --- | --- |
-| `journeys` | A1 (R2 to R8) | Empty states on a fresh profile; shell pages and theme switch; Focus start/pause/resume/finish/discard; now-playing state; directory-unavailable error state; terminal workspace (two panes, keyboard pane selection, split resize, search, pane close keeps session); AI CLI discovery of a synthetic codex; a headless run through the UI (prepare, approve, review, apply, nothing committed); a non-executable codex (incompatible state) in its own session. Also runs the existing verifiers `task-010`, `task-012`, `task-013`, `task-014`, `task-015`, `task-018`, `task-020`, `task-021`. |
+| `journeys` | A1 (R2 to R8) | Empty states on a fresh profile; shell pages and theme switch; Focus start/pause/resume/finish/discard; now-playing state; directory-unavailable error state; terminal workspace (two panes, keyboard pane selection, split resize, search, pane close keeps session, the Paste into terminal control, and reduced motion stopping the xterm cursor blink); AI CLI discovery of a synthetic codex; a headless run through the UI (prepare, approve, review, apply, nothing committed); a non-executable codex (incompatible state) in its own session. Also runs the existing verifiers `task-010`, `task-012`, `task-013`, `task-014`, `task-015`, `task-018`, `task-020`, `task-021`. |
 | `load` | A2 | Eight live terminals; two concurrent synthetic workers with a third queued; 20 create/stop cycles; then no leftover managed process or devdeck scope. |
 | `shutdown` | A3 | Runs `task-010-native.py` (live terminal and pending SQLite write under five seconds). Then closes with two live workers and two terminals, measures the close, checks no worker process survives, reopens and checks run states and the registered project. |
 | `a11y` | A4 | Keyboard only: skip link, tab order, visible focus on each stop, Enter activation, dialog trap and focus return, live regions. Then WCAG 1.4.3, 1.4.11 and 4.1.2 computed per theme (Dark, Light, System) on Overview and Settings. |
 | `trust` | A5 | `cargo test -p devdeck-desktop` (IPC main-window and validation tests), a native non-main-window denial, and a scan of DevDeck's own locations for synthetic markers (terminal marker, credential marker, prompt marker). |
-| `recovery` | A6 | Starts a terminal (with a file counter), a Focus timer and a synthetic worker, SIGKILLs the app, restarts it, and checks: terminal not running, probe and worker not repeated, worker interrupted with no process left, Focus timer interrupted. |
+| `recovery` | A6 | Starts a terminal (with a file counter), a Focus timer, a synthetic standalone worker and a synthetic scheduled task run, SIGKILLs the app, restarts it, and checks: terminal not running, probe and worker not repeated, worker interrupted with no process left, scheduled attempt interrupted once and not replayed, Focus timer interrupted. |
 
 Synthetic workers run through a fake `codex` placed first on the app's PATH with
 `OPENAI_API_KEY` set to a synthetic marker. The app's PATH holds only the synthetic

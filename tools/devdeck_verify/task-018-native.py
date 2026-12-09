@@ -24,6 +24,37 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
+# Raw-mode prompt fixture (BL-049). It asks xterm for its Primary Device Attributes reply, so
+# xterm writes a protocol reply (an ESC sequence) into stdin. The fixture separates those
+# replies from the user's keystrokes: only bytes up to the user's Enter (CR) are the answer.
+PROMPT_FIXTURE = r'''
+import os
+import re
+import sys
+import termios
+import tty
+
+PROTOCOL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+fd = sys.stdin.fileno()
+saved = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    os.write(1, b"\x1b[c\x1b[6n")  # Primary Device Attributes and cursor-position requests; xterm answers on stdin.
+    os.write(1, b"Native permission prompt: allow action?\r\n")
+    data = b""
+    while b"\r" not in PROTOCOL.sub(b"", data):
+        chunk = os.read(fd, 64)
+        if not chunk:
+            sys.exit(42)
+        data += chunk
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+answer = PROTOCOL.sub(b"", data).split(b"\r", 1)[0].decode("utf-8", "replace")
+os.write(1, f"PROTOCOL_BYTES=<{len(data) - len(PROTOCOL.sub(b'', data))}>\r\n".encode())
+os.write(1, f"ANSWER=<{answer}> ENV=<{os.environ.get('DEVDECK_TASK_018_FIXTURE', '')}>\r\n".encode())
+'''
+
+
 def exercise(driver, directory, units, binary, display, title, *, deadline_case):
     project = (directory / "project with spaces").resolve()
     project.mkdir()
@@ -34,15 +65,14 @@ def exercise(driver, directory, units, binary, display, title, *, deadline_case)
 printf 'Authentication required: sign in with Antigravity\n'
 exit 41
 """)
+    executable(bin_dir / "native-prompt.py", PROMPT_FIXTURE)
     executable(bin_dir / "codex", """#!/bin/sh
 [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] || exit 125
 pwd -P
 trap '' HUP
 /usr/bin/setsid /usr/bin/sleep 60 &
 printf 'SCOPE_DESCENDANT=%s\n' "$!"
-printf 'Native permission prompt: allow action?\n'
-IFS= read -r reply || exit 42
-printf 'ANSWER=<%s> ENV=<%s>\n' "$reply" "$DEVDECK_TASK_018_FIXTURE"
+python3 -I "$(dirname "$0")/native-prompt.py" || exit 42
 wait
 """)
     launcher = directory / "fixture-launcher"

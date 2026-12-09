@@ -47,10 +47,15 @@ def run(command: list[str], cwd: Path) -> None:
     subprocess.run(command, cwd=cwd, check=True)
 
 
+def pass_line() -> str:
+    # This verifier does not run the frontend suite: its host copy has no node_modules.
+    # The runner's standard frontend gate runs `npm run build` and Playwright with the
+    # runner's offline dependencies. The live WebView scenario is task-010-native.sh.
+    return ("TASK-010 PASS (frontend build and Playwright tests not run here; "
+            "covered by the runner frontend gate)")
+
+
 if __name__ == "__main__":
     verify_source_contract()
     run(["cargo", "test", "--offline", "--locked", "-p", "devdeck-desktop"], ROOT)
-    # The runner's standard frontend gate already runs `npm run build` and `npm test`
-    # (with its own offline node_modules); this checker has none in its host copy.
-    # The live WebView scenario is tools/devdeck_verify/task-010-native.sh (host only).
-    print("TASK-010 PASS")
+    print(pass_line())

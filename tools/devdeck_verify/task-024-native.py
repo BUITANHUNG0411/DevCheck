@@ -128,6 +128,17 @@ def now_playing_state(card_text, title=""):
     return title.strip() or None
 
 
+def now_playing_resolved(card_text, title, has_error):
+    """The resolved now-playing state of the card. An error label fails the check (BL-073),
+    and so does a card that is still loading or resolves to nothing."""
+    if has_error:
+        raise RuntimeError(f"Now playing card shows an error state: {card_text[:120]!r}")
+    resolved = now_playing_state(card_text, title)
+    if not resolved or resolved == "Error":
+        raise RuntimeError(f"Now playing card showed no resolved state: {card_text[:120]!r}")
+    return resolved
+
+
 def loading_text(text):
     """True for a shipped loading message such as 'Loading focus timer…'."""
     return bool(re.fullmatch(r"Loading .+…", text.strip()))
@@ -222,17 +233,41 @@ def render_results(records, day):
 
 # Host runners.
 
-def run_child(argv, *, cwd, timeout):
-    """Run a child verifier in its own process group. On timeout the whole group is killed and
-    a failing summary is returned, so one stuck child becomes a FAIL record instead of aborting the run."""
+TERM_GRACE = 30  # Seconds a timed-out child gets to run its own cleanup after SIGTERM.
+
+
+def stop_child_group(process, grace):
+    """Stop a child's process group: SIGTERM first so its cleanup runs (tauri-driver, the app
+    and devdeck-*.scope units), then SIGKILL once the grace period has passed.
+    Returns (out, err, killed) where killed says whether SIGKILL was needed."""
+    def signal_group(sig):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    signal_group(signal.SIGTERM)
+    try:
+        out, err = process.communicate(timeout=grace)
+        return out, err, False
+    except subprocess.TimeoutExpired:
+        signal_group(signal.SIGKILL)
+        out, err = process.communicate()
+        return out, err, True
+
+
+def run_child(argv, *, cwd, timeout, grace=TERM_GRACE):
+    """Run a child verifier in its own process group. On timeout the group gets SIGTERM, then
+    SIGKILL after `grace` seconds, and a failing summary is returned, so one stuck child becomes
+    a FAIL record instead of aborting the run."""
     process = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, start_new_session=True)
     try:
         out, err = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        return False, f"timed out after {timeout} s; child process group killed"
+        _, _, killed = stop_child_group(process, grace)
+        how = f"SIGKILL after {grace} s grace" if killed else f"SIGTERM, exited within {grace} s grace"
+        return False, f"timed out after {timeout} s; child process group stopped ({how})"
     lines = (out + err).strip().splitlines()
     verdicts = [line for line in lines if re.search(r"\b(PASS|FAIL)\b", line)]
     summary = (verdicts or lines or [""])[-1]
@@ -337,11 +372,12 @@ def music_journey(driver, records):
         navigate(driver, "Overview")
         native.until(lambda: driver.script("return !document.querySelector('main')?.innerText.includes('Loading');"),
                      "Now playing stayed in a loading state", timeout=15)
-        card = driver.script("return [...document.querySelectorAll('main [role=status]')].map(e => e.innerText).join('\\n');")
-        title = driver.script("return [...document.querySelectorAll('main [role=status] strong')].map(e => e.textContent).join(' ');")
-        resolved = now_playing_state(card, title)
-        native.require(resolved, f"Now playing card showed no resolved state: {card[:120]!r}")
-        return f"resolved: {resolved}"
+        # Only the Now playing card (not other Overview status regions) and an error label is a FAIL.
+        card_xpath = "document.querySelector(\"main section[aria-labelledby='now-playing']\")"
+        card = driver.script(f"return [...({card_xpath}?.querySelectorAll('[role=status]') ?? [])].map(e => e.innerText).join('\\n');")
+        title = driver.script(f"return [...({card_xpath}?.querySelectorAll('[role=status] strong') ?? [])].map(e => e.textContent).join(' ');")
+        error = driver.script(f"return !!{card_xpath}?.querySelector('.state-label.failed');")
+        return f"resolved: {now_playing_resolved(card, title, error)}"
 
     check(records, "A1", "R6: Now playing resolves to a state", now_playing)
 
@@ -668,6 +704,20 @@ def attempt_states(driver, project_id):
     return {a["id"]: a["state"] for a in ipc(driver, "headless_attempts", {"project": project_id})}
 
 
+def start_scheduled_worker(driver, project_id, slow):
+    """Queue one synthetic scheduled task run (BL-057): a task saved over IPC, then prepared and
+    approved like a standalone run. Returns the task ID."""
+    task_id = ipc(driver, "headless_task_save", {"project": project_id, "task": None,
+                                                 "name": "Recovery scheduled worker", "dependencies": []})
+    approval = ipc(driver, "headless_prepare", {"project": project_id, "provider": "codex", "task": task_id})
+    ipc(driver, "headless_approve", {"token": approval["token"], "prompt": f"{PROMPT_MARKER} SLOW={slow}"})
+    return task_id
+
+
+def scheduled_attempts(driver, project_id, task_id):
+    return [a for a in ipc(driver, "headless_attempts", {"project": project_id}) if a.get("taskId") == task_id]
+
+
 def worker_processes():
     """PIDs of any synthetic worker process still alive (matched by its sandbox argv)."""
     found = []
@@ -735,6 +785,32 @@ def fixture_close(driver, app_pid, display):
     other = native.until(lambda: display.for_pid(app_pid, native.OTHER_TITLE), "Fixture window missing")
     display.close(other)
     native.until(lambda: not display.for_pid(app_pid, native.OTHER_TITLE), "Fixture window did not close")
+
+
+PANE_A_PASTE = ("//section[contains(@class, 'workbench')][.//span[@class='selected-name' and normalize-space(.)='pane-a']]"
+                "//button[@aria-label='Paste into terminal']")
+FOCUS_PANE_JS = r"""
+const pane = [...document.querySelectorAll('section.workbench')]
+    .find(section => section.querySelector('.selected-name')?.textContent.trim() === arguments[0]);
+const textarea = pane?.querySelector('.xterm-helper-textarea');
+if (!textarea) return false;
+textarea.focus();
+return document.activeElement === textarea;
+"""
+PANE_CURSOR_JS = r"""
+const pane = [...document.querySelectorAll('section.workbench')]
+    .find(section => section.querySelector('.selected-name')?.textContent.trim() === arguments[0]);
+if (!pane?.querySelector('.xterm-cursor')) return null;
+return pane.querySelector('.xterm-cursor-blink') ? 'blink' : 'cursor';
+"""
+
+
+def focus_pane_textarea(driver, name):
+    return bool(driver.script(FOCUS_PANE_JS, name))
+
+
+def pane_cursor(driver, name):
+    return driver.script(PANE_CURSOR_JS, name)
 
 
 def workspace_journey(driver, records):
@@ -840,6 +916,36 @@ input.dispatchEvent(new Event('input', {bubbles: true}));
     check(records, "A1", "R3: closing a pane preserves its session", close_pane)
     check(records, "A1", "R3: paste into a live terminal reaches the PTY", paste)
     check(records, "A1", "R3: copy the terminal selection", copy)
+
+    def paste_button():
+        session = native.until(live_pane_a, "pane-a is not running")
+        text = f"TASK024BTN{uuid.uuid4().hex[:12]}"
+        driver.script("window.__origReadText = navigator.clipboard.readText; "
+                      "navigator.clipboard.readText = () => Promise.resolve(arguments[0]);", text)
+        try:
+            click(driver, PANE_A_PASTE)
+            native.read_until(driver, session, lambda data: text.encode() in data)
+        finally:
+            driver.script("navigator.clipboard.readText = window.__origReadText;")
+        native.send(driver, session, "\x15")  # Ctrl+U: clear the echoed line in the shell.
+        return "clipboard text delivered by the 'Paste into terminal' control reached the PTY (echoed)"
+
+    def cursor_blink():
+        # xterm sets cursorBlink when a terminal is created and adds the blink class only while
+        # the terminal is focused, so the check focuses a new pane created under the forced WebView answer.
+        driver.script(MOTION_FORCE, True)
+        try:
+            create("pane-b")
+            native.require(focus_pane_textarea(driver, "pane-b"), "pane-b terminal did not take focus")
+            native.until(lambda: pane_cursor(driver, "pane-b") == "cursor", "pane-b cursor was not drawn")
+            native.require(pane_cursor(driver, "pane-b") == "cursor",
+                           "Reduced motion left the xterm cursor blinking")
+        finally:
+            driver.script(MOTION_RESTORE)
+        return "with reduced motion forced on, a new focused terminal draws a cursor without xterm-cursor-blink"
+
+    check(records, "A1", "R3: 'Paste into terminal' button reaches the PTY", paste_button)
+    check(records, "A1", "R2: reduced motion stops the xterm cursor blink", cursor_blink)
 
 
 def error_state(driver, directory, records):
@@ -1150,6 +1256,9 @@ def recovery(records):
         worker = start_workers(driver, project["id"], 1, slow=120)[0]
         native.until(lambda: attempt_states(driver, project["id"]).get(worker) == "running",
                      "Worker did not start before the kill", timeout=30)
+        scheduled_task = start_scheduled_worker(driver, project["id"], slow=120)
+        native.until(lambda: [a["state"] for a in scheduled_attempts(driver, project["id"], scheduled_task)]
+                     == ["running"], "Scheduled worker did not start before the kill", timeout=30)
         navigate(driver, "Focus")
         click(driver, "//button[normalize-space(.)='Start focus']")
         native.until(lambda: driver.script("return document.body.innerText.includes('Running ·');"),
@@ -1171,7 +1280,8 @@ def recovery(records):
 
         def no_rerun():
             native.require(log.read_text().count("START") == 1, "Probe command executed again after restart")
-            attempts = ipc(driver, "headless_attempts", {"project": project["id"]})
+            # Standalone attempts only: the scheduled run has its own check (BL-057).
+            attempts = [a for a in ipc(driver, "headless_attempts", {"project": project["id"]}) if not a.get("taskId")]
             native.require(len(attempts) == 1, f"Worker attempts after restart: {len(attempts)}")
             return ("probe command ran once and the worker has a single attempt across the kill and restart; "
                     "the sandboxed fake cannot write the host run log, so executions are counted by attempts")
@@ -1185,6 +1295,22 @@ def recovery(records):
             return "headless run marked interrupted; no worker process left"
 
         check(records, "A6", "Headless run interrupted, not running", worker_interrupted, criterion="A6")
+
+        def scheduled_interrupted():
+            attempts = scheduled_attempts(driver, project["id"], scheduled_task)
+            native.require(len(attempts) == 1, f"Scheduled attempts after restart: {len(attempts)}")
+            native.require(attempts[0]["state"] == "interrupted",
+                           f"Scheduled attempt state after restart: {attempts[0]['state']}")
+            tasks = {t["id"]: t["state"] for t in ipc(driver, "headless_tasks", {"project": project["id"]})}
+            native.require(tasks.get(scheduled_task) not in (None, "running", "queued"),
+                           f"Scheduled task state after restart: {tasks.get(scheduled_task)}")
+            wait_no_workers(10)
+            native.require(not worker_processes(), "Scheduled worker process survived the kill")
+            return (f"scheduled attempt interrupted once (task state {tasks[scheduled_task]}); "
+                    "no worker process left and the attempt was not replayed")
+
+        check(records, "A6", "Scheduled worker gone, attempt not replayed", scheduled_interrupted,
+              criterion="A6")
 
         def focus_interrupted():
             navigate(driver, "Focus")

@@ -15,6 +15,25 @@ native = import_module("task-010-native")
 click = import_module("task-012-native").click
 
 PROJECTS = "//nav[@aria-label='Workspace']//button[normalize-space(.)='Projects']"
+TERMINAL = "//nav[@aria-label='Workspace']//button[normalize-space(.)='Terminal']"
+
+
+def terminal_page_shows(driver, session, cwd):
+    """BL-032: the Terminal page selects the project session and renders its output in the WebView,
+    not only over IPC."""
+    click(driver, TERMINAL)
+    native.until(
+        lambda: driver.script("return document.querySelector('.selected-name')?.textContent === arguments[0];",
+                              session["name"]),
+        "Terminal page did not select the project session",
+    )
+    native.until(
+        lambda: driver.script(
+            "return document.querySelector('.terminal-path')?.textContent === arguments[0]"
+            " && (document.querySelector('.terminal-grid')?.innerText || '').includes(arguments[0]);", cwd),
+        "Terminal page did not render the session output (pwd)",
+    )
+    return True
 
 
 def exercise(driver, directory, units, binary, display, main_title, *, deadline_case):
@@ -53,6 +72,7 @@ form.requestSubmit();
     session = native.until(session_running, "Project terminal failed to reach Running")
     native.send(driver, session, "pwd -P\n")
     native.read_until(driver, session, lambda output: str(project.resolve()).encode() + b"\r\n" in output)
+    terminal_page_shows(driver, session, str(project.resolve()))
     click(driver, PROJECTS)
     project.rmdir()
     click(driver, "//button[not(@disabled)][normalize-space(.)='Refresh projects']")
