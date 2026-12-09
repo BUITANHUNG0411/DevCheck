@@ -1,11 +1,68 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { desktop, errorMessage, projectApi, type Project, type Session } from './terminal-api';
+import { desktop, errorMessage, projectApi, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
 
 type Discovery = Awaited<ReturnType<typeof projectApi.discover>>;
+
+const gitMessages = {
+  notRepository: 'No Git working tree is rooted at this directory.',
+  directoryUnavailable: 'Project directory is unavailable.',
+  repositoryChanged: 'Repository changed during inspection.',
+  unstableObservation: 'Could not get a stable Git branch after two attempts.',
+  timedOut: 'Git status timed out.',
+  outputLimit: 'Git status exceeded the output limit.',
+  failed: 'Could not inspect this project with Git.',
+};
+
+const gitChangeNames: Record<string, string> = {
+  A: 'added', M: 'modified', D: 'deleted', R: 'renamed', C: 'copied', T: 'type changed',
+};
+
+function gitChangeLabel(change: GitChange) {
+  if (change.kind === 'untracked') return 'Untracked';
+  if (change.kind === 'conflicted') return 'Conflicted';
+  const [index, worktree] = change.code;
+  return [
+    index !== '.' && `Staged (${gitChangeNames[index] ?? index})`,
+    worktree !== '.' && `Unstaged (${gitChangeNames[worktree] ?? worktree})`,
+  ].filter(Boolean).join(', ');
+}
+
+const pathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function gitPath(bytes: number[]) {
+  try {
+    return JSON.stringify(pathDecoder.decode(Uint8Array.from(bytes)));
+  } catch {
+    return `"${bytes.map(byte => byte >= 32 && byte < 127
+      ? JSON.stringify(String.fromCharCode(byte)).slice(1, -1)
+      : `\\x${byte.toString(16).padStart(2, '0')}`).join('')}"`;
+  }
+}
+
+function ProjectGitStatus({ result }: { result: GitInspection }) {
+  if (result.kind !== 'ready') return <p role="status">{gitMessages[result.kind]}</p>;
+  const { head, upstream, changes } = result.status;
+  const branch = head.kind === 'detached' ? `Detached HEAD at ${head.commit.slice(0, 12)}`
+    : head.kind === 'unborn' ? `${head.branch} (unborn branch)` : head.branch;
+  return <>
+    <p role="status">{branch} · {changes.length ? `${changes.length} changed ${changes.length === 1 ? 'path' : 'paths'}` : 'Clean'}</p>
+    <p>{upstream ? <>Upstream <bdi>{upstream.branch}</bdi> · {
+      upstream.ahead === null || upstream.behind === null ? 'Divergence unavailable'
+        : `Ahead ${upstream.ahead}, behind ${upstream.behind}`}</> : 'No upstream'}</p>
+    {changes.length > 0 && <ul className="project-git-changes" aria-label="Changed files">
+      {changes.map((change, index) => <li key={index}>
+        {gitChangeLabel(change)}{' '}
+        {change.originalPath && <><code><bdi>{gitPath(change.originalPath)}</bdi></code> → </>}
+        <code><bdi>{gitPath(change.path)}</bdi></code>
+      </li>)}
+    </ul>}
+  </>;
+}
 
 export function Projects({ onLaunch }: { onLaunch: (session: Session) => void }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
+  const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
   const [busy, setBusy] = useState(desktop);
   const [error, setError] = useState('');
   const mounted = useRef(false);
@@ -24,6 +81,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
 
   async function refresh() {
     setProjects(null);
+    setGit(null);
     await run(async () => setProjects(await projectApi.list()));
   }
 
@@ -74,8 +132,18 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
                   if (mounted.current) onLaunch(session);
                 })}>Open terminal</button>
             : <span className="state-label unavailable">Directory unavailable</span>}
+          {project.available && <button type="button" disabled={busy} aria-label={`Git status for ${project.path}`}
+            onClick={() => void run(async () => {
+              setGit(null);
+              const result = await projectApi.gitStatus(project.id);
+              if (mounted.current) setGit({ path: project.path, result });
+            })}>Git status</button>}
         </li>)}
       </ul>}
+      {git && <section aria-labelledby="project-git-heading">
+        <h3 id="project-git-heading">Git status for {git.path}</h3>
+        <ProjectGitStatus result={git.result} />
+      </section>}
     </section>
     <section className="panel project-panel" aria-labelledby="project-register-heading">
       <h2 id="project-register-heading">Register a directory</h2>

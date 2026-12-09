@@ -224,7 +224,10 @@ fn native_shutdown_waits_for_a_pending_rename_and_releases_ownership() {
 
 #[test]
 fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
-    use devdeck_core::projects::{Discovery, Project};
+    use devdeck_core::{
+        git::GitInspection,
+        projects::{Discovery, Project},
+    };
 
     let database = Database::new();
     let app = database.host();
@@ -238,6 +241,7 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
         ("project_list", "{}"),
         ("project_register", &path_arg),
         ("project_discover", &root_arg),
+        ("project_git_status", r#"{"id":"1"}"#),
         ("project_launch", r#"{"id":"1"}"#),
     ] {
         let error = invoke(&other, command, args).unwrap_err();
@@ -263,6 +267,14 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
         .deserialize()
         .unwrap();
     assert!(created.available);
+    let id = format!(r#"{{"id":"{}"}}"#, created.id);
+    let error = invoke(&main, "project_git_status", r#"{"id":"../project"}"#).unwrap_err();
+    assert!(error.contains("Invalid project ID"), "{error}");
+    let git: GitInspection = invoke(&main, "project_git_status", &id)
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(git, GitInspection::NotRepository);
     std::fs::remove_dir(&path).unwrap();
     let listed: Vec<Project> = invoke(&main, "project_list", "{}")
         .unwrap()
@@ -272,7 +284,11 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
     assert_eq!(listed[0].id, created.id);
     assert_eq!(listed[0].path, created.path);
     assert!(!listed[0].available);
-    let id = format!(r#"{{"id":"{}"}}"#, created.id);
+    let git: GitInspection = invoke(&main, "project_git_status", &id)
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(git, GitInspection::DirectoryUnavailable);
     let error = invoke(&main, "project_launch", &id).unwrap_err();
     assert!(
         error.contains("Project directory is unavailable"),

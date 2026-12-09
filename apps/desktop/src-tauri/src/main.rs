@@ -72,6 +72,18 @@ async fn project_discover(
 }
 
 #[tauri::command]
+async fn project_git_status(
+    core: State<'_, Core>,
+    id: String,
+) -> CommandResult<devdeck_core::git::GitInspection> {
+    let core = core.read().await;
+    active_core(&core)?
+        .project_git_status(&id)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
 async fn project_launch(core: State<'_, Core>, id: String) -> CommandResult<Session> {
     let core = core.read().await;
     active_core(&core)?
@@ -192,6 +204,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         project_list,
         project_register,
         project_discover,
+        project_git_status,
         project_launch,
     ])
 }

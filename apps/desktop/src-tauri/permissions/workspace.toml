@@ -15,5 +15,6 @@ commands.allow = [
     "project_list",
     "project_register",
     "project_discover",
+    "project_git_status",
     "project_launch",
 ]

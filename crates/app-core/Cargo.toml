@@ -9,7 +9,7 @@ anyhow.workspace = true
 devdeck-persistence = { path = "../persistence" }
 devdeck-terminal = { path = "../terminal-engine" }
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
 tracing.workspace = true
 zbus = "6"
 

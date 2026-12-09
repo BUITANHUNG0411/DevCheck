@@ -673,6 +673,13 @@ test('TASK-013 projects show loading, empty, errors and stale paths and confirm 
               if (args.path !== project.path) throw new Error('Incorrect path');
               state = 'ready';
               return project;
+            case 'project_git_status':
+              if (args.id !== project.id) throw new Error('Incorrect ID');
+              return { kind: 'ready', status: {
+                head: { kind: 'branch', branch: 'main' },
+                upstream: { branch: 'origin/main', ahead: 2, behind: 1 },
+                changes: [{ kind: 'untracked', code: '??', path: [45, 120, 10, 255], originalPath: null }],
+              } };
             case 'project_launch':
               if (args.id !== project.id) throw new Error('Incorrect ID');
               state = 'stale';
@@ -702,6 +709,11 @@ test('TASK-013 projects show loading, empty, errors and stale paths and confirm 
   await expect(confirm).toBeVisible();
   await expect(list.getByText('No registered projects.')).toBeVisible();
   await confirm.click();
+  await list.getByRole('button', { name: 'Git status for /work/example' }).click();
+  const git = list.getByRole('region', { name: 'Git status for /work/example' });
+  await expect(git.getByRole('status')).toHaveText('main · 1 changed path');
+  await expect(git.getByText('Upstream origin/main · Ahead 2, behind 1')).toBeVisible();
+  await expect(git.getByRole('list', { name: 'Changed files' })).toContainText('Untracked "-x\\x0a\\xff"');
   const launch = list.getByRole('button', { name: 'Open terminal for /work/example' });
   await launch.click();
   await expect(list.getByRole('alert')).toHaveText('Project directory is unavailable');

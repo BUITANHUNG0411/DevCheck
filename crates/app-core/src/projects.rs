@@ -74,16 +74,20 @@ impl App {
     }
 
     pub(super) async fn project_directory(&self, id: &str) -> Result<PathBuf> {
+        let project = self.registered_project(id).await?;
+        tokio::task::spawn_blocking(move || revalidate(&project.path))
+            .await
+            .context("Check project directory")?
+    }
+
+    pub(super) async fn registered_project(&self, id: &str) -> Result<ProjectRecord> {
         ensure!(
             !id.is_empty() && id.len() <= 19 && id.bytes().all(|byte| byte.is_ascii_digit()),
             "Invalid project ID"
         );
         let key: i64 = id.parse().context("Invalid project ID")?;
         ensure!(key > 0 && !id.starts_with('0'), "Invalid project ID");
-        let project = self.store.project(key).await?.context("Unknown project")?;
-        tokio::task::spawn_blocking(move || revalidate(&project.path))
-            .await
-            .context("Check project directory")?
+        self.store.project(key).await?.context("Unknown project")
     }
 }
 
@@ -108,7 +112,7 @@ fn canonical_directory(path: &Path) -> Result<String> {
     Ok(path)
 }
 
-fn revalidate(path: &str) -> Result<PathBuf> {
+pub(super) fn revalidate(path: &str) -> Result<PathBuf> {
     let canonical = validate_path(path)
         .and_then(canonical_directory)
         .context("Project directory is unavailable")?;

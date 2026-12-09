@@ -80,9 +80,25 @@ export interface Project {
   available: boolean;
 }
 
+export interface GitChange {
+  kind: 'tracked' | 'conflicted' | 'untracked';
+  code: string;
+  path: number[];
+  originalPath: number[] | null;
+}
+
+export type GitInspection =
+  | { kind: 'notRepository' | 'directoryUnavailable' | 'repositoryChanged' | 'unstableObservation' | 'timedOut' | 'outputLimit' | 'failed' }
+  | { kind: 'ready'; status: {
+      head: { kind: 'branch' | 'unborn'; branch: string } | { kind: 'detached'; commit: string };
+      upstream: { branch: string; ahead: number | null; behind: number | null } | null;
+      changes: GitChange[];
+    } };
+
 export const projectApi = {
   list: () => invoke<Project[]>('project_list'),
   register: (path: string) => invoke<Project>('project_register', { path }),
   discover: (root: string) => invoke<{ paths: string[]; truncated: boolean }>('project_discover', { root }),
+  gitStatus: (id: string) => invoke<GitInspection>('project_git_status', { id }),
   launch: (id: string) => invoke<Session>('project_launch', { id }),
 };

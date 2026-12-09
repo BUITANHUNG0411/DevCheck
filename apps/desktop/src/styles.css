@@ -254,3 +254,4 @@ dialog form { gap: 1rem; }
 .project-actions { justify-content: space-between; }
 .project-paths { padding-inline-start: 0; list-style: none; }
 .project-paths li { padding-block: 6px; overflow-wrap: anywhere; }
+.project-git-changes { max-height: 24rem; overflow: auto; overflow-wrap: anywhere; }
