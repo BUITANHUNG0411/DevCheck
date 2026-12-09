@@ -1,6 +1,6 @@
 # Current decision request — Codex out of credits; loop paused
 
-**Status:** OPEN (2026-12-09). The whole loop is paused: the runner is stopped (stop marker set, unit inactive) and both branches are pushed. The machine stays on. The previous request (TASK-015, decided A) is in this file's Git history.
+**Status:** decided: A (2026-12-09, owner). Codex credits were restored, and a `codex exec` probe answered OK. The loop resumes from TASK-020 under the standing rules. The previous request (TASK-015, decided A) is in this file's Git history.
 
 ## Tóm tắt (tiếng Việt)
 Codex báo **"Your workspace is out of credits"**. Runner chỉ dùng được Codex, nên không task nào chạy tiếp được. TASK-018 đã xong, được review bằng phương án dự phòng (một Opus mới, chỉ đọc) và tích hợp. Còn lại 10 task (TASK-020 đến 029). Tôi đã dừng vòng lặp, không tắt máy; cần owner chọn hướng đi tiếp.
