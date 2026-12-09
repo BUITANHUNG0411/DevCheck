@@ -1,6 +1,6 @@
 [[permission]]
 identifier = "allow-workspace"
-description = "Permit the local workspace to use terminal, project, run profile, focus, and media commands."
+description = "Permit the local workspace to use terminal, project, run profile, AI CLI, focus, and media commands."
 commands.allow = [
     "terminal_list",
     "terminal_create",
@@ -17,6 +17,8 @@ commands.allow = [
     "project_discover",
     "project_git_status",
     "project_launch",
+    "ai_cli_discover",
+    "ai_cli_launch",
     "run_profile_list",
     "run_profile_save",
     "run_profile_delete",

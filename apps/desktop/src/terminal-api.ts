@@ -5,7 +5,7 @@ export type SessionState = 'creating' | 'starting' | 'running' | 'exited' | 'fai
 export interface Session {
   id: string;
   name: string;
-  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent' | 'run'; projectId: string | null; agentId: string | null };
+  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent' | 'run' | 'interactiveAi'; projectId: string | null; agentId: string | null };
   state: SessionState;
   pid: number | null;
   processGroup: number | null;
@@ -102,6 +102,18 @@ export const projectApi = {
   discover: (root: string) => invoke<{ paths: string[]; truncated: boolean }>('project_discover', { root }),
   gitStatus: (id: string) => invoke<GitInspection>('project_git_status', { id }),
   launch: (id: string) => invoke<Session>('project_launch', { id }),
+};
+
+export type AiProvider = 'codex' | 'antigravity';
+
+export type AiCli = { provider: AiProvider; pathWarning?: string } & (
+  | { status: 'available'; executable: string }
+  | { status: 'unavailable' | 'incompatible' }
+);
+
+export const aiCliApi = {
+  discover: () => invoke<AiCli[]>('ai_cli_discover'),
+  launch: (project: string, provider: AiProvider) => invoke<Session>('ai_cli_launch', { project, provider }),
 };
 
 export interface RunProfile {

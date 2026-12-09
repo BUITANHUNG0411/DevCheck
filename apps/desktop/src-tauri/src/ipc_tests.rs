@@ -375,3 +375,45 @@ fn focus_ipc_is_main_only_and_routes_timer_history_and_statistics() {
     assert!(invoke(&main, "focus_statistics", "{}").is_ok());
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
 }
+
+#[test]
+fn ai_cli_ipc_limits_launch_to_known_providers_and_the_main_window() {
+    let database = Database::new();
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    let tools = invoke(&main, "ai_cli_discover", "{}")
+        .unwrap()
+        .deserialize::<Vec<std::collections::BTreeMap<String, String>>>()
+        .unwrap();
+    assert_eq!(tools.len(), 2);
+    for (tool, provider) in tools.iter().zip(["codex", "antigravity"]) {
+        assert_eq!(tool["provider"], provider);
+        assert!(matches!(
+            tool["status"].as_str(),
+            "available" | "incompatible" | "unavailable"
+        ));
+    }
+    for (command, body) in [
+        ("ai_cli_discover", "{}"),
+        ("ai_cli_launch", r#"{"project":"1","provider":"codex"}"#),
+    ] {
+        let error = invoke(&other, command, body).unwrap_err();
+        assert!(error.contains("not allowed"), "{error}");
+    }
+    let invalid = invoke(
+        &main,
+        "ai_cli_launch",
+        r#"{"project":"1","provider":"/bin/sh"}"#,
+    )
+    .unwrap_err();
+    assert!(invalid.contains("unknown variant"), "{invalid}");
+    let error = invoke(
+        &main,
+        "ai_cli_launch",
+        r#"{"project":"../escape","provider":"codex"}"#,
+    )
+    .unwrap_err();
+    assert!(error.contains("Invalid project ID"), "{error}");
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}

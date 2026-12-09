@@ -33,8 +33,8 @@ fn scope_exists(id: &str) -> bool {
 #[tokio::test]
 async fn unavailable_user_manager_refuses_before_launch() {
     let manager = ScopeManager {
-        run: "systemd-run".into(),
         ctl: PathBuf::from("/nonexistent/systemctl"),
+        ..ScopeManager::default()
     };
     let (engine, _) = Engine::with_scope_manager(vec![], manager);
     let session = engine.register("refused", shell()).unwrap();

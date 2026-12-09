@@ -1,5 +1,6 @@
 use devdeck_core::{
     App,
+    ai_cli::{AiCli, AiProvider},
     focus::{FocusAction, FocusRecord, FocusStatus, FocusTotal},
     profiles::RunProfile,
 };
@@ -144,6 +145,28 @@ async fn project_launch(core: State<'_, Core>, id: String) -> CommandResult<Sess
     let core = core.read().await;
     active_core(&core)?
         .launch_project(&id, desktop_shell())
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn ai_cli_discover(core: State<'_, Core>) -> CommandResult<Vec<AiCli>> {
+    let core = core.read().await;
+    active_core(&core)?
+        .discover_ai_clis()
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn ai_cli_launch(
+    core: State<'_, Core>,
+    project: String,
+    provider: AiProvider,
+) -> CommandResult<Session> {
+    let core = core.read().await;
+    active_core(&core)?
+        .launch_ai_cli(&project, provider)
         .await
         .map_err(readable)
 }
@@ -314,6 +337,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         project_discover,
         project_git_status,
         project_launch,
+        ai_cli_discover,
+        ai_cli_launch,
         run_profile_list,
         run_profile_save,
         run_profile_delete,

@@ -326,7 +326,8 @@ function App() {
               const id = paneIds[pane];
               const active = id ? sessionById.get(id) : undefined;
               if (!workspace && !active && listStatus.kind !== 'ready' && listStatus.kind !== 'error') return null;
-              const retryRunCleanup = active?.launch.kind === 'run' && active.scopeCleanupPending;
+              const launchFromProjects = active?.launch.kind === 'run' || active?.launch.kind === 'interactiveAi';
+              const retryCleanup = launchFromProjects && active?.scopeCleanupPending;
               return <section key={pane} aria-label={workspace ? `Terminal pane ${pane + 1}` : undefined}
                 className="workbench" hidden={!workspace && focusedPane !== pane}
                 onFocusCapture={() => { if (workspace) setFocusedPane(pane); }}>
@@ -343,8 +344,8 @@ function App() {
                       {active && <>
                         <button className="icon-button" aria-label="Rename terminal" disabled={busy}
                           onClick={() => startDialog({ kind: 'rename', session: active })}><Pencil size={15} /></button>
-                        {finished(active.state) && !retryRunCleanup
-                          ? active.launch.kind !== 'run' && <button className="icon-button" aria-label="Restart terminal" disabled={busy}
+                        {finished(active.state) && !retryCleanup
+                          ? !launchFromProjects && <button className="icon-button" aria-label="Restart terminal" disabled={busy}
                               onClick={() => {
                                 setFocusedPane(pane);
                                 void perform(async () => showLaunched(pane, await terminalApi.restart(active.id), active.id));

@@ -1,5 +1,6 @@
 use super::{
     Command, Entry, Launch, Operation, RunEnvironment, ScopeManager, SessionKind, SessionState,
+    ShutdownRequest,
 };
 use crate::directory::open_canonical_directory_cstr;
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +9,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ffi::{CString, OsString},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, PipeReader, Read, Write},
     mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
@@ -24,12 +25,13 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-const STOP_BUDGET: Duration = Duration::from_millis(4500);
+pub(super) const STOP_BUDGET: Duration = Duration::from_millis(4500);
 const SIGNAL_GRACE: Duration = Duration::from_millis(800);
 const CTL_LIMIT: Duration = Duration::from_millis(800);
 const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const RUN_EXEC_MODE: &str = "--devdeck-run-exec";
+const AI_EXEC_MODE: &str = "--devdeck-ai-exec";
 const RUN_ENV_PREFIX: &str = "DEVDECK_RUN_ENV_";
 
 const INPUT_LIMIT: usize = 256 * 1024;
@@ -123,7 +125,7 @@ pub(super) fn run(
     environment: RunEnvironment,
     manager: &ScopeManager,
     commands: &Receiver<Command>,
-    shutdown_requested: &OnceLock<Instant>,
+    shutdown_requested: &OnceLock<ShutdownRequest>,
     check_collection: CheckCollection,
 ) -> Cleanup {
     let mut input = PendingInput::default();
@@ -152,9 +154,12 @@ pub(super) fn run(
         }
         Err(error) => error,
     };
-    let deadline = cleanup_requested_at(entry, shutdown_requested, child.activation_ended)
-        .unwrap_or_else(Instant::now)
-        + STOP_BUDGET;
+    let deadline = cleanup_deadline(
+        cleanup_requested_at(entry, shutdown_requested, child.activation_ended)
+            .unwrap_or_else(Instant::now),
+        shutdown_requested,
+        matches!(launch.kind, SessionKind::InteractiveAi),
+    );
     let state = entry.state.lock().unwrap().session.state;
     let next = if state == SessionState::Starting {
         SessionState::Failed
@@ -174,11 +179,15 @@ pub(super) fn run(
         },
     };
     let cleanup = if child.handle.is_some() {
+        // Closing an unreleased launcher's input and collecting it leaves no target
+        // processes. Give systemd time to unload that empty scope without signalling
+        // a unit whose InvocationID we never confirmed.
         reap_scope(
             manager,
             entry,
             deadline,
-            entry.stop_requested.get().is_some(),
+            entry.stop_requested.get().is_some()
+                || matches!(launch.kind, SessionKind::InteractiveAi),
         )
     } else {
         Ok(())
@@ -205,19 +214,19 @@ fn scope_unit(entry: &Entry) -> String {
     format!("devdeck-{}.scope", entry.state.lock().unwrap().session.id)
 }
 
-fn stop_requested_at(entry: &Entry, shutdown: &OnceLock<Instant>) -> Option<Instant> {
+fn stop_requested_at(entry: &Entry, shutdown: &OnceLock<ShutdownRequest>) -> Option<Instant> {
     entry
         .stop_requested
         .get()
         .into_iter()
-        .chain(shutdown.get())
+        .chain(shutdown.get().map(|request| &request.requested_at))
         .min()
         .copied()
 }
 
 fn cleanup_requested_at(
     entry: &Entry,
-    shutdown: &OnceLock<Instant>,
+    shutdown: &OnceLock<ShutdownRequest>,
     activation_ended: Option<Instant>,
 ) -> Option<Instant> {
     // A shell or agent can still enter the scope for the full startup window.
@@ -226,8 +235,24 @@ fn cleanup_requested_at(
         .map(|requested| activation_ended.map_or(requested, |ended| requested.max(ended)))
 }
 
-pub(super) fn retry_scope_cleanup(entry: &Entry, manager: &ScopeManager) -> Result<()> {
-    reap_scope(manager, entry, Instant::now() + STOP_BUDGET, true)
+fn cleanup_deadline(
+    requested: Instant,
+    shutdown: &OnceLock<ShutdownRequest>,
+    interactive_ai: bool,
+) -> Instant {
+    let deadline = requested + STOP_BUDGET;
+    match shutdown.get() {
+        Some(request) if interactive_ai => deadline.min(request.ai_deadline),
+        _ => deadline,
+    }
+}
+
+pub(super) fn retry_scope_cleanup(
+    entry: &Entry,
+    manager: &ScopeManager,
+    deadline: Instant,
+) -> Result<()> {
+    reap_scope(manager, entry, deadline, true)
 }
 
 /// Runs a scope command without letting a stalled systemctl or its output block cleanup.
@@ -398,7 +423,7 @@ fn wait_for_scope(
     unit: &str,
     mut run: Option<&mut (dyn Child + Send + Sync)>,
     entry: &Entry,
-    shutdown: &OnceLock<Instant>,
+    shutdown: &OnceLock<ShutdownRequest>,
 ) -> Result<Option<ExitStatus>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -412,18 +437,22 @@ fn wait_for_scope(
             // close. A stop against a scope that has yet to load can miss it.
             deadline
         };
+        // Observe child exit before the scope probe. Otherwise a quick exit
+        // between the two observations could hide an activated scope with descendants.
+        let exit = match run.as_deref_mut() {
+            Some(child) => child.try_wait().context("Check run status")?,
+            None => None,
+        };
         let status = scope_status(manager, unit, probe_deadline)?;
         if let Some(id) = status.invocation_id.filter(|_| status.active) {
             // There is one activation handoff per session. Cleanup only reads this identity.
             let _ = entry.scope_invocation.set(id);
-            return Ok(None);
+            return Ok(exit);
         }
-        // systemd-run execs the command only after entering the scope. A
-        // short-lived run may have already exited before the manager probe observes it.
-        if let Some(child) = run.as_deref_mut()
-            && let Some(exit) = child.try_wait().context("Check run status")?
-        {
-            return Ok(Some(exit));
+        // A short-lived command can finish and its empty scope can disappear
+        // before the manager observes it.
+        if exit.is_some() {
+            return Ok(exit);
         }
         ensure!(
             Instant::now() < deadline,
@@ -499,7 +528,9 @@ fn scope_kill(
 fn reap_scope_once(manager: &ScopeManager, entry: &Entry, deadline: Instant) -> Result<()> {
     match scope_kill(manager, entry, "SIGKILL", deadline) {
         Ok(false) => return Ok(()),
-        Err(error) if error.is::<ScopeReplaced>() => return Err(error),
+        // An active AI scope can still contain descendants after its PTY child
+        // exits. Retry a failed escalation before accepting scope cleanup.
+        Err(error) if error.is::<ScopeReplaced>() || is_interactive_ai(entry) => return Err(error),
         _ => {}
     }
     scope_action(manager, entry, &["stop"], deadline)?;
@@ -528,7 +559,8 @@ fn reap_scope(manager: &ScopeManager, entry: &Entry, deadline: Instant, retry: b
 fn spawn_project_command(
     master_fd: RawFd,
     path: &Path,
-    build: impl FnOnce((u64, u64)) -> CommandBuilder,
+    build: impl FnOnce((u64, u64)) -> Process,
+    activation_reader: Option<PipeReader>,
     before_spawn: impl FnOnce(),
 ) -> Result<std::process::Child> {
     let path =
@@ -539,7 +571,7 @@ fn spawn_project_command(
         .metadata()
         .context("Read project directory identity")?;
     let identity = (metadata.dev(), metadata.ino());
-    let builder = build(identity);
+    let mut command = build(identity);
 
     // SAFETY: master_fd belongs to the open PTY master. The ioctl opens its paired slave.
     let slave_fd = unsafe {
@@ -554,12 +586,12 @@ fn spawn_project_command(
     }
     // SAFETY: The ioctl returned a new, owned descriptor.
     let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let mut command = Process::new(&builder.get_argv()[0]);
+    let stdin = match activation_reader {
+        Some(reader) => Stdio::from(reader),
+        None => Stdio::from(slave.try_clone().context("Duplicate project PTY slave")?),
+    };
     command
-        .args(&builder.get_argv()[1..])
-        .env("SHELL", builder.get_shell())
-        .envs(builder.iter_extra_env_as_str())
-        .stdin(slave.try_clone().context("Duplicate project PTY slave")?)
+        .stdin(stdin)
         .stdout(slave.try_clone().context("Duplicate project PTY slave")?)
         .stderr(slave);
 
@@ -584,7 +616,7 @@ fn spawn_project_command(
             if libc::sigemptyset(mask.as_mut_ptr()) == -1
                 || libc::sigprocmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut()) == -1
                 || libc::setsid() == -1
-                || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1
+                || libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY, 0) == -1
                 || libc::syscall(
                     libc::SYS_close_range,
                     3_u32,
@@ -623,20 +655,20 @@ fn scope_command(
     unit: &str,
     launch: &Launch,
     run: Option<(RunEnvironment, (u64, u64))>,
-) -> CommandBuilder {
+) -> Process {
     // systemd-run stays in the foreground as the PTY's job, so the scope keeps the controlling terminal.
-    let mut builder = CommandBuilder::new(&manager.run);
+    let mut command = Process::new(&manager.run);
     if run.is_some() {
-        builder.arg("--expand-environment=no");
+        command.arg("--expand-environment=no");
     }
-    builder.args([
+    command.args([
         "--user",
         "--scope",
         "--quiet",
         "--collect",
         &format!("--unit={}", unit.trim_end_matches(".scope")),
     ]);
-    builder.arg("--");
+    command.arg("--");
     if let Some((environment, (device, inode))) = run {
         // systemd-run uses execvpe for scopes, which can interpret an ENOEXEC
         // target as a shell script. Enter the scope with our own executable first.
@@ -644,36 +676,59 @@ fn scope_command(
             "{RUN_ENV_PREFIX}{}_",
             unit.trim_end_matches(".scope").replace('-', "_")
         );
-        builder.args([
-            &format!("/proc/{}/exe", std::process::id()),
-            RUN_EXEC_MODE,
+        command.args([
+            format!("/proc/{}/exe", std::process::id()).as_str(),
+            if matches!(launch.kind, SessionKind::InteractiveAi) {
+                AI_EXEC_MODE
+            } else {
+                RUN_EXEC_MODE
+            },
             &prefix,
             &environment.0.len().to_string(),
         ]);
-        builder.arg(launch.cwd.as_os_str());
-        builder.arg(device.to_string());
-        builder.arg(inode.to_string());
+        command.arg(launch.cwd.as_os_str());
+        command.arg(device.to_string());
+        command.arg(inode.to_string());
         // Keep values out of argv and out of the scope launcher's own variables.
         for (index, (name, value)) in environment.0.into_iter().enumerate() {
-            builder.env(format!("{prefix}{index}"), format!("{name}={value}"));
+            command.env(format!("{prefix}{index}"), format!("{name}={value}"));
         }
     }
-    builder.arg(&launch.executable);
-    builder.args(&launch.args);
-    builder.env("TERM", "xterm-256color");
-    builder.env("COLORTERM", "truecolor");
-    builder
+    command.arg(&launch.executable);
+    command.args(&launch.args);
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    command
 }
 
 /// Handles the internal scope entry point before the desktop initializes.
 pub fn run_profile_exec_if_requested() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(RUN_EXEC_MODE.as_ref()) {
-        return;
-    }
-    let error = run_profile_exec(args).unwrap_err();
+    let mode = args.next();
+    let result = match mode.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(AI_EXEC_MODE) => await_scope_release().and_then(|()| run_profile_exec(args)),
+        Some(RUN_EXEC_MODE) => run_profile_exec(args),
+        _ => return,
+    };
+    let error = result.unwrap_err();
     eprintln!("Launch run executable: {error:#}");
     std::process::exit(126);
+}
+
+/// stdin carries the private supervisor handshake through systemd-run.
+fn await_scope_release() -> Result<()> {
+    let mut release = [0];
+    io::stdin()
+        .lock()
+        .read_exact(&mut release)
+        .context("Terminal scope activation was cancelled")?;
+    ensure!(release == [1], "Invalid terminal scope activation");
+    // SAFETY: stdout is the read/write PTY slave opened by spawn_project_command.
+    // Replacing stdin closes the handshake descriptor before the target runs.
+    if unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDIN_FILENO) } == -1 {
+        return Err(io::Error::last_os_error()).context("Restore terminal input");
+    }
+    Ok(())
 }
 
 fn run_profile_exec(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -698,7 +753,7 @@ fn run_profile_exec(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         args,
         &prefix,
         overrides,
-        std::env::vars_os().collect(),
+        (overrides != 0).then(|| std::env::vars_os().collect()),
         Path::new(&cwd),
         identity,
     )
@@ -708,7 +763,7 @@ fn exec_profile(
     args: impl Iterator<Item = OsString>,
     prefix: &str,
     overrides: usize,
-    mut environment: BTreeMap<OsString, OsString>,
+    environment: Option<BTreeMap<OsString, OsString>>,
     cwd: &Path,
     identity: (u64, u64),
 ) -> Result<()> {
@@ -720,28 +775,6 @@ fn exec_profile(
         executable.as_bytes().starts_with(b"/"),
         "Expected an absolute run executable"
     );
-    let mut values = BTreeMap::new();
-    for index in 0..overrides {
-        let assignment = environment
-            .remove(std::ffi::OsStr::new(&format!("{prefix}{index}")))
-            .context("Missing run environment")?;
-        let assignment = assignment.to_str().context("Invalid run environment")?;
-        let (key, value) = assignment
-            .split_once('=')
-            .context("Invalid run environment")?;
-        values.insert(key.to_owned(), value.to_owned());
-    }
-    for (key, value) in RunEnvironment::new(values)?.0 {
-        environment.insert(key.into(), value.into());
-    }
-    let environment = environment
-        .into_iter()
-        .map(|(mut key, value)| {
-            key.push("=");
-            key.push(value);
-            CString::new(key.as_bytes())
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
     let pointers = |items: &[CString]| {
         items
             .iter()
@@ -750,7 +783,6 @@ fn exec_profile(
             .collect::<Vec<_>>()
     };
     let argv = pointers(&args);
-    let envp = pointers(&environment);
 
     let validate_directory = || -> Result<()> {
         ensure!(
@@ -768,8 +800,37 @@ fn exec_profile(
     };
     validate_directory().context("Project directory is unavailable")?;
 
-    // SAFETY: The CString storage outlives the call and both pointer arrays end in NULL.
-    unsafe { libc::execve(executable.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    if let Some(mut environment) = environment {
+        let mut values = BTreeMap::new();
+        for index in 0..overrides {
+            let assignment = environment
+                .remove(std::ffi::OsStr::new(&format!("{prefix}{index}")))
+                .context("Missing run environment")?;
+            let assignment = assignment.to_str().context("Invalid run environment")?;
+            let (key, value) = assignment
+                .split_once('=')
+                .context("Invalid run environment")?;
+            values.insert(key.to_owned(), value.to_owned());
+        }
+        for (key, value) in RunEnvironment::new(values)?.0 {
+            environment.insert(key.into(), value.into());
+        }
+        let environment = environment
+            .into_iter()
+            .map(|(mut key, value)| {
+                key.push("=");
+                key.push(value);
+                CString::new(key.as_bytes())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let envp = pointers(&environment);
+        // SAFETY: The CString storage outlives the call and both pointer arrays end in NULL.
+        unsafe { libc::execve(executable.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    } else {
+        // SAFETY: The CString storage outlives the call and argv ends in NULL.
+        // execv passes the inherited environment directly when there are no overrides.
+        unsafe { libc::execv(executable.as_ptr(), argv.as_ptr()) };
+    }
     Err(io::Error::last_os_error().into())
 }
 
@@ -778,15 +839,20 @@ fn supervise(
     job: (&Launch, RunEnvironment),
     manager: &ScopeManager,
     commands: &Receiver<Command>,
-    shutdown_requested: &OnceLock<Instant>,
+    shutdown_requested: &OnceLock<ShutdownRequest>,
     input: &mut PendingInput,
     process: &mut DirectChild,
 ) -> Result<bool> {
     let (launch, environment) = job;
-    let is_run = matches!(launch.kind, SessionKind::Run);
-    require_user_manager(manager, is_run)?;
+    let interactive_ai = matches!(launch.kind, SessionKind::InteractiveAi);
+    let direct_exec = matches!(launch.kind, SessionKind::Run) || interactive_ai;
     ensure!(
-        !is_run || stop_requested_at(entry, shutdown_requested).is_none(),
+        manager.run.is_absolute() && manager.ctl.is_absolute(),
+        "Terminal scope tools require absolute paths"
+    );
+    require_user_manager(manager, direct_exec)?;
+    ensure!(
+        !direct_exec || stop_requested_at(entry, shutdown_requested).is_none(),
         "Terminal launch was cancelled"
     );
     let unit = scope_unit(entry);
@@ -801,22 +867,42 @@ fn supervise(
     }
     let mut reader = pair.master.try_clone_reader().context("Open PTY reader")?;
     let mut writer = pair.master.take_writer().context("Open PTY writer")?;
-    let launched: Box<dyn Child + Send + Sync> = if is_run || launch.project_id.is_some() {
+    let (mut activation_writer, activation_reader) = if interactive_ai {
+        let (reader, writer) = io::pipe().context("Open terminal scope activation pipe")?;
+        (Some(writer), Some(reader))
+    } else {
+        (None, None)
+    };
+    let launched: Box<dyn Child + Send + Sync> = if direct_exec || launch.project_id.is_some() {
         Box::new(spawn_project_command(
             fd,
             &launch.cwd,
             |identity| {
-                scope_command(
+                let mut command = scope_command(
                     manager,
                     &unit,
                     launch,
-                    is_run.then_some((environment, identity)),
-                )
+                    direct_exec.then_some((environment, identity)),
+                );
+                // Preserve shell/profile behavior. Interactive AI CLIs inherit
+                // their environment without DevDeck enumerating its values.
+                if !interactive_ai {
+                    command.env("SHELL", CommandBuilder::new(&manager.run).get_shell());
+                }
+                command
             },
+            activation_reader,
             || {},
         )?)
     } else {
-        let mut builder = scope_command(manager, &unit, launch, None);
+        let command = scope_command(manager, &unit, launch, None);
+        let mut builder = CommandBuilder::new(command.get_program());
+        builder.args(command.get_args());
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                builder.env(key, value);
+            }
+        }
         builder.cwd(&launch.cwd);
         pair.slave
             .spawn_command(builder)
@@ -828,12 +914,26 @@ fn supervise(
     let activation = wait_for_scope(
         manager,
         &unit,
-        is_run.then_some(child.as_mut()),
+        direct_exec.then_some(child.as_mut()),
         entry,
         shutdown_requested,
     );
-    process.activation_ended = (!is_run).then(Instant::now);
+    process.activation_ended = (!direct_exec).then(Instant::now);
     let mut early_exit = activation?;
+    if let Some(writer) = activation_writer.as_mut() {
+        ensure!(
+            entry.scope_invocation.get().is_some(),
+            "Terminal scope activation ended before ownership was confirmed"
+        );
+        ensure!(
+            stop_requested_at(entry, shutdown_requested).is_none(),
+            "Terminal launch was cancelled"
+        );
+        writer
+            .write_all(&[1])
+            .map_err(|error| anyhow::anyhow!("Release AI CLI after scope activation: {error}"))?;
+    }
+    drop(activation_writer);
     let group = pair
         .master
         .process_group_leader()
@@ -851,12 +951,17 @@ fn supervise(
             && let Some(requested) =
                 cleanup_requested_at(entry, shutdown_requested, process.activation_ended)
         {
-            let deadline = requested + STOP_BUDGET;
+            let deadline = cleanup_deadline(requested, shutdown_requested, interactive_ai);
             entry.transition(SessionState::Terminating, |_| {})?;
             input.fail("Terminal is closing");
             // Leave time to verify the scope and escalate within the same deadline.
+            let escalation_budget = if interactive_ai {
+                2 * CTL_LIMIT
+            } else {
+                CTL_LIMIT
+            };
             let force_at = match scope_kill(manager, entry, "SIGHUP", deadline) {
-                Ok(true) => (Instant::now() + SIGNAL_GRACE).min(deadline - CTL_LIMIT),
+                Ok(true) => (Instant::now() + SIGNAL_GRACE).min(deadline - escalation_budget),
                 Ok(false) => Instant::now(),
                 Err(error) => {
                     tracing::warn!(%error, "Graceful terminal stop failed; forcing it");
@@ -895,8 +1000,10 @@ fn supervise(
                     break;
                 }
             }
-            let deadline =
-                stopping.map_or_else(|| Instant::now() + STOP_BUDGET, |(_, deadline)| deadline);
+            let deadline = stopping.map_or_else(
+                || cleanup_deadline(Instant::now(), shutdown_requested, interactive_ai),
+                |(_, deadline)| deadline,
+            );
             return finish(entry, manager, exit, stopping.is_some(), deadline);
         }
         if eof {
@@ -978,6 +1085,13 @@ fn drain(entry: &Entry, reader: &mut impl Read, output: &mut [u8], eof: &mut boo
     Ok(true)
 }
 
+fn is_interactive_ai(entry: &Entry) -> bool {
+    matches!(
+        entry.state.lock().unwrap().session.launch.kind,
+        SessionKind::InteractiveAi
+    )
+}
+
 fn force_stop(
     child: &mut (dyn Child + Send + Sync),
     manager: &ScopeManager,
@@ -986,7 +1100,7 @@ fn force_stop(
     deadline: Instant,
 ) -> Result<ExitStatus> {
     if let Err(error) = scope_kill(manager, entry, "SIGKILL", deadline) {
-        if entry.stop_requested.get().is_none() {
+        if entry.stop_requested.get().is_none() && !is_interactive_ai(entry) {
             return Err(error);
         }
         tracing::warn!(%error, "Forced scope signal failed; collecting the direct child before cleanup");
@@ -1045,7 +1159,7 @@ fn finish(
     // Record the collected direct-child status even when scope cleanup fails. The
     // supervisor reports cleanup failure separately and shutdown still sees it as
     // unreaped until cleanup succeeds.
-    let retry = entry.stop_requested.get().is_some();
+    let retry = entry.stop_requested.get().is_some() || (stopped && is_interactive_ai(entry));
     let cleanup = reap_scope(manager, entry, deadline, retry);
     let next = if stopped {
         SessionState::Terminated
@@ -1113,6 +1227,205 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn project_scope_tools_ignore_empty_and_relative_path_entries() {
+        let project = ScopeFixture::new();
+        fs::create_dir(project.0.join("relative")).unwrap();
+        for name in [
+            "systemd-run",
+            "systemctl",
+            "relative/systemd-run",
+            "relative/systemctl",
+        ] {
+            project.script(name, "#!/bin/sh\n: > project-tool-executed\n");
+        }
+
+        let manager = ScopeManager::default();
+        let mut launch = Launch::shell(project.0.clone(), "/bin/sh".into());
+        launch.project_id = Some("test-project".into());
+        for kind in [
+            SessionKind::Shell,
+            SessionKind::Run,
+            SessionKind::InteractiveAi,
+        ] {
+            launch.kind = kind;
+            let run = matches!(kind, SessionKind::Run | SessionKind::InteractiveAi)
+                .then_some((RunEnvironment::default(), (0, 0)));
+            let command = scope_command(&manager, "devdeck-test.scope", &launch, run);
+            for tool in [command.get_program(), manager.ctl.as_os_str()] {
+                // Exercise executable dispatch from the project without starting a real scope.
+                let output = Process::new(tool)
+                    .current_dir(&project.0)
+                    .env("PATH", ":relative:/usr/bin:/bin")
+                    .arg("--version")
+                    .output()
+                    .unwrap();
+                assert!(!project.0.join("project-tool-executed").exists());
+                assert!(Path::new(tool).is_absolute());
+                assert!(output.status.success());
+                assert!(output.stdout.starts_with(b"systemd "));
+            }
+        }
+    }
+
+    #[test]
+    fn ai_cli_keeps_scope_identity_when_child_exits_during_the_first_probe() {
+        let fixture = ScopeFixture::new();
+        let target = fixture.script(
+            "codex",
+            "#!/bin/sh\nwhile [ ! -e \"$0.release\" ]; do sleep .01; done\nexit 41\n",
+        );
+        let mut child = Process::new(&target).spawn().unwrap();
+        fs::write(fixture.0.join("child-pid"), child.id().to_string()).unwrap();
+        let ctl = fixture.script(
+            "ctl",
+            r#"#!/bin/sh
+directory=${0%/*}
+if [ ! -e "$directory/codex.release" ]; then
+    read -r pid < "$directory/child-pid"
+    : > "$directory/codex.release"
+    while ! grep -q ') Z ' "/proc/$pid/stat"; do sleep .01; done
+    echo LoadState=not-found
+    exit 1
+fi
+printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+"#,
+        );
+        let (engine, _) = Engine::with_scope_manager(
+            vec![],
+            ScopeManager {
+                run: target.clone(),
+                ctl,
+            },
+        );
+        let mut launch = Launch::shell(fixture.0.clone(), target);
+        launch.kind = SessionKind::InteractiveAi;
+        let session = engine.register("quick exit", launch).unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        let result = wait_for_scope(
+            &engine.manager,
+            &scope_unit(&entry),
+            Some(&mut child),
+            &entry,
+            &OnceLock::new(),
+        );
+        assert_eq!(result.unwrap().unwrap().exit_code(), 41);
+        assert_eq!(
+            entry.scope_invocation.get().unwrap(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_cli_delayed_first_probe_cannot_start_a_descendant() {
+        const EXEC_ARG: &str = "DEVDECK_TEST_AI_EXEC_ARG";
+        if let Some(mode) = std::env::var_os(format!("{EXEC_ARG}0")) {
+            let args = (1..7).map(|index| std::env::var_os(format!("{EXEC_ARG}{index}")).unwrap());
+            let result = if mode == AI_EXEC_MODE {
+                await_scope_release().and_then(|()| run_profile_exec(args))
+            } else {
+                run_profile_exec(args)
+            };
+            eprintln!("{:#}", result.unwrap_err());
+            std::process::exit(126);
+        }
+        let fixture = ScopeFixture::new();
+        let run = fixture.script(
+            "run",
+            r#"#!/bin/sh
+shift 7
+launcher=$1
+shift
+i=0
+for arg do
+    export "DEVDECK_TEST_AI_EXEC_ARG$i=$arg"
+    i=$((i + 1))
+done
+printf '%s
+' "$$" > launcher-pid.tmp
+mv launcher-pid.tmp launcher-pid
+exec "$launcher" --exact pty::tests::ai_cli_delayed_first_probe_cannot_start_a_descendant
+"#,
+        );
+        let ctl = fixture.script(
+            "ctl",
+            r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+case "$2" in
+    show)
+        if [ ! -e first-probe ]; then
+            while [ ! -e launcher-pid ]; do sleep .01; done
+            : > first-probe
+            exec sleep 2
+        fi
+        if [ -e launcher-pid ] && read -r pid < launcher-pid && kill -0 "$pid" 2>/dev/null; then
+            : > confirmed
+            printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+        else
+            echo LoadState=not-found
+        fi
+        ;;
+    kill|stop) : > signalled ;;
+esac
+"#,
+        );
+        let target = fixture.script(
+            "codex",
+            r#"#!/bin/sh
+: > target-ran
+(sleep .05) &
+printf '%s\n' "$!" > descendant-pid
+wait
+[ -e confirmed ] && [ -t 0 ] && [ -t 1 ]
+"#,
+        );
+        let (engine, _) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let mut launch = Launch::shell(fixture.0.clone(), target);
+        launch.kind = SessionKind::InteractiveAi;
+        launch.args.clear();
+        let session = engine
+            .register("delayed scope activation", launch.clone())
+            .unwrap();
+        engine.start(&session.id).unwrap();
+        timeout(Duration::from_secs(5), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(fixture.0.join("first-probe").exists());
+        assert!(!fixture.0.join("target-ran").exists());
+        assert!(!fixture.0.join("descendant-pid").exists());
+        let pid = fs::read_to_string(fixture.0.join("launcher-pid")).unwrap();
+        assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+        assert!(!fixture.0.join("signalled").exists());
+        assert_eq!(engine.unreaped_scopes(), 0);
+        let session = engine.session(&session.id).unwrap();
+        assert_eq!(session.state, SessionState::Failed);
+        assert!(session.error.unwrap().contains("Check terminal scope"));
+
+        // With the manager responding normally, the same entry point releases
+        // the job and gives it a usable PTY.
+        fs::remove_file(fixture.0.join("launcher-pid")).unwrap();
+        let session = engine
+            .register("confirmed scope activation", launch)
+            .unwrap();
+        engine.start(&session.id).unwrap();
+        timeout(Duration::from_secs(3), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+        let output = engine.read(&session.id, 0).await.unwrap();
+        let session = engine.session(&session.id).unwrap();
+        assert_eq!(
+            session.exit_code,
+            Some(0),
+            "{session:?}; output: {}",
+            String::from_utf8_lossy(&output.bytes)
+        );
+        assert!(fixture.0.join("descendant-pid").exists());
+        assert_eq!(engine.unreaped_scopes(), 0);
     }
 
     #[tokio::test]
@@ -1499,11 +1812,13 @@ exec "$launcher" --exact pty::tests::run_profile_refuses_a_working_directory_rep
                 std::iter::once(executable),
                 prefix,
                 1,
-                [(
-                    format!("{prefix}0").into(),
-                    "BUILD_FLAG=synthetic value".into(),
-                )]
-                .into(),
+                Some(
+                    [(
+                        format!("{prefix}0").into(),
+                        "BUILD_FLAG=synthetic value".into(),
+                    )]
+                    .into(),
+                ),
                 &cwd,
                 (metadata.dev(), metadata.ino()),
             )
@@ -1541,12 +1856,13 @@ exec "$launcher" --exact pty::tests::run_profile_refuses_a_working_directory_rep
         let moved = root.join("moved");
         std::fs::create_dir_all(&path).unwrap();
         let pair = native_pty_system().openpty(size(80, 24)).unwrap();
-        let mut builder = CommandBuilder::new("/bin/sh");
-        builder.args(["-c", ": > shell-ran"]);
+        let mut command = Process::new("/bin/sh");
+        command.args(["-c", ": > shell-ran"]);
         let mut result = spawn_project_command(
             pair.master.as_raw_fd().unwrap(),
             &path,
-            |_| builder,
+            |_| command,
+            None,
             || {
                 std::fs::rename(&path, &moved).unwrap();
                 std::fs::create_dir(&path).unwrap();

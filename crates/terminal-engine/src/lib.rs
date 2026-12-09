@@ -19,6 +19,16 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
 
+/// Checks execute access for the effective user without opening or running the file.
+pub fn has_effective_execute_access(path: &std::path::Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path is a live, NUL-terminated string for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
 const OUTPUT_LIMIT: usize = 512 * 1024;
 const CHUNK_SIZE: usize = 64 * 1024;
 const LIVE_LIMIT: usize = 32;
@@ -56,6 +66,7 @@ pub enum SessionKind {
     Shell,
     Agent,
     Run,
+    InteractiveAi,
 }
 
 /// Per-launch values deliberately kept out of session metadata and diagnostics.
@@ -663,27 +674,53 @@ pub struct ScopeManager {
 impl Default for ScopeManager {
     fn default() -> Self {
         Self {
-            run: "systemd-run".into(),
-            ctl: "systemctl".into(),
+            run: systemd_tool("systemd-run"),
+            ctl: systemd_tool("systemctl"),
         }
+    }
+}
+
+fn systemd_tool(name: &str) -> PathBuf {
+    // Scope authority comes from the system installation, independent of PATH and cwd.
+    let preferred = PathBuf::from("/usr/bin").join(name);
+    if preferred.is_file() && has_effective_execute_access(&preferred) {
+        preferred
+    } else {
+        PathBuf::from("/bin").join(name)
     }
 }
 
 #[derive(Default)]
 struct Supervisors {
-    active: AtomicUsize,
+    active_other: AtomicUsize,
+    active_ai: AtomicUsize,
     unreaped: AtomicUsize,
     finished: Notify,
 }
 
-struct SupervisorGuard(Arc<Supervisors>);
+impl Supervisors {
+    fn active(&self, interactive_ai: bool) -> &AtomicUsize {
+        if interactive_ai {
+            &self.active_ai
+        } else {
+            &self.active_other
+        }
+    }
+}
+
+struct SupervisorGuard(Arc<Supervisors>, bool);
 
 impl Drop for SupervisorGuard {
     fn drop(&mut self) {
-        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.0.active(self.1).fetch_sub(1, Ordering::AcqRel) == 1 {
             self.0.finished.notify_waiters();
         }
     }
+}
+
+struct ShutdownRequest {
+    requested_at: Instant,
+    ai_deadline: Instant,
 }
 
 pub struct Engine {
@@ -693,7 +730,7 @@ pub struct Engine {
     unqueued: Arc<Unqueued>,
     update_sequence: Arc<AtomicU64>,
     manager: ScopeManager,
-    shutdown_requested: Arc<OnceLock<Instant>>,
+    shutdown_requested: Arc<OnceLock<ShutdownRequest>>,
     supervisors: Arc<Supervisors>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
     spawn_supervisor: test_support::SpawnSupervisor,
@@ -835,9 +872,8 @@ impl Engine {
         let worker = Arc::clone(&entry);
         let manager = self.manager.clone();
         let shutdown_requested = Arc::clone(&self.shutdown_requested);
-        self.supervisors.active.fetch_add(1, Ordering::AcqRel);
         // A failed thread spawn drops the closure and releases its reservation.
-        let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
+        let supervisor = self.track_supervisor(matches!(launch.kind, SessionKind::InteractiveAi));
         let check_collection = self.check_collection;
         match (self.spawn_supervisor)(
             std::thread::Builder::new().name("devdeck-pty".into()),
@@ -1030,7 +1066,7 @@ impl Engine {
     /// Requests cancellation independently of the input and resize queue.
     pub async fn stop(&self, id: &str) -> Result<()> {
         let entry = self.entry(id)?;
-        {
+        let interactive_ai = {
             let state = entry.state.lock().unwrap();
             if !state.session.state.finished() {
                 ensure!(
@@ -1043,15 +1079,33 @@ impl Engine {
             if !entry.scope_cleanup_pending.load(Ordering::Acquire) {
                 return Ok(());
             }
-        }
+            matches!(state.session.launch.kind, SessionKind::InteractiveAi)
+        };
 
+        self.spawn_scope_cleanup(entry, interactive_ai, Instant::now() + pty::STOP_BUDGET)
+            .await
+            .context("Wait for terminal scope cleanup")?
+    }
+
+    fn track_supervisor(&self, interactive_ai: bool) -> SupervisorGuard {
+        self.supervisors
+            .active(interactive_ai)
+            .fetch_add(1, Ordering::AcqRel);
+        SupervisorGuard(Arc::clone(&self.supervisors), interactive_ai)
+    }
+
+    fn spawn_scope_cleanup(
+        &self,
+        entry: Arc<Entry>,
+        interactive_ai: bool,
+        deadline: Instant,
+    ) -> tokio::task::JoinHandle<Result<()>> {
         let manager = self.manager.clone();
-        self.supervisors.active.fetch_add(1, Ordering::AcqRel);
-        let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
+        let supervisor = self.track_supervisor(interactive_ai);
         tokio::task::spawn_blocking(move || {
             let mut pending = entry.pending_scope_cleanup.lock().unwrap();
             if let Some(child_collected) = *pending {
-                pty::retry_scope_cleanup(&entry, &manager)?;
+                pty::retry_scope_cleanup(&entry, &manager, deadline)?;
                 *pending = None;
                 entry.scope_cleanup_pending.store(false, Ordering::Release);
                 if child_collected {
@@ -1060,17 +1114,24 @@ impl Engine {
             }
             Ok(())
         })
-        .await
-        .context("Wait for terminal scope cleanup")?
     }
 
     /// Signals all supervisors independently of their bounded command queues.
     pub fn request_shutdown(&self) {
-        self.shutdown_requested.get_or_init(Instant::now);
+        self.request_shutdown_before(Instant::now() + pty::STOP_BUDGET);
+    }
+
+    /// Signals shutdown and supplies the cutoff for interactive AI scope cleanup.
+    pub fn request_shutdown_before(&self, ai_deadline: Instant) {
+        self.shutdown_requested.get_or_init(|| ShutdownRequest {
+            requested_at: Instant::now(),
+            ai_deadline,
+        });
     }
 
     pub fn has_active_supervisors(&self) -> bool {
-        self.supervisors.active.load(Ordering::Acquire) != 0
+        self.supervisors.active_other.load(Ordering::Acquire) != 0
+            || self.supervisors.active_ai.load(Ordering::Acquire) != 0
     }
 
     /// Number of finished sessions whose process scope could not be confirmed stopped.
@@ -1110,10 +1171,50 @@ impl Engine {
 
     /// Waits for active supervisors to finish. Call after closing launch admission.
     pub async fn wait_for_supervisors(&self) {
+        self.wait_while(|| self.has_active_supervisors()).await;
+    }
+
+    /// Waits for shell, agent and profile supervisors using their original shutdown budget.
+    pub async fn wait_for_other_supervisors(&self) {
+        self.wait_while(|| self.supervisors.active_other.load(Ordering::Acquire) != 0)
+            .await;
+    }
+
+    /// Start pending AI scope retries without waiting for launch admission to drain.
+    pub fn retry_pending_ai_scopes_before(&self, deadline: tokio::time::Instant) {
+        let deadline = deadline.into_std();
+        if Instant::now() >= deadline || self.unreaped_scopes() == 0 {
+            return;
+        }
+        for entry in self.sessions.lock().unwrap().values() {
+            if entry.scope_cleanup_pending.load(Ordering::Acquire)
+                && matches!(
+                    entry.state.lock().unwrap().session.launch.kind,
+                    SessionKind::InteractiveAi
+                )
+            {
+                drop(self.spawn_scope_cleanup(Arc::clone(entry), true, deadline));
+            }
+        }
+    }
+
+    /// Wait for running AI supervisors and retry any scopes still pending afterward.
+    pub async fn settle_ai_scopes_before(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let active = || self.supervisors.active_ai.load(Ordering::Acquire) != 0;
+        tokio::time::timeout_at(deadline, async {
+            self.wait_while(active).await;
+            self.retry_pending_ai_scopes_before(deadline);
+            self.wait_while(active).await;
+        })
+        .await
+        .context("Wait for AI terminal scope cleanup")
+    }
+
+    async fn wait_while(&self, active: impl Fn() -> bool) {
         loop {
             // notify_waiters also wakes a Notified created before its first poll.
             let finished = self.supervisors.finished.notified();
-            if !self.has_active_supervisors() {
+            if !active() {
                 return;
             }
             finished.await;

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { desktop, errorMessage, projectApi, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
+import { aiCliApi, desktop, errorMessage, projectApi, type AiCli, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
 
 import { RunProfiles } from './RunProfiles';
 
 type Discovery = Awaited<ReturnType<typeof projectApi.discover>>;
+
+const aiNames = { codex: 'Codex', antigravity: 'Antigravity' };
 
 const gitMessages = {
   notRepository: 'No Git working tree is rooted at this directory.',
@@ -66,6 +68,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
   const [profileProjectId, setProfileProjectId] = useState('');
+  const [ai, setAi] = useState<{ project: string; tools: AiCli[] } | null>(null);
   const [busy, setBusy] = useState(desktop);
   const [error, setError] = useState('');
   const mounted = useRef(false);
@@ -110,6 +113,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
   </div>;
 
   const profileProject = projects?.find(project => project.id === profileProjectId && project.available);
+  const aiProject = projects?.find(project => project.id === ai?.project && project.available);
   const registered = new Set(projects?.map(project => project.path));
   return <div className="project-workspace">
     <section className="panel project-panel" aria-labelledby="project-list-heading">
@@ -145,6 +149,12 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
           {project.available && <button type="button" disabled={busy}
             aria-label={`Run profiles for ${project.path}`} aria-pressed={profileProjectId === project.id}
             onClick={() => setProfileProjectId(project.id)}>Run profiles</button>}
+          {project.available && <button type="button" disabled={busy}
+            aria-label={`AI CLIs for ${project.path}`} aria-pressed={aiProject?.id === project.id}
+            onClick={() => void run(async () => {
+              setAi(null);
+              setAi({ project: project.id, tools: await aiCliApi.discover() });
+            })}>AI CLIs</button>}
         </li>)}
       </ul>}
       {git && <section aria-labelledby="project-git-heading">
@@ -152,6 +162,26 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
         <ProjectGitStatus result={git.result} />
       </section>}
     </section>
+    {ai && aiProject && <section className="panel project-panel" aria-labelledby="ai-cli-heading">
+      <h2 id="ai-cli-heading">Interactive AI CLIs</h2>
+      <p className="muted">{aiProject.path}</p>
+      <p>Use the terminal to sign in if required and answer the CLI’s permission prompts.</p>
+      {ai.tools[0]?.pathWarning && <p className="muted">{ai.tools[0].pathWarning}</p>}
+      <ul className="project-paths">
+        {ai.tools.map(tool => <li key={tool.provider}>
+          <span>{aiNames[tool.provider]}</span>
+          {tool.status === 'available' ? <>
+            <code>{tool.executable}</code>
+            <button type="button" disabled={busy} onClick={() => void run(async () => {
+              const session = await aiCliApi.launch(aiProject.id, tool.provider);
+              if (mounted.current) onLaunch(session);
+            })}>Launch {aiNames[tool.provider]}</button>
+          </> : <span className="state-label unavailable">
+            {tool.status === 'unavailable' ? 'Unavailable' : 'No usable executable'}
+          </span>}
+        </li>)}
+      </ul>
+    </section>}
     {profileProject && <RunProfiles key={profileProject.id} project={profileProject} onLaunch={onLaunch} />}
     <section className="panel project-panel" aria-labelledby="project-register-heading">
       <h2 id="project-register-heading">Register a directory</h2>
