@@ -10,6 +10,13 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 ~17:00 (supervises everything below) — loop PAUSED: Codex out of credits
+- **Tóm tắt (VI):** Đã xong TASK-016 và TASK-018. Codex hết credit nên runner không review hay chạy task được. TASK-018 được review bằng Opus dự phòng (ACCEPT) và tích hợp `6b35681`. Vòng lặp đã dừng, không tắt máy; xem `CURRENT_DECISION_REQUEST.md`.
+- TASK-016 DONE (`f52880a`); TASK-018 DONE (`6b35681`, backlog `fc8eb8f`; review artifact `task-018/opus-fallback-review.md`). Remaining: TASK-020..029; next in plan order TASK-020, TASK-026 also ready.
+- CLAUDE.md now has "Supervisor standing rules" (owner decision policy, one-round rule, no shutdown) on both `devdeck/implementation` and `devdeck/runner`.
+- Helper `review-resume.sh` (scratchpad): resumes the runner and re-arms `stop` only after a new journal event; use it for REVIEW_WAIT tasks (the plain next-attempt pattern stops the runner before review starts).
+- Acceptance lists still to write before first attempts: TASK-024..029.
+
 ## Update 2026-12-09 (supervises everything below) — TASK-015 accepted (decision A)
 - TASK-015: **DONE by owner decision A** (`e20e785`, backlog `a320d84`): 1000 owner-accepted risk BL-038; BL-042 = required process-lifecycle hardening task before release (owned cgroup handle). Native task-015/013/010 PASS on host.
 - TASK-016: **DONE by owner decision** (`f52880a`, backlog `e5e300a`; one-round rule; findings BL-043..BL-047). Next: TASK-018, then TASK-020 ...
