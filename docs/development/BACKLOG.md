@@ -66,6 +66,12 @@ FOLLOW-UP review findings that do not block their task under a frozen acceptance
 | BL-060 | BACKLOG | TASK-026 review, journal event 1153 (follow-up) | `publish()` moves the RPM and its checksum separately; an interruption between them can leave a new RPM beside an old checksum. Remove the old checksum first or publish into a versioned directory. |
 | BL-061 | owner | TASK-026 Opus fallback review (follow-up) | `bundle.license` (`LicenseRef-All-Rights-Reserved`) and `bundle.homepage` (`file:///usr/share/doc/devdeck/about.txt`) are placeholders; a public release needs the owner's licence and homepage decision. |
 | BL-062 | TASK-028 | TASK-026 Opus fallback review (follow-up) | Release `1.fc45` and the accepted RPM name spellings are hard-coded in the verifier; parameterise them for version bumps and new Fedora releases. |
+| BL-063 | TASK-025 | TASK-022 Opus reviews (follow-up) | The 30 s export wait after a successful provider exit has only a constant test; add a behavioural test that stalls the bootstrap export for more than 2 s after the provider exits. Also add an app-core test that drives a failed restore to the `interrupted` state. |
+| BL-064 | TASK-025 | TASK-022 Opus review round 3 (follow-up) | `refuse_filtered_paths` checks attributes before the patch is applied; a patch editing `.gitattributes` can attach an owner-configured filter to a patched path. Refuse patches that touch `.gitattributes` or check attributes against the patched tree. |
+| BL-065 | TASK-025 | TASK-022 Opus review round 3 (follow-up) | `restore_base` stops at the first failed removal of an added file before restoring base paths; attempt every step and report combined errors (state already becomes `interrupted`). |
+| BL-066 | owner | TASK-022 Opus review round 3 (follow-up) | Any `filter` attribute on a patched path is refused, so Git LFS-tracked paths can never be applied. Decide whether to support LFS. |
+| BL-067 | BACKLOG | TASK-022 reviews (accepted same-user risk) | Check-then-apply window: a concurrent edit by the same user between the clean-tree check and the write is not prevented. `missing_directories` uses blocking std::fs inside async code (bounded by patch path count). |
+| BL-068 | TASK-028 | TASK-022 design note | In v1 the allowed apply scope equals the project root (A2); there is no per-run scope. Record this in the user documentation. |
 
 Notes:
 - TASK-009 decision-P review, journal event 740 (pool acquisition after the deadline): resolved by the TASK-030 bounded-loss rule plus A5; no separate entry.
