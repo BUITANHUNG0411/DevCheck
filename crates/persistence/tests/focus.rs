@@ -58,6 +58,37 @@ fn focus_counts_goose_bay_time_after_date_rolls_back() {
     run_in_zone("America/Goose_Bay", "focus_midnight_transition_in_child");
 }
 
+#[test]
+fn focus_splits_monrovia_second_level_offset_at_exact_midnight() {
+    run_in_zone("Africa/Monrovia", "focus_second_offset_in_child");
+}
+
+#[tokio::test]
+async fn focus_second_offset_in_child() {
+    if std::env::var_os("DEVDECK_FOCUS_DST_CHILD").is_none() {
+        return;
+    }
+    // Africa/Monrovia was UTC-00:44:30 until 1972-01-07 00:00 local, which is
+    // 00:44:30 UTC. The UTC minute 00:44 to 00:45 therefore holds 30 seconds on
+    // 1972-01-06 and 30 seconds on 1972-01-07.
+    assert_eq!(std::env::var("TZ").unwrap(), "Africa/Monrovia");
+    let (start, end) = (63_593_040, 63_593_100);
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(&root.path().join("focus.sqlite"))
+        .await
+        .unwrap();
+    complete(&store, None, start, end).await;
+
+    let totals = store.focus_statistics(end * 1000).await.unwrap();
+    assert_eq!(totals.len(), 3);
+    for day in ["1972-01-06", "1972-01-07"] {
+        let total = row(&totals, day, None);
+        assert_eq!((total.elapsed_ms, total.sessions), (30_000, 1), "{day}");
+    }
+    let week = row(&totals, "week", None);
+    assert_eq!((week.elapsed_ms, week.sessions), (60_000, 1));
+}
+
 #[tokio::test]
 async fn focus_midnight_transition_in_child() {
     if std::env::var_os("DEVDECK_FOCUS_DST_CHILD").is_none() {

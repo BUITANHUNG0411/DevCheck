@@ -27,10 +27,30 @@ WITH RECURSIVE
         FROM minutes
         WHERE next_ms < end_ms
     ),
+    -- A UTC minute whose local date changes inside it (zones with second-level
+    -- offsets) is split at whole seconds. Local offsets are whole seconds, so
+    -- every local-date boundary falls on a whole UTC second.
+    seconds(id, project_id, start_ms, end_ms, next_ms) AS (
+        SELECT id, project_id, start_ms, MIN(end_ms, next_ms),
+               start_ms + 1000 - ((start_ms % 1000 + 1000) % 1000)
+        FROM minutes
+        WHERE date(start_ms / 1000.0, 'unixepoch', 'localtime')
+              != date((MIN(end_ms, next_ms) - 1) / 1000.0, 'unixepoch', 'localtime')
+        UNION ALL
+        SELECT id, project_id, next_ms, end_ms, next_ms + 1000
+        FROM seconds
+        WHERE next_ms < end_ms
+    ),
     slices(id, project_id, day, elapsed_ms) AS (
         SELECT id, project_id, date(start_ms / 1000.0, 'unixepoch', 'localtime'),
                MIN(end_ms, next_ms) - start_ms
         FROM minutes
+        WHERE date(start_ms / 1000.0, 'unixepoch', 'localtime')
+              = date((MIN(end_ms, next_ms) - 1) / 1000.0, 'unixepoch', 'localtime')
+        UNION ALL
+        SELECT id, project_id, date(start_ms / 1000.0, 'unixepoch', 'localtime'),
+               MIN(end_ms, next_ms) - start_ms
+        FROM seconds
     ),
     totals(period, project_id, elapsed_ms, sessions) AS (
         SELECT slices.day, project_id, SUM(elapsed_ms), COUNT(DISTINCT id)

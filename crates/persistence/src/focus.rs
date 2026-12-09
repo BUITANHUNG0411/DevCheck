@@ -90,6 +90,16 @@ impl Store {
         tx.commit().await.context("Save focus session")
     }
 
+    pub async fn focus_completed(&self, id: i64) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM focus_sessions WHERE id = ?1 AND status = 'completed')",
+        )
+        .bind(id)
+        .fetch_one(&self.0)
+        .await
+        .context("Load focus session status")
+    }
+
     pub async fn discard_focus(&self, id: i64) -> Result<()> {
         sqlx::query("DELETE FROM focus_sessions WHERE id = ?1 AND status = 'active'")
             .bind(id)

@@ -180,21 +180,29 @@ impl State {
             if matches!(action, FocusAction::Finish) {
                 return store.save_focus(id, None, true).await;
             }
+            // A retried Pause after the session completed at expiry is a no-op.
+            if matches!(action, FocusAction::Pause) && store.focus_completed(id).await? {
+                return Ok(());
+            }
             anyhow::bail!("Focus session is no longer active");
         };
         let segment = active.segment_at(now);
+        // Expiry completes the session before any action, so a Discard cannot
+        // delete time that already reached the target.
+        if let Some(segment) = segment
+            .filter(|segment| segment.elapsed_ms + active.elapsed_before_run == active.target_ms)
+        {
+            store.save_focus(id, Some(segment), true).await?;
+            self.active = None;
+            self.checkpoint_error = false;
+            return Ok(());
+        }
         match action {
             FocusAction::Pause => {
                 if let Some(segment) = segment {
-                    let elapsed = active.elapsed_before_run + segment.elapsed_ms;
-                    let finished = elapsed == active.target_ms;
-                    store.save_focus(id, Some(segment), finished).await?;
-                    if finished {
-                        self.active = None;
-                    } else {
-                        active.elapsed_before_run = elapsed;
-                        active.run = None;
-                    }
+                    store.save_focus(id, Some(segment), false).await?;
+                    active.elapsed_before_run += segment.elapsed_ms;
+                    active.run = None;
                     self.checkpoint_error = false;
                 }
             }
@@ -574,6 +582,83 @@ mod tests {
             1
         );
         app.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_pause_after_expiry_returns_the_completed_session() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join("focus.sqlite"))
+            .await
+            .unwrap();
+        let mut state = State::default();
+        let now = clock();
+        state
+            .request(
+                &store,
+                Request::Start {
+                    minutes: 1,
+                    project: None,
+                },
+                now(0, 1_710_050_000_000),
+            )
+            .await
+            .unwrap();
+        let id = state.active.as_ref().unwrap().id;
+        state
+            .checkpoint(&store, now(95_000, 1_710_050_095_000))
+            .await
+            .unwrap();
+        assert!(state.active.is_none());
+
+        state
+            .change(
+                &store,
+                id,
+                FocusAction::Pause,
+                now(96_000, 1_710_050_096_000),
+            )
+            .await
+            .unwrap();
+        let history = store.focus_history(None).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "completed");
+        assert_eq!(history[0].elapsed_ms, 60_000);
+    }
+
+    #[tokio::test]
+    async fn discard_after_expiry_before_checkpoint_keeps_the_completed_session() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join("focus.sqlite"))
+            .await
+            .unwrap();
+        let mut state = State::default();
+        let now = clock();
+        state
+            .request(
+                &store,
+                Request::Start {
+                    minutes: 1,
+                    project: None,
+                },
+                now(0, 1_710_050_000_000),
+            )
+            .await
+            .unwrap();
+        let id = state.active.as_ref().unwrap().id;
+        state
+            .change(
+                &store,
+                id,
+                FocusAction::Discard,
+                now(60_500, 1_710_050_060_500),
+            )
+            .await
+            .unwrap();
+        assert!(state.active.is_none());
+        let history = store.focus_history(None).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "completed");
+        assert_eq!(history[0].elapsed_ms, 60_000);
     }
 
     #[tokio::test]
