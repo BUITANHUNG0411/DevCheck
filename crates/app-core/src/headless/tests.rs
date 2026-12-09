@@ -1087,4 +1087,51 @@ async fn headless_discarding_an_expired_snapshot_succeeds_and_allows_fresh_prepa
     app.close().await.unwrap();
 }
 
+/// Live Codex smoke (TASK-023). Ignored by default; run only by
+/// `tools/devdeck_verify/task-023-live.py` on the host with `DEVDECK_LIVE_SMOKE=1`.
+/// It drives the shipped headless runtime with the real installed provider, a synthetic
+/// repository named by `DEVDECK_LIVE_SMOKE_REPO`, and a fixed synthetic prompt. It prints
+/// only one outcome line: no transcript, no environment, no paths.
+#[tokio::test]
+#[ignore = "live provider smoke; run only by tools/devdeck_verify/task-023-live.py"]
+async fn headless_live_codex_smoke() {
+    if std::env::var("DEVDECK_LIVE_SMOKE").as_deref() != Ok("1") {
+        println!("DEVDECK_LIVE_SMOKE provider=codex state=skipped");
+        return;
+    }
+    let repo = std::path::PathBuf::from(
+        std::env::var("DEVDECK_LIVE_SMOKE_REPO")
+            .expect("DEVDECK_LIVE_SMOKE_REPO names the synthetic repository"),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let app = App::open(&root.path().join("app")).await.unwrap();
+    let project = app
+        .register_project(repo.to_str().unwrap())
+        .await
+        .unwrap()
+        .id;
+    let Ok(approval) = app.prepare_headless(&project, AiProvider::Codex).await else {
+        println!("DEVDECK_LIVE_SMOKE provider=codex state=prepareFailed");
+        app.close().await.unwrap();
+        return;
+    };
+    app.approve_headless(&approval.token, "Reply with the single word READY.".into())
+        .await
+        .unwrap();
+    let state = timeout(Duration::from_secs(600), async {
+        loop {
+            if let Some(attempt) = app.headless_attempts(&project).await.unwrap().first()
+                && !matches!(attempt.state.as_str(), "queued" | "running")
+            {
+                return attempt.state.clone();
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("live attempt should reach a durable outcome");
+    println!("DEVDECK_LIVE_SMOKE provider=codex state={state}");
+    app.close().await.unwrap();
+}
+
 mod patch_review;
