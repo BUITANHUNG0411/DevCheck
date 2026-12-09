@@ -91,10 +91,26 @@ impl App {
         ownership
             .try_lock()
             .context("DevDeck already owns this data directory")?;
-        let store = Store::open(&data.join("devdeck.sqlite")).await?;
-        let (engine, changes) = Engine::new(store.recover().await?);
-        store.recover_focus().await?;
-        let queued = store.recover_headless().await?;
+        let db = data.join("devdeck.sqlite");
+        // Startup runs in its own task so that cancelling this future cannot release the
+        // lease while a submitted SQLite COMMIT is still unresolved in the store worker.
+        let startup_lease = ownership.try_clone()?;
+        let (store, history, queued) = tokio::spawn(async move {
+            let _lease = startup_lease;
+            let store = Store::open(&db).await?;
+            #[cfg(test)]
+            while tests_startup_gate::is_held(&db) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let history = store.recover().await?;
+            store.recover_focus().await?;
+            let queued = store.recover_headless().await?;
+            anyhow::Ok((store, history, queued))
+        })
+        .await
+        .context("DevDeck startup task failed")??;
+        let (engine, changes) = Engine::new(history);
+        engine.retain_lease(ownership.try_clone()?);
         let focus = focus::Handle::spawn(store.clone(), ownership.try_clone()?);
         let headless = headless::Runner::owned(ownership.try_clone()?, queued);
         let mut app = Self::assemble(store, Arc::new(engine), changes, ownership);
@@ -896,6 +912,45 @@ mod tests {
         assert_eq!(store.history_page(None).await.unwrap()[0].name, "committed");
     }
 
+    /// BL-017: a rename acknowledged before the shutdown deadline stays durable when the
+    /// final batch misses the deadline behind SQLite, and reopening after lease release sees it.
+    #[tokio::test]
+    async fn acknowledged_rename_survives_deadline_with_final_write_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("devdeck.sqlite");
+        let store = Store::open(&path).await.unwrap();
+        let mut session = Session::new(
+            "original",
+            Launch::shell(root.path().into(), "/bin/sh".into()),
+        );
+        session.state = SessionState::Exited;
+        store.save(&session).await.unwrap();
+        drop(store);
+        let app = Arc::new(App::open(root.path()).await.unwrap());
+        app.rename(&session.id, "acknowledged").await.unwrap();
+
+        // The final batch cannot commit while SQLite is locked, so the deadline passes.
+        let mut lock = hold_write_lock(&path);
+        let shutdown = app
+            .shutdown_before(Instant::now() + Duration::from_millis(200))
+            .await;
+        assert!(
+            shutdown.is_err(),
+            "the final batch should miss the deadline"
+        );
+
+        drop(lock.stdin.take());
+        assert!(lock.wait().unwrap().success());
+        release(app).await;
+
+        let reopened = App::open(root.path()).await.unwrap();
+        assert_eq!(
+            reopened.engine().session(&session.id).unwrap().name,
+            "acknowledged"
+        );
+        reopened.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn writer_does_not_submit_queued_update_after_drain_deadline() {
         let root = tempfile::tempdir().unwrap();
@@ -1669,10 +1724,10 @@ mod tests {
         );
 
         let mut close = Box::pin(app.close());
-        tokio::select! {
-            biased;
-            result = &mut close => panic!("Close finished before spawn: {result:?}"),
-            () = std::future::ready(()) => {}
+        // The actor reaches its startup wait and stays there while the gated supervisor
+        // has not spawned. Close must remain pending for that whole window.
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(200), &mut close).await {
+            panic!("Close finished before spawn: {result:?}");
         }
         assert!(App::open(root.path()).await.is_err());
         std::fs::write(&proceed, "go").unwrap();
@@ -2310,3 +2365,122 @@ exit 0
 
 #[cfg(test)]
 mod run_profiles_tests;
+
+/// Test-only gate that holds the startup task after the database is open.
+#[cfg(test)]
+mod tests_startup_gate {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    /// The one database whose startup is held; other data directories are unaffected.
+    pub(super) static HELD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    pub(super) fn is_held(db: &Path) -> bool {
+        HELD.lock().unwrap().as_deref() == Some(db)
+    }
+}
+
+#[cfg(test)]
+mod lease_regressions {
+    use super::*;
+    use devdeck_terminal::{ScopeManager, SessionState, test_support};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Waits until the probe can take the lease, or fails after ten seconds.
+    fn wait_until_free(probe: &File) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while probe.try_lock().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lease was never released"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// BL-018: dropping the runtime while a supervisor is gated before its work must keep
+    /// the data directory lease until that supervisor finishes.
+    #[test]
+    fn lease_outlives_runtime_drop_while_supervisor_is_gated_before_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("instance.lock");
+        let ownership = File::create(&lock_path).unwrap();
+        ownership.try_lock().unwrap();
+        let run = root.path().join("run");
+        std::fs::write(&run, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut engine, changes) = Engine::with_scope_manager(
+            vec![],
+            ScopeManager {
+                run,
+                ctl: super::test_scope_control(root.path()),
+            },
+        );
+        test_support::hold_supervisors_before_work(&mut engine);
+        engine.retain_lease(ownership.try_clone().unwrap());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = runtime
+            .block_on(Store::open(&root.path().join("devdeck.sqlite")))
+            .unwrap();
+        let guard = runtime.enter();
+        let app = App::assemble(store, Arc::new(engine), changes, ownership);
+        drop(guard);
+        let mut launch = Launch::shell(root.path().into(), "/bin/sh".into());
+        launch.args = vec!["-c".into(), "exit 0".into()];
+        runtime.block_on(app.launch("gated", launch)).unwrap();
+
+        // The runtime cancels the actor, which owned the first lease handle.
+        drop(runtime);
+        drop(app);
+        let probe = File::open(&lock_path).unwrap();
+        assert!(
+            probe.try_lock().is_err(),
+            "the lease was released while the gated supervisor could still spawn its child"
+        );
+        test_support::release_supervisors();
+        wait_until_free(&probe);
+    }
+
+    /// BL-019: cancelling App::open while its startup task still owns the database must
+    /// keep the lease until that task finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_open_keeps_lease_until_startup_task_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("devdeck.sqlite");
+        let store = Store::open(&db).await.unwrap();
+        let interrupted = Session::new(
+            "interrupted",
+            Launch::shell(root.path().into(), "/bin/sh".into()),
+        );
+        store.save(&interrupted).await.unwrap();
+        drop(store);
+
+        *tests_startup_gate::HELD.lock().unwrap() = Some(db.clone());
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(200), App::open(root.path())).await;
+        assert!(
+            cancelled.is_err(),
+            "open should still be waiting on startup"
+        );
+        let probe = File::open(root.path().join("instance.lock")).unwrap();
+        assert!(
+            probe.try_lock().is_err(),
+            "a second opener could take the lease while startup still holds the database"
+        );
+
+        *tests_startup_gate::HELD.lock().unwrap() = None;
+        wait_until_free(&probe);
+        probe.unlock().unwrap();
+        drop(probe);
+        let reopened = App::open(root.path()).await.unwrap();
+        let saved = reopened.engine().session(&interrupted.id).unwrap();
+        assert_eq!(saved.state, SessionState::Lost);
+        reopened.close().await.unwrap();
+    }
+}

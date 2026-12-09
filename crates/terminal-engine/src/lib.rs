@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    fs::File,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -205,6 +206,9 @@ struct Entry {
     // Serializes cleanup with explicit retries. Only this engine's owned scopes
     // can be pending, and the flag tracks whether the direct child was collected.
     pending_scope_cleanup: Mutex<Option<bool>>,
+    /// The cleanup error text last written into `session.error`, so a successful retry
+    /// can clear exactly that diagnostic and keep unrelated session errors.
+    scope_diagnostic: Mutex<Option<String>>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
 }
 
@@ -385,7 +389,13 @@ impl LifecycleUpdate {
     /// Fails a request that was never submitted, without logging.
     pub fn cancel(self, reason: &'static str) {
         if let Target::Session { entry, .. } = &self.target {
-            entry.state.lock().unwrap().persistence_error = Some(reason);
+            let mut state = entry.state.lock().unwrap();
+            state.persistence_error = Some(reason);
+            // A discarded deferred update no longer owns the session's retry slot.
+            // Nothing else will requeue it, so keeping the reservation would strand it.
+            if self.deferred {
+                state.retry = Retry::Idle;
+            }
         }
         if let Some(ack) = self.ack {
             let _ = ack.send(Err(anyhow::anyhow!(reason)));
@@ -528,6 +538,66 @@ fn queue_error(error: async_mpsc::error::TrySendError<LifecycleUpdate>) -> &'sta
 }
 
 impl Entry {
+    /// Queues the session's current state for persistence. A full queue defers the write
+    /// to the consumer; the returned message reports the failure.
+    fn queue_snapshot(self: &Arc<Self>, state: &mut State) -> Option<&'static str> {
+        let sequence = self.update_sequence.fetch_add(1, Ordering::Relaxed);
+        let update = LifecycleUpdate {
+            sequence,
+            deferred: false,
+            target: Target::Session {
+                entry: Arc::clone(self),
+                rename: None,
+            },
+            ack: None,
+        };
+        let queue_failure = self.updates.try_send(update).err().map(queue_error);
+        if let Some(message) = queue_failure {
+            state.persistence_error = Some(message);
+            // A full queue defers the write; the consumer retries it from the
+            // current state. A closed queue has no consumer left to retry it.
+            if message == QUEUE_FULL
+                && let Some(unqueued) = self.unqueued.upgrade()
+            {
+                let mut entries = unqueued.entries.lock().unwrap();
+                if !self.updates.is_closed() {
+                    match state.retry {
+                        Retry::Idle => {
+                            state.retry = Retry::Queued;
+                            debug_assert!(entries.len() < LIVE_LIMIT);
+                            entries.push_back((sequence, Arc::clone(self)));
+                            unqueued.ready.notify_one();
+                        }
+                        Retry::Snapshotted => state.retry = Retry::Superseded,
+                        Retry::Queued | Retry::Superseded => {}
+                    }
+                }
+            }
+        }
+        queue_failure
+    }
+
+    /// Clears the cleanup diagnostic after a successful retry. Unrelated session errors stay.
+    fn clear_scope_diagnostic(self: &Arc<Self>) {
+        let Some(cleanup) = self.scope_diagnostic.lock().unwrap().take() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        let Some(error) = state.session.error.clone() else {
+            return;
+        };
+        let remaining = if error == cleanup {
+            None
+        } else if let Some(prefix) = error.strip_suffix(&format!(". {cleanup}")) {
+            Some(prefix.to_owned()).filter(|prefix| !prefix.is_empty())
+        } else {
+            return;
+        };
+        state.session.error = remaining;
+        // Persist the cleared diagnostic so a restart does not show it again.
+        let _ = self.queue_snapshot(&mut state);
+    }
+
     fn transition(
         self: &Arc<Self>,
         next: SessionState,
@@ -548,39 +618,7 @@ impl Entry {
             }
             // Queue snapshots in state-transition order. PTY ownership and exit
             // bookkeeping must continue even when persistence cannot accept a write.
-            let sequence = self.update_sequence.fetch_add(1, Ordering::Relaxed);
-            let update = LifecycleUpdate {
-                sequence,
-                deferred: false,
-                target: Target::Session {
-                    entry: Arc::clone(self),
-                    rename: None,
-                },
-                ack: None,
-            };
-            let queue_failure = self.updates.try_send(update).err().map(queue_error);
-            if let Some(message) = queue_failure {
-                state.persistence_error = Some(message);
-                // A full queue defers the write; the consumer retries it from the
-                // current state. A closed queue has no consumer left to retry it.
-                if message == QUEUE_FULL
-                    && let Some(unqueued) = self.unqueued.upgrade()
-                {
-                    let mut entries = unqueued.entries.lock().unwrap();
-                    if !self.updates.is_closed() {
-                        match state.retry {
-                            Retry::Idle => {
-                                state.retry = Retry::Queued;
-                                debug_assert!(entries.len() < LIVE_LIMIT);
-                                entries.push_back((sequence, Arc::clone(self)));
-                                unqueued.ready.notify_one();
-                            }
-                            Retry::Snapshotted => state.retry = Retry::Superseded,
-                            Retry::Queued | Retry::Superseded => {}
-                        }
-                    }
-                }
-            }
+            let queue_failure = self.queue_snapshot(&mut state);
             (
                 state.session.id.clone(),
                 next.finished() && !state.output.is_empty(),
@@ -735,6 +773,9 @@ pub struct Engine {
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
     spawn_supervisor: test_support::SpawnSupervisor,
     check_collection: pty::CheckCollection,
+    /// The data directory lease. Each supervisor holds a duplicate until it finishes,
+    /// so the lock outlives the async owner that was cancelled before the spawn.
+    lease: OnceLock<File>,
 }
 
 impl Engine {
@@ -761,6 +802,7 @@ impl Engine {
             ended_output: Arc::default(),
             spawn_supervisor: std::thread::Builder::spawn,
             check_collection: |child| child.try_wait(),
+            lease: OnceLock::new(),
         };
         for session in history {
             engine.insert(&mut engine.sessions.lock().unwrap(), session);
@@ -796,9 +838,16 @@ impl Engine {
                 scope_invocation: OnceLock::new(),
                 scope_cleanup_pending: AtomicBool::new(false),
                 pending_scope_cleanup: Mutex::new(None),
+                scope_diagnostic: Mutex::new(None),
                 ended_output: Arc::clone(&self.ended_output),
             }),
         );
+    }
+
+    /// Keeps the data directory lease alive through every supervisor this engine starts.
+    pub fn retain_lease(&self, lease: File) {
+        // A second lease is never installed; the first one already covers the directory.
+        let _ = self.lease.set(lease);
     }
 
     pub fn register(&self, name: &str, mut launch: Launch) -> Result<Session> {
@@ -862,6 +911,13 @@ impl Engine {
                 ),
             "Environment overrides require a run profile"
         );
+        // Duplicate before any state change so a failure leaves the session untouched.
+        let lease = self
+            .lease
+            .get()
+            .map(File::try_clone)
+            .transpose()
+            .context("Duplicate the data directory lease")?;
         entry.transition(SessionState::Starting, |_| {})?;
         let (tx, rx) = mpsc::sync_channel(64);
         let launch = {
@@ -878,6 +934,8 @@ impl Engine {
         match (self.spawn_supervisor)(
             std::thread::Builder::new().name("devdeck-pty".into()),
             Box::new(move || {
+                // Released last: the lease covers the child until its cleanup finishes.
+                let _lease = lease;
                 let mut pending = worker.pending_scope_cleanup.lock().unwrap();
                 let cleanup = pty::run(
                     &worker,
@@ -1106,6 +1164,7 @@ impl Engine {
             let mut pending = entry.pending_scope_cleanup.lock().unwrap();
             if let Some(child_collected) = *pending {
                 pty::retry_scope_cleanup(&entry, &manager, deadline)?;
+                entry.clear_scope_diagnostic();
                 *pending = None;
                 entry.scope_cleanup_pending.store(false, Ordering::Release);
                 if child_collected {
@@ -1843,5 +1902,100 @@ exit 0
         let error = engine.read(&session.id, 6).await.err().unwrap();
         assert!(error.to_string().contains("offset"));
         assert!(engine.read(&session.id, u64::MAX).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_regressions {
+    use super::*;
+
+    /// BL-020: a deferred update discarded at the deadline releases its retry reservation,
+    /// so a later successful final batch cannot leave the session reserved with nothing queued.
+    #[tokio::test]
+    async fn cancelled_deferred_update_releases_its_retry_reservation() {
+        let (engine, mut changes) = Engine::new(Vec::new());
+        let session = engine
+            .register(
+                "deferred",
+                Launch::shell(std::env::temp_dir(), "/bin/sh".into()),
+            )
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        entry.state.lock().unwrap().retry = Retry::Queued;
+        engine.unqueued.requeue(&entry);
+
+        let update = changes.recv().await.unwrap();
+        assert!(update.deferred);
+        update.cancel("Terminal persistence is degraded");
+
+        assert!(entry.state.lock().unwrap().retry == Retry::Idle);
+        assert!(changes.is_empty());
+    }
+
+    /// BL-041: a retry of a pending scope cleanup that succeeds clears the cleanup
+    /// diagnostic it resolves, persists the cleared state, and keeps an unrelated error.
+    #[tokio::test]
+    async fn successful_cleanup_retry_clears_only_the_resolved_diagnostic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("devdeck-bl041-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let count = root.join("count");
+        let ctl = root.join("ctl");
+        // The first two stop attempts fail; later attempts succeed.
+        std::fs::write(
+            &ctl,
+            format!(
+                "#!/bin/sh\ncase \"$2\" in\n show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';;\n kill|stop)\n  n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'\n  if [ $n -le 2 ]; then echo transient >&2; exit 1; fi;;\nesac\nexit 0\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (engine, mut changes) = Engine::with_scope_manager(
+            Vec::new(),
+            ScopeManager {
+                run: root.join("unused-run"),
+                ctl,
+            },
+        );
+        let session = engine
+            .register(
+                "cleanup",
+                Launch::shell(std::env::temp_dir(), "/bin/sh".into()),
+            )
+            .unwrap();
+        let entry = engine.entry(&session.id).unwrap();
+        // The state an earlier failed cleanup left behind: the session exited, its scope is
+        // still pending, and the cleanup error is joined with an unrelated failure.
+        entry
+            .scope_invocation
+            .set("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
+            .unwrap();
+        {
+            let mut state = entry.state.lock().unwrap();
+            state.session.state = SessionState::Exited;
+            state.session.error = Some("pty read failed. scope still active".into());
+        }
+        *entry.scope_diagnostic.lock().unwrap() = Some("scope still active".into());
+        *entry.pending_scope_cleanup.lock().unwrap() = Some(false);
+        entry.scope_cleanup_pending.store(true, Ordering::Release);
+
+        // The retry path: stop waits for the pending cleanup, which succeeds on a later attempt.
+        engine.stop(&session.id).await.unwrap();
+
+        assert_eq!(
+            entry.state.lock().unwrap().session.error.as_deref(),
+            Some("pty read failed")
+        );
+        let update = changes
+            .try_recv()
+            .expect("the cleared state must be queued");
+        assert_eq!(
+            update.sessions()[0].error.as_deref(),
+            Some("pty read failed")
+        );
+        assert!(!entry.scope_cleanup_pending.load(Ordering::Acquire));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

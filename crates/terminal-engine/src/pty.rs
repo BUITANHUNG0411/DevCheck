@@ -195,6 +195,7 @@ pub(super) fn run(
     let scope_stopped = cleanup.is_ok();
     let error = if let Err(cleanup) = cleanup {
         tracing::error!(%cleanup, "Terminal scope could not be stopped");
+        *entry.scope_diagnostic.lock().unwrap() = Some(cleanup.to_string());
         format!("{error}. {cleanup}")
     } else {
         error.to_string()
@@ -1166,10 +1167,12 @@ fn finish(
     } else {
         SessionState::Exited
     };
+    let diagnostic = cleanup.as_ref().err().map(ToString::to_string);
+    *entry.scope_diagnostic.lock().unwrap() = diagnostic.clone();
     entry.transition(next, |session| {
         session.exit_signal = exit.signal().map(str::to_owned);
         session.exit_code = session.exit_signal.is_none().then(|| exit.exit_code());
-        session.error = cleanup.as_ref().err().map(ToString::to_string);
+        session.error = diagnostic;
     })?;
     match cleanup {
         Ok(()) => Ok(true),

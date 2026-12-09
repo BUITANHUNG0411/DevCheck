@@ -1,4 +1,4 @@
-use super::{App, Core, finish_shutdown, with_commands};
+use super::{App, Core, active_app, finish_shutdown, with_commands};
 use std::{path::PathBuf, process::Command, time::Duration};
 use tauri::{
     Manager, WebviewWindow, WebviewWindowBuilder,
@@ -59,7 +59,7 @@ for index in range(51):
     fn host(&self) -> tauri::App<MockRuntime> {
         let core = block_on(App::open(&self.0)).unwrap();
         with_commands(mock_builder())
-            .manage(Core::new(Some(core)))
+            .manage(Core::new(Some(std::sync::Arc::new(core))))
             .build(tauri::generate_context!())
             .unwrap()
     }
@@ -555,4 +555,29 @@ fn every_registered_command_is_denied_outside_the_main_window() {
         assert!(error.contains("not allowed"), "{command}: {error}");
     }
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
+
+/// BL-049 follow-up: a command parked while holding its app handle must not keep shutdown
+/// waiting past the bound, and shutdown reports the skipped reconciliation.
+#[test]
+fn shutdown_gives_up_on_a_parked_handler_within_the_bound() {
+    let database = Database::new();
+    let app = database.host();
+    let handle = app.handle().clone();
+    // Stands in for a handler blocked on a filesystem probe on a dead mount.
+    let parked = block_on(active_app(&handle.state::<Core>())).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let shutdown = spawn(async move {
+        let result = finish_shutdown(&handle.state::<Core>()).await;
+        let _ = done.send(());
+        result
+    });
+    let started = std::time::Instant::now();
+    finished
+        .recv_timeout(Duration::from_secs(15))
+        .expect("shutdown waited past its bound for a parked handler");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let error = block_on(shutdown).unwrap().unwrap_err();
+    assert!(format!("{error:#}").contains("skipped SQLite reconciliation"));
+    drop(parked);
 }
