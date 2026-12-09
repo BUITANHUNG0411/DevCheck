@@ -8,12 +8,12 @@ Status: PASS = ran and passed; FAIL = ran and failed (defect); BLOCKED = not dri
 
 | Item | Gate | Checks |
 | --- | --- | --- |
-| A1 | PASS | 31 |
+| A1 | PASS | 33 |
 | A2 | PASS | 3 |
 | A3 | PASS | 4 |
 | A4 | PASS | 15 |
 | A5 | PASS | 9 |
-| A6 | PASS | 4 |
+| A6 | PASS | 5 |
 
 ## Checks
 
@@ -37,6 +37,8 @@ Status: PASS = ran and passed; FAIL = ran and failed (defect); BLOCKED = not dri
 | A1 | R3: closing a pane preserves its session | - | PASS | closing pane 2 kept session pane-b running |
 | A1 | R3: paste into a live terminal reaches the PTY | - | PASS | pasted text reached the PTY (echoed) and the shell ran it (output 'MARK24X') |
 | A1 | R3: copy the terminal selection | - | PASS | selection from the terminal screen copied via the copy control; it contains the shell output |
+| A1 | R3: 'Paste into terminal' button reaches the PTY | - | PASS | clipboard text delivered by the 'Paste into terminal' control reached the PTY (echoed) |
+| A1 | R2: reduced motion stops the xterm cursor blink | - | PASS | with reduced motion forced on, a new focused terminal draws a cursor without xterm-cursor-blink |
 | A1 | R7: AI CLI discovery reports Codex available | - | PASS | synthetic codex discovered at bin/codex; 'Launch Codex' offered (not launched) |
 | A1 | R8: headless runs open for the project | - | PASS | headless runs opened for the synthetic repository |
 | A1 | R8: prepare, approve, worker completes, review diff | - | PASS | worker completed; reviewed diff shows the README change and not the prompt |
@@ -78,12 +80,13 @@ Status: PASS = ran and passed; FAIL = ran and failed (defect); BLOCKED = not dri
 | A4 | WCAG 1.4.3 text contrast (System) | 1.4.3 | PASS | 46 elements checked on Overview and Settings; none offending |
 | A4 | WCAG 1.4.11 focus indicator contrast (System) | 1.4.11 | PASS | 21 elements checked on Overview and Settings; none offending |
 | A4 | WCAG 4.1.2 accessible names (System) | 4.1.2 | PASS | 21 elements checked on Overview and Settings; none offending |
-| A5 | IPC non-main window and invalid input (cargo test) | SECURITY | PASS | cargo test -p devdeck-desktop: 12 passed, 0 failed (IPC main-window and validation tests) |
+| A5 | IPC non-main window and invalid input (cargo test) | SECURITY | PASS | cargo test -p devdeck-desktop: 18 passed, 0 failed (IPC main-window and validation tests) |
 | A5 | Non-main window IPC denied (native) | SECURITY | PASS | terminal_list rejected from the non-main window |
 | A5 | Terminal output absent from SQLite and logs | SECURITY | PASS | synthetic terminal output marker absent from DevDeck data, state, config, cache, app.log and webdriver.log; the child shell's own HOME history is excluded by design |
 | A6 | Terminal session not running after restart | A6 | PASS | terminal recovered in state lost (shipped restart state for a killed PTY) |
 | A6 | Nothing executes twice | A6 | PASS | probe command ran once and the worker has a single attempt across the kill and restart; the sandboxed fake cannot write the host run log, so executions are counted by attempts |
 | A6 | Headless run interrupted, not running | A6 | PASS | headless run marked interrupted; no worker process left |
+| A6 | Scheduled worker gone, attempt not replayed | A6 | PASS | scheduled attempt interrupted once (task state interrupted); no worker process left and the attempt was not replayed |
 | A6 | Focus timer interrupted, no time added | A6 | PASS | focus timer not running; history shows an interrupted session |
 
 ## Defects (A7)
