@@ -238,8 +238,9 @@ TERM_GRACE = 30  # Seconds a timed-out child gets to run its own cleanup after S
 
 def stop_child_group(process, grace):
     """Stop a child's process group: SIGTERM first so its cleanup runs (tauri-driver, the app
-    and devdeck-*.scope units), then SIGKILL once the grace period has passed.
-    Returns (out, err, killed) where killed says whether SIGKILL was needed."""
+    and devdeck-*.scope units), then SIGKILL once the grace period has passed. The group is
+    always swept with SIGKILL after the leader exits, so members that ignore SIGTERM do not
+    survive. Returns (out, err, killed) where killed says whether the leader needed SIGKILL."""
     def signal_group(sig):
         try:
             os.killpg(process.pid, sig)
@@ -249,6 +250,7 @@ def stop_child_group(process, grace):
     signal_group(signal.SIGTERM)
     try:
         out, err = process.communicate(timeout=grace)
+        signal_group(signal.SIGKILL)
         return out, err, False
     except subprocess.TimeoutExpired:
         signal_group(signal.SIGKILL)

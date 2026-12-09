@@ -52,6 +52,42 @@ class ChildStopTests(unittest.TestCase):
         self.assertFalse(killed)
         self.assertEqual(process.returncode, -signal.SIGTERM)
 
+    def test_group_member_ignoring_sigterm_does_not_survive_leader_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "member.pid"
+            leader = (
+                "import subprocess, sys, time\n"
+                f"member = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"open({str(pid_file)!r}, 'w').write(str(member.pid))\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(300)\n"
+            )
+            process = subprocess.Popen([sys.executable, "-c", leader],
+                                       start_new_session=True, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True)
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), "member.pid was never written")
+            member_pid = int(pid_file.read_text())
+            time.sleep(0.3)
+            _, _, killed = task.stop_child_group(process, grace=10)
+            self.assertFalse(killed)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                stat_path = Path(f"/proc/{member_pid}/stat")
+                if not stat_path.exists():
+                    break
+                state = stat_path.read_text().rsplit(") ", 1)[1].split()[0]
+                if state == "Z":
+                    break
+                time.sleep(0.05)
+            stat_path = Path(f"/proc/{member_pid}/stat")
+            gone = not stat_path.exists() or stat_path.read_text().rsplit(") ", 1)[1].split()[0] == "Z"
+            self.assertTrue(gone, f"member {member_pid} survived the group sweep")
+
 
 if __name__ == "__main__":
     unittest.main()

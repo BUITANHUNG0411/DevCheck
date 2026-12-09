@@ -195,3 +195,28 @@ class RpmVerifierTests(unittest.TestCase):
     def test_entry_point_fails_when_publication_is_removed(self):
         with self.assertRaisesRegex(ValueError, "A5 RPM and adjacent checksum were not published"):
             self.run_entry_point(publish=Mock())
+
+    def test_publish_interrupted_after_rpm_leaves_no_stale_checksum(self):
+        publish = runpy.run_path(str(VERIFIER))["publish"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            output.mkdir()
+            (output / "x.rpm").write_bytes(b"old")
+            (output / "x.rpm.sha256").write_text("olddigest  x.rpm\n", encoding="ascii")
+            candidate_dir = Path(directory) / "candidate"
+            candidate_dir.mkdir()
+            candidate = candidate_dir / "x.rpm"
+            candidate.write_bytes(b"new")
+
+            real_replace = Path.replace
+
+            def replace(path, target):
+                if path.name.endswith(".rpm"):
+                    return real_replace(path, target)
+                raise KeyboardInterrupt()
+
+            with patch.object(Path, "replace", autospec=True, side_effect=replace):
+                with self.assertRaises(KeyboardInterrupt):
+                    publish(candidate, output)
+            self.assertEqual((output / "x.rpm").read_bytes(), b"new")
+            self.assertFalse((output / "x.rpm.sha256").exists())

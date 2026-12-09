@@ -43,6 +43,9 @@ REDACTIONS = [
      r"\1\2[REDACTED]"),
     ("provider-token", re.compile(r"\b(sk|pk|rk|ghp|gho|ghu|ghs|github_pat|xox[abp])[-_][A-Za-z0-9_-]{8,}"),
      "[REDACTED:token]"),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"), "[REDACTED:token]"),
+    ("session-token", re.compile(r"\bsess-[A-Za-z0-9_-]{8,}"), "[REDACTED:token]"),
+    ("hex", re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[REDACTED:hex]"),
     ("uuid", re.compile(
         r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
      "[REDACTED:id]"),

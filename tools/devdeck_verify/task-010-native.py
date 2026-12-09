@@ -3,6 +3,7 @@
 
 import ctypes as x11
 from contextlib import closing, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -642,6 +643,21 @@ def run_native(binary, display, main_title, *, deadline_case, exercise=scenario)
                 cleanup("native session", lambda: cleanup_native(cleanup, driver, process, directory, units))
 
 
+def source_fingerprint():
+    """Identity of the source being verified: HEAD plus uncommitted tracked and untracked changes."""
+    root = ROOT
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    diff = subprocess.check_output(["git", "diff", "HEAD", "--binary"], cwd=root)
+    digest = hashlib.sha256(diff)
+    names = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root)
+    for name in sorted(names.split(b"\0")):
+        path = root / os.fsdecode(name)
+        if name and path.is_file():
+            digest.update(name + b"\0")
+            digest.update(path.read_bytes())
+    return f"{head} {digest.hexdigest()}"
+
+
 def build_native(directory, *, offline=False):
     """Build the native test binary, or reuse one built earlier in a shared directory.
 
@@ -651,12 +667,16 @@ def build_native(directory, *, offline=False):
     passes the same overlay and probe, so one binary serves all of them. Without the variable
     the build goes into `directory`, as before."""
     shared = os.environ.get(SHARED_BUILD)
+    fingerprint = None
     if shared:
         directory = Path(shared)
         require(directory.is_absolute(), f"{SHARED_BUILD} must be an absolute directory")
         binary = directory / "cargo/debug/devdeck-desktop"
         marker = directory / "main-title"
-        if os.access(binary, os.X_OK) and marker.is_file():
+        source = directory / "source"
+        fingerprint = source_fingerprint()
+        if (os.access(binary, os.X_OK) and marker.is_file()
+                and source.is_file() and source.read_text() == fingerprint):
             return binary, marker.read_text()
     assets = directory / "dist"
     subprocess.run(["node", "--input-type=module", "-e", """
@@ -695,6 +715,7 @@ await build({
     require(os.access(binary, os.X_OK), f"Desktop binary was not built: {binary}")
     if shared:
         marker.write_text(main_title)
+        (directory / "source").write_text(fingerprint)
     return binary, main_title
 
 

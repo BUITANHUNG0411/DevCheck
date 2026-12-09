@@ -151,9 +151,11 @@ class SharedBuildTests(unittest.TestCase):
             binary.write_text("#!/bin/sh\n")
             binary.chmod(0o755)
             (shared / "main-title").write_text("DevDeck")
+            (shared / "source").write_text("src-1")
             calls = []
             with mock.patch.dict(os.environ, {native.SHARED_BUILD: str(shared)}), \
-                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)):
+                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)), \
+                    mock.patch.object(native, "source_fingerprint", return_value="src-1"):
                 got = native.build_native(Path(tempfile.gettempdir()) / "unused-scratch")
             self.assertEqual(got, (binary, "DevDeck"))
             self.assertEqual(calls, [])
@@ -164,9 +166,11 @@ class SharedBuildTests(unittest.TestCase):
             shared = Path(root)
             calls = []
             with mock.patch.dict(os.environ, {native.SHARED_BUILD: str(shared)}), \
-                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)):
+                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)), \
+                    mock.patch.object(native, "source_fingerprint", return_value="src-1"):
                 first = native.build_native(Path(root) / "scratch-a")
                 self.assertEqual((shared / "main-title").read_text(), first[1])
+                self.assertEqual((shared / "source").read_text(), "src-1")
                 self.assertEqual(sum(c[0] == "cargo" for c in calls), 1)
                 calls.clear()
                 second = native.build_native(Path(root) / "scratch-b")
@@ -181,10 +185,12 @@ class SharedBuildTests(unittest.TestCase):
             (shared / "main-title").write_text("stale")
             calls = []
             with mock.patch.dict(os.environ, {native.SHARED_BUILD: str(shared)}), \
-                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)):
+                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)), \
+                    mock.patch.object(native, "source_fingerprint", return_value="src-1"):
                 native.build_native(Path(root) / "scratch")
             cargo = next(c for c in calls if c[0] == "cargo")
             self.assertEqual(cargo[cargo.index("--target-dir") + 1], str(shared / "cargo"))
+            self.assertEqual((shared / "source").read_text(), "src-1")
 
     def test_without_the_variable_the_build_stays_in_the_given_directory(self):
         native = task.native
@@ -192,7 +198,8 @@ class SharedBuildTests(unittest.TestCase):
             scratch = Path(root) / "scratch"
             calls = []
             with mock.patch.dict(os.environ, {}, clear=False), \
-                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)):
+                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)), \
+                    mock.patch.object(native, "source_fingerprint", return_value="src-1"):
                 os.environ.pop(native.SHARED_BUILD, None)
                 native.build_native(scratch)
             node = next(c for c in calls if c[0] == "node")
@@ -204,10 +211,29 @@ class SharedBuildTests(unittest.TestCase):
     def test_relative_shared_directory_is_rejected(self):
         native = task.native
         with mock.patch.dict(os.environ, {native.SHARED_BUILD: "relative/dir"}), \
-                mock.patch.object(native.subprocess, "run") as run:
+                mock.patch.object(native.subprocess, "run") as run, \
+                mock.patch.object(native, "source_fingerprint", return_value="src-1"):
             with self.assertRaises(RuntimeError):
                 native.build_native(Path(tempfile.gettempdir()))
             run.assert_not_called()
+
+    def test_reuse_is_refused_when_the_source_changed(self):
+        native = task.native
+        with tempfile.TemporaryDirectory() as root:
+            shared = Path(root)
+            binary = shared / "cargo/debug/devdeck-desktop"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            (shared / "main-title").write_text("DevDeck")
+            (shared / "source").write_text("src-old")
+            calls = []
+            with mock.patch.dict(os.environ, {native.SHARED_BUILD: str(shared)}), \
+                    mock.patch.object(native.subprocess, "run", side_effect=self.fake_build(calls)), \
+                    mock.patch.object(native, "source_fingerprint", return_value="src-new"):
+                native.build_native(Path(root) / "scratch")
+            self.assertEqual(sum(c[0] == "cargo" for c in calls), 1)
+            self.assertEqual((shared / "source").read_text(), "src-new")
 
     def test_preset_variable_is_left_to_its_owner(self):
         calls = []
@@ -218,6 +244,25 @@ class SharedBuildTests(unittest.TestCase):
                 self.assertEqual(os.environ[task.native.SHARED_BUILD], root)
             self.assertEqual(run.call_count, 0)
         self.assertEqual(calls, [])
+
+
+class SourceFingerprintTests(unittest.TestCase):
+    def test_source_fingerprint_changes_with_untracked_and_tracked_edits(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+            (Path(root) / "a.txt").write_text("one")
+            subprocess.run(["git", "add", "a.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+            with mock.patch.object(task.native, "ROOT", Path(root)):
+                f1 = task.native.source_fingerprint()
+                (Path(root) / "b.txt").write_text("untracked")
+                f2 = task.native.source_fingerprint()
+                (Path(root) / "a.txt").write_text("two")
+                f3 = task.native.source_fingerprint()
+            self.assertNotEqual(f2, f1)
+            self.assertNotEqual(f3, f2)
 
 
 class NowPlayingTests(unittest.TestCase):

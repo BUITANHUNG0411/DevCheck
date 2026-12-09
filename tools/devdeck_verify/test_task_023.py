@@ -18,6 +18,9 @@ SECRET_SAMPLE = (
     # Built at runtime so repository secret scanners do not flag these synthetic samples.
     "key " + "sk" + "-proj-AbCdEf0123456789XyZ and Authorization: Bearer abc.def.ghi-123\n"
     "account org-Qz81LmNo2233 " + "api" + "_key=supersecretvalue\n"
+    "token " + "ey" + "J" + "hbGciOiJIUzI1NiJ9" + "." + "ey" + "JzdWIiOiJ0ZXN0In0" + "." + "c2lnbmF0dXJlLXRlc3Q"
+    " session " + "sess" + "-AbCd1234EfGh5678"
+    " hex " + "0123456789abcdef" * 2 + "01234567\n"
 )
 
 
@@ -26,12 +29,15 @@ class RedactionTests(unittest.TestCase):
         redacted = live.redact(SECRET_SAMPLE)
         for raw in ("person@example.invalid", "/home/exampleuser", "3f2b8c1e-9a4d-4b7e-8f10-2c5d6e7f8a9b",
                     "sk-proj-AbCdEf0123456789XyZ", "abc.def.ghi-123", "org-Qz81LmNo2233",
-                    "supersecretvalue"):
+                    "supersecretvalue",
+                    "ey" + "J" + "hbGciOiJIUzI1NiJ9" + "." + "ey" + "JzdWIiOiJ0ZXN0In0" + "." + "c2lnbmF0dXJlLXRlc3Q",
+                    "sess" + "-AbCd1234EfGh5678", "0123456789abcdef" * 2 + "01234567"):
             self.assertNotIn(raw, redacted)
         self.assertIn("[REDACTED:email]", redacted)
         self.assertIn("[REDACTED:id]", redacted)
         self.assertIn("[REDACTED:token]", redacted)
         self.assertIn("[REDACTED:account]", redacted)
+        self.assertIn("[REDACTED:hex]", redacted)
         self.assertIn("~/Projects", redacted)
 
     def test_self_check_reports_remaining_patterns_on_raw_text(self):

@@ -164,6 +164,7 @@ def publish(candidate, output):
         shutil.copy2(candidate, staged_rpm)
         staged_checksum.write_text(manifest, encoding="ascii")
         subprocess.run(["sha256sum", "--check", staged_checksum.name], cwd=directory, check=True)
+        checksum.unlink(missing_ok=True)
         staged_rpm.replace(rpm)
         staged_checksum.replace(checksum)
     subprocess.run(["sha256sum", "--check", checksum.name], cwd=output, check=True)

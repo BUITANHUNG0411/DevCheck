@@ -2,7 +2,9 @@
 
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -122,6 +124,26 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(summarize(partial)["A1"], "PASS")
         self.assertEqual(summarize(partial)["A4"], "NOT RUN")
 
+    def test_duplicate_pass_cannot_stand_in_for_a_missing_step(self):
+        module = load()
+        summarize = module["summarize"]
+        required = module["REQUIRED"]
+        first, second = required["A4"]
+        self.assertNotEqual(first, second)
+        steps = [{"item": first, "status": "PASS", "evidence": ""},
+                 {"item": first, "status": "PASS", "evidence": ""}]
+        self.assertEqual(summarize(steps)["A4"], "NOT RUN")
+
+    def test_duplicate_records_for_one_step_are_not_pass(self):
+        module = load()
+        summarize = module["summarize"]
+        required = module["REQUIRED"]
+        steps = []
+        for step_id in required["A4"]:
+            steps.append({"item": step_id, "status": "PASS", "evidence": ""})
+            steps.append({"item": step_id, "status": "PASS", "evidence": ""})
+        self.assertEqual(summarize(steps)["A4"], "NOT RUN")
+
     def test_a_failed_step_fails_its_item_and_never_passes(self):
         summarize = load()["summarize"]
         steps = [{"item": "A4-upgrade", "status": "PASS", "evidence": ""},
@@ -142,6 +164,88 @@ class VerifierTests(unittest.TestCase):
         steps = [{"item": "A3", "status": "PASS", "evidence": ""}]
         self.assertEqual(summarize(steps)["A3"], "PASS")
         self.assertEqual(summarize([])["A3"], "NOT RUN")
+
+    def test_install_commands_never_disable_repository_signature_checks(self):
+        text = VERIFIER.read_text()
+        self.assertNotIn("--nogpgcheck", text)
+        for line in text.splitlines():
+            if '"dnf"' in line and ("install" in line or "upgrade" in line) and "/stage/" in line:
+                self.assertIn("--setopt=localpkg_gpgcheck=0", line)
+
+    def test_verify_exits_nonzero_when_any_reason_fails(self):
+        verify = load()["verify"]
+        with tempfile.TemporaryDirectory(prefix="devdeck-task-027-test-") as directory:
+            base = Path(directory)
+            state = base / "state"
+            stage = base / "stage"
+            out = base / "out"
+            out.mkdir()
+            manifest = {}
+            roles = {"previous": {"sha256": "a"}, "current": {"sha256": "b"}}
+            patched = {"host_stage": lambda run: (manifest, roles, stage, out),
+                       "run_phase": lambda *args, **kwargs: 0,
+                       "STATE": state}
+            with mock.patch.dict(verify.__globals__, patched):
+                with mock.patch.dict(verify.__globals__, {"write_results": lambda *args: ({"A1": "FAIL"}, ["A1 is FAIL"])}):
+                    with self.assertRaises(SystemExit) as raised:
+                        verify()
+                self.assertIn("A1 is FAIL", str(raised.exception))
+                with mock.patch.dict(verify.__globals__, {"write_results": lambda *args: ({"A1": "PASS"}, [])}):
+                    verify()
+
+
+class QuitTests(unittest.TestCase):
+    """quit_app closes the window and waits for exit before the WebDriver session is deleted."""
+
+    class Driver:
+        def __init__(self, calls):
+            self.calls = calls
+
+        def close(self):
+            self.calls.append("drv.close")
+
+    def run_quit(self, stat_sequence):
+        module = load()
+        quit_app = module["quit_app"]
+        calls = []
+        stats = iter(stat_sequence)
+        patched = {
+            "devdeck_processes": lambda: ["42"],
+            "x11_request_close": lambda pid: calls.append(("x11", pid)) or 1,
+            "proc_stat": lambda pid: next(stats),
+            "time": mock.Mock(monotonic=lambda: 0.0, sleep=lambda seconds: None),
+        }
+        with mock.patch.dict(quit_app.__globals__, patched):
+            return quit_app(self.Driver(calls)), calls
+
+    def test_window_close_happens_before_the_session_is_deleted(self):
+        status, calls = self.run_quit([("S", 0), None])
+        self.assertEqual(calls, [("x11", 42), "drv.close"])
+        self.assertIsNone(status)
+
+    def test_normal_zombie_exit_is_accepted_and_closes_the_session_after_it(self):
+        status, calls = self.run_quit([("Z", 0)])
+        self.assertEqual(status, 0)
+        self.assertEqual(calls, [("x11", 42), "drv.close"])
+
+    def test_non_normal_exit_status_fails_the_quit(self):
+        module = load()
+        calls = []
+        patched = {
+            "devdeck_processes": lambda: ["42"],
+            "x11_request_close": lambda pid: calls.append(("x11", pid)) or 1,
+            "proc_stat": lambda pid: ("Z", 9),
+            "time": mock.Mock(monotonic=lambda: 0.0, sleep=lambda seconds: None),
+        }
+        with mock.patch.dict(module["quit_app"].__globals__, patched):
+            with self.assertRaises(module["StepFailed"]) as raised:
+                module["quit_app"](self.Driver(calls))
+        self.assertIn("wait status 9", str(raised.exception))
+        self.assertEqual(calls, [("x11", 42), "drv.close"])
+
+    def test_stat_parser_reads_exit_status_field(self):
+        text ="42 (devdeck-desktop) Z " + " ".join(["0"] * 48 + ["256"])
+        self.assertEqual(load()["parse_stat"](text), ("Z", 256))
 
 
 if __name__ == "__main__":

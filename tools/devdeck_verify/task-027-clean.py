@@ -11,6 +11,7 @@ Sub-commands:
 Never runs sudo. Containers are rootless podman and are removed after each run.
 """
 
+import ctypes
 import hashlib
 import io
 import json
@@ -398,13 +399,30 @@ window.__TAURI_INTERNALS__.invoke(command, args ?? {})
             self.session = None
 
 
+def parse_stat(text):
+    """(state, exit status) from /proc/PID/stat. Field 52 is the waitpid-style exit status, which the
+    kernel keeps only while the process is a zombie (state Z)."""
+    fields = text.rsplit(")", 1)[1].split()
+    return fields[0], int(fields[49])
+
+
+def proc_stat(pid):
+    try:
+        return parse_stat(Path(f"/proc/{pid}/stat").read_text())
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def devdeck_processes():
+    """Live devdeck-desktop processes. A zombie has already exited, so it is not reported here."""
     found = []
     for entry in Path("/proc").iterdir():
         if entry.name.isdecimal():
             try:
                 if (entry / "comm").read_text().strip() == "devdeck-desktop":
-                    found.append(entry.name)
+                    stat = proc_stat(entry.name)
+                    if stat is not None and stat[0] != "Z":
+                        found.append(entry.name)
             except OSError:
                 pass
     return found
@@ -421,9 +439,110 @@ def package_installed(name):
     return subprocess.run(["rpm", "-q", name], capture_output=True).returncode == 0
 
 
+class _X11CloseEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
+    ]
+
+
+class _X11Event(ctypes.Union):
+    _fields_ = [("storage", ctypes.c_long * 24)]
+
+
+def x11_request_close(pid):
+    """Send ICCCM WM_DELETE_WINDOW to each top-level X11 window of PID, which is what a window manager
+    sends when the user closes a window. The container's Xvfb runs no window manager, so the message goes
+    straight to the window. DevDeck's winit handler turns it into a normal close request. Returns the count."""
+    lib = ctypes.CDLL("libX11.so.6")
+    vp, ul, ci, cl = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long
+    ptr, byref = ctypes.POINTER, ctypes.byref
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = vp
+    lib.XDefaultRootWindow.argtypes = [vp]
+    lib.XDefaultRootWindow.restype = ul
+    lib.XInternAtom.argtypes = [vp, ctypes.c_char_p, ci]
+    lib.XInternAtom.restype = ul
+    lib.XQueryTree.argtypes = [vp, ul, ptr(ul), ptr(ul), ptr(ptr(ul)), ptr(ctypes.c_uint)]
+    lib.XQueryTree.restype = ci
+    lib.XGetWindowProperty.argtypes = [vp, ul, ul, cl, cl, ci, ul, ptr(ul), ptr(ci), ptr(ul), ptr(ul),
+                                       ptr(ptr(ctypes.c_ubyte))]
+    lib.XGetWindowProperty.restype = ci
+    lib.XFree.argtypes = [vp]
+    lib.XSendEvent.argtypes = [vp, ul, ci, cl, ptr(_X11Event)]
+    lib.XSendEvent.restype = ci
+    lib.XFlush.argtypes = [vp]
+    lib.XCloseDisplay.argtypes = [vp]
+    display = lib.XOpenDisplay(b":99")
+    require(display, "could not open X11 display :99 to close DevDeck's window")
+    try:
+        root = lib.XDefaultRootWindow(display)
+        atoms = {name: lib.XInternAtom(display, name, 0)
+                 for name in (b"_NET_WM_PID", b"WM_PROTOCOLS", b"WM_DELETE_WINDOW")}
+
+        def values(window, name):
+            kind, fmt, count, after = ul(), ci(), ul(), ul()
+            data = ptr(ctypes.c_ubyte)()
+            status = lib.XGetWindowProperty(display, window, atoms[name], 0, 1024, 0, 0,
+                                            byref(kind), byref(fmt), byref(count), byref(after), byref(data))
+            if status != 0 or not data or fmt.value != 32:
+                return []
+            items = ctypes.cast(data, ptr(ul))[:count.value]
+            lib.XFree(ctypes.cast(data, vp))
+            return items
+
+        children, count = ptr(ul)(), ctypes.c_uint()
+        returned_root, parent = ul(), ul()
+        require(lib.XQueryTree(display, root, byref(returned_root), byref(parent),
+                               byref(children), byref(count)), "XQueryTree failed on the root window")
+        windows = list(children[:count.value])
+        if children:
+            lib.XFree(ctypes.cast(children, vp))
+        targets = [window for window in windows
+                   if pid in values(window, b"_NET_WM_PID") and atoms[b"WM_DELETE_WINDOW"] in values(window, b"WM_PROTOCOLS")]
+        for window in targets:
+            close = _X11CloseEvent(33, 0, 1, display, window, atoms[b"WM_PROTOCOLS"], 32,
+                                   (atoms[b"WM_DELETE_WINDOW"], 0, 0, 0, 0))
+            event = _X11Event()
+            ctypes.memmove(byref(event), byref(close), ctypes.sizeof(close))
+            require(lib.XSendEvent(display, window, 0, 0, byref(event)), "XSendEvent failed")
+        lib.XFlush(display)
+        return len(targets)
+    finally:
+        lib.XCloseDisplay(display)
+
+
 def quit_app(drv):
+    """Quit DevDeck the way a user does: close its window and let DevDeck run its normal exit path (bounded
+    shutdown, scope cleanup). Only after the process has exited is the WebDriver session deleted. Deleting the
+    session first makes tauri-driver kill the process, which skips that exit path. Returns the observed exit
+    status, or None when the process was reaped before the verifier could read it."""
+    pids = devdeck_processes()
+    if len(pids) != 1:
+        raise StepFailed(f"expected exactly one devdeck-desktop process before quit, found {pids}")
+    pid = int(pids[0])
+    windows = x11_request_close(pid)
+    if windows == 0:
+        raise StepFailed(f"no X11 window owned by devdeck-desktop pid {pid} accepted a close request")
+    deadline = time.monotonic() + 60
+    status = None
+    while True:
+        stat = proc_stat(pid)
+        if stat is None:
+            break
+        if stat[0] == "Z":
+            status = stat[1]
+            break
+        if time.monotonic() >= deadline:
+            raise StepFailed(f"devdeck-desktop pid {pid} still running 60s after its window close request")
+        time.sleep(0.2)
     drv.close()
-    wait_for(lambda: not devdeck_processes(), 40, f"devdeck-desktop still running: {devdeck_processes()}")
+    if status not in (None, 0):
+        raise StepFailed(f"devdeck-desktop exited with wait status {status} after the window close, expected 0")
+    print(f"quit: closed {windows} DevDeck window(s) via WM_DELETE_WINDOW; exit status "
+          f"{'0' if status == 0 else 'not observed (reaped)'}")
+    return status
 
 
 def devdeck_scopes():
@@ -437,25 +556,44 @@ def owned_sleep_pids():
     return [line for line in output.split() if line]
 
 
+def hup_immune_pids():
+    output = sh(["pgrep", "-u", TESTER, "-f", "sleep 601"], check=False)
+    return [line for line in output.split() if line]
+
+
 def start_owned_terminal(drv):
-    """Start `sleep 600` in a DevDeck terminal and wait until it is visible as a devdeck-* scope and as a
-    TESTER process. Returns the scope list, so the A4 check cannot pass vacuously."""
+    """Start a `sleep 601` child detached with nohup plus `sleep 600` in a DevDeck terminal and wait until it is
+    visible as a devdeck-* scope, as a TESTER process and as a `sleep 601` process inside that scope. Returns the
+    scope list, so the A4 check cannot pass vacuously."""
     session = drv.ipc("terminal_create", {"name": "A4-owned-terminal", "cwd": str(HOME)})
-    drv.ipc("terminal_input", {"id": session["id"], "bytes": list(b"sleep 600\n")})
+    drv.ipc("terminal_input",
+            {"id": session["id"], "bytes": list(b"nohup sleep 601 >/dev/null 2>&1 & sleep 600\n")})
     def active():
         scopes = devdeck_scopes()
-        return scopes if scopes and owned_sleep_pids() else None
-    return wait_for(active, 30, "terminal running `sleep 600` never appeared as a devdeck-* scope and TESTER process")
+        pids = hup_immune_pids()
+        if not (scopes and owned_sleep_pids() and pids):
+            return None
+        for pid in pids:
+            try:
+                cgroup = Path(f"/proc/{pid}/cgroup").read_text()
+            except FileNotFoundError:
+                return None
+            if "devdeck-" not in cgroup or ".scope" not in cgroup:
+                return None
+        return scopes
+    return wait_for(active, 30, "terminal running `sleep 600` plus a nohup `sleep 601` never appeared as a "
+                                 "devdeck-* scope and TESTER processes with the HUP-immune child in the scope")
 
 
 def require_clean_after_quit():
     def clean():
-        return not devdeck_processes() and not devdeck_scopes() and not owned_sleep_pids()
+        return not devdeck_processes() and not devdeck_scopes() and not owned_sleep_pids() \
+            and not hup_immune_pids()
     try:
         wait_for(clean, 30, "")
     except StepFailed:
         raise StepFailed(f"leftover processes {devdeck_processes()}, scopes {devdeck_scopes()}, "
-                         f"sleep 600 pids {owned_sleep_pids()}")
+                         f"sleep 600 pids {owned_sleep_pids()}, sleep 601 pids {hup_immune_pids()}")
 
 
 def tree_hashes(roots):
@@ -537,10 +675,11 @@ def inside_upgrade(rec):
         rec.working = "A2-seed"
         project_id = seed(drv)
         snap_before = snapshot(drv, project_id)
-        require(snap_before["projects"] and snap_before["focus_history"], "seed data not visible over IPC")
+        empty = [key for key in ("projects", "profiles", "sessions", "focus_history") if not snap_before.get(key)]
+        require(not empty, f"seed data not visible over IPC: empty {', '.join(empty)}")
         rec.step("A2-seed", "PASS", f"seeded project, run profile, terminal run+exit, focus session; "
                  f"projects={len(snap_before['projects'])} profiles={len(snap_before['profiles'])} "
-                 f"focus={len(snap_before['focus_history'])}")
+                 f"sessions={len(snap_before['sessions'])} focus={len(snap_before['focus_history'])}")
         rec.working = "prev-quit"
         quit_app(drv)
         rec.step("prev-quit", "PASS", "previous build quit; no devdeck-desktop process")
@@ -583,8 +722,9 @@ def inside_upgrade(rec):
         rec.working = "A4-upgrade"
         require_clean_after_quit()
         rec.step("A4-upgrade", "PASS", f"after the upgraded 0.1.0 build launched and was used, a terminal running "
-                 f"`sleep 600` in scope {', '.join(owned_scopes)} was active before quit and is gone after quit; "
-                 f"no devdeck-desktop process, devdeck-* scope or sleep 600 process remains")
+                 f"`sleep 600` in scope {', '.join(owned_scopes)} was active before quit and is gone after quit, "
+                 f"plus a SIGHUP-immune `sleep 601` child in the same scope; "
+                 f"no devdeck-desktop process, devdeck-* scope or sleep 600/601 process remains")
 
         rec.working = "A5"
         digest = sh(["sha256sum", "/stage/current.rpm"]).split()[0]
@@ -626,8 +766,9 @@ def inside_clean(rec):
         quit_app(drv)
         require_clean_after_quit()
         rec.step("A4-clean", "PASS", f"after clean launch, a terminal running `sleep 600` in scope "
-                 f"{', '.join(owned_scopes)} was active before quit and is gone after quit; no devdeck-desktop "
-                 f"process, devdeck-* scope or sleep 600 process remains")
+                 f"{', '.join(owned_scopes)} was active before quit and is gone after quit, "
+                 f"plus a SIGHUP-immune `sleep 601` child in the same scope; no devdeck-desktop "
+                 f"process, devdeck-* scope or sleep 600/601 process remains")
     finally:
         driver.terminate()
         xvfb.terminate()
@@ -681,7 +822,7 @@ REQUIRED = {
 
 
 def summarize(steps):
-    """Map step records to A1-A6. PASS needs a PASS record for every required step id.
+    """Map step records to A1-A6. PASS needs exactly one PASS record for every required step id.
     A FAIL record for a required id makes the item FAIL. A BLOCKED record blocks every item
     that is not already PASS. A missing record is NOT RUN; nothing is ever PASS by default."""
     by_id = {}
@@ -690,9 +831,8 @@ def summarize(steps):
     blocked = any("BLOCKED" in statuses for statuses in by_id.values())
     result = {}
     for item, ids in REQUIRED.items():
-        statuses = [status for step_id in ids for status in by_id.get(step_id, [])]
         failed = any(step["status"] == "FAIL" and belongs(step["item"], ids) for step in steps)
-        if statuses and all(status == "PASS" for status in statuses) and len(statuses) >= len(ids):
+        if all(by_id.get(step_id) == ["PASS"] for step_id in ids):
             result[item] = "PASS"
         elif failed:
             result[item] = "FAIL"
