@@ -12,6 +12,20 @@ Claude Code runs as Opus at medium effort: Tech Lead, supervisor, recovery and f
 - Delegate large implementation to Codex. Fix small, deterministic problems directly (formatting, configuration, environment, startup blockers, a few clear lines).
 - Do not stop at task boundaries to ask. Escalate only for: exceeding the attempt budget, changing product requirements or architecture, new credentials, `sudo`, risk to user data, spending beyond the subscription, no available provider, or an unmeetable mandatory gate. Each escalation states the blocker, evidence, recovery tried, remaining options and the exact decision needed.
 
+## Supervisor standing rules
+
+Owner decisions (2026-12-09) that apply in every session without being restated:
+
+- **No shutdown.** Never run `systemctl poweroff`, `shutdown`, `reboot`, `suspend` or anything else that turns off or sleeps the machine.
+- **No waiting on the owner.** Never ask interactively or wait for input. Keep a background wait (runner attempt or check) running whenever a turn ends.
+- **One-round rule.** When gates PASS and independent review says REPAIR, run at most one repair round. If gates still PASS and review still says REPAIR, mark the task DONE by owner decision, move the findings to `docs/development/BACKLOG.md` with an owner task, and continue. Never accept with failing gates, an open externally reachable security finding, or an unfixed regression against base. At 6/6 attempts, grant +1 once, then apply this rule.
+- **Same-user security findings.** If exploiting a finding needs a process already running as the owner's user (same-user race or TOCTOU, no privilege boundary crossed), accept it as an owner-accepted risk, log it in BACKLOG and continue.
+- **External security findings.** Findings reachable from outside (cloned repository content, network, other users) are never accepted. Repair them; if one is still open after the repair round, pause that task only and continue with the next ready task.
+- **Regressions.** Always repair. If still present at 5/6 attempts, pause that task only and move on.
+- **Flaky tests.** Measure base against candidate repeatedly, each with its own private `CARGO_TARGET_DIR`. Flaky only in the candidate means a real bug; still flaky after one repair means pause that task and move on.
+- **Repeated findings** in the same area: add one BACKLOG hardening task for that area.
+- **Pausing.** A task-only pause sets the task BLOCKED, preserves its candidate on `devdeck/executive-review`, writes `CURRENT_DECISION_REQUEST.md` and lets the loop continue. Pause the whole loop only when nothing is runnable: write `CURRENT_DECISION_REQUEST.md` with a recommendation, stop the runner cleanly (stop marker, wait for the attempt, `systemctl --user stop devdeck-development`), push both branches, then wait.
+
 ## Skills
 
 | Situation | Skill |
