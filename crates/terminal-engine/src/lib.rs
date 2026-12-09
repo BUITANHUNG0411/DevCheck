@@ -1,4 +1,6 @@
 pub mod directory;
+#[doc(hidden)]
+pub use pty::run_profile_exec_if_requested;
 mod pty;
 #[doc(hidden)]
 pub mod test_support;
@@ -6,15 +8,14 @@ pub mod test_support;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::AtomicU64,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, mpsc as async_mpsc, oneshot};
 
@@ -54,6 +55,36 @@ impl Launch {
 pub enum SessionKind {
     Shell,
     Agent,
+    Run,
+}
+
+/// Per-launch values deliberately kept out of session metadata and diagnostics.
+#[derive(Default)]
+pub struct RunEnvironment(BTreeMap<String, String>);
+
+impl RunEnvironment {
+    pub fn new(values: BTreeMap<String, String>) -> Result<Self> {
+        ensure!(values.len() <= 64, "Use up to 64 environment overrides");
+        let mut bytes = 0;
+        for (key, value) in &values {
+            let mut name = key.bytes();
+            ensure!(
+                key.len() <= 128
+                    && name
+                        .next()
+                        .is_some_and(|ch| ch == b'_' || ch.is_ascii_alphabetic())
+                    && name.all(|ch| ch == b'_' || ch.is_ascii_alphanumeric()),
+                "Invalid environment variable name"
+            );
+            ensure!(
+                value.len() <= 16 * 1024 && !value.contains('\0'),
+                "Invalid environment value"
+            );
+            bytes += key.len() + value.len();
+        }
+        ensure!(bytes <= 64 * 1024, "Environment overrides exceed 64 KiB");
+        Ok(Self(values))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -105,6 +136,12 @@ pub struct Session {
     pub exit_code: Option<u32>,
     pub exit_signal: Option<String>,
     pub error: Option<String>,
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub scope_cleanup_pending: bool,
 }
 
 impl Session {
@@ -122,6 +159,7 @@ impl Session {
             exit_code: None,
             exit_signal: None,
             error: None,
+            scope_cleanup_pending: false,
         }
     }
 }
@@ -150,6 +188,12 @@ struct Entry {
     unqueued: Weak<Unqueued>,
     update_sequence: Arc<AtomicU64>,
     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stop_requested: OnceLock<Instant>,
+    scope_invocation: OnceLock<String>,
+    scope_cleanup_pending: AtomicBool,
+    // Serializes cleanup with explicit retries. Only this engine's owned scopes
+    // can be pending, and the flag tracks whether the direct child was collected.
+    pending_scope_cleanup: Mutex<Option<bool>>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
 }
 
@@ -560,6 +604,10 @@ impl Entry {
     fn session(&self, shutdown_error: Option<&PersistenceError>) -> Session {
         let state = self.state.lock().unwrap();
         let mut session = state.session.clone();
+        // Include the live cleanup action in IPC snapshots only. History cannot own a scope.
+        if shutdown_error.is_some() {
+            session.scope_cleanup_pending = self.scope_cleanup_pending.load(Ordering::Acquire);
+        }
         let message =
             shutdown_error.and_then(|error| (*error.lock().unwrap()).or(state.persistence_error));
         if let Some(message) = message {
@@ -591,7 +639,6 @@ impl Entry {
 enum Operation {
     Input(Vec<u8>),
     Resize(u16, u16),
-    Stop,
 }
 
 struct Command {
@@ -646,7 +693,7 @@ pub struct Engine {
     unqueued: Arc<Unqueued>,
     update_sequence: Arc<AtomicU64>,
     manager: ScopeManager,
-    shutdown_requested: Arc<AtomicBool>,
+    shutdown_requested: Arc<OnceLock<Instant>>,
     supervisors: Arc<Supervisors>,
     ended_output: Arc<Mutex<VecDeque<Weak<Entry>>>>,
     spawn_supervisor: test_support::SpawnSupervisor,
@@ -708,6 +755,10 @@ impl Engine {
                 unqueued: Arc::downgrade(&self.unqueued),
                 update_sequence: Arc::clone(&self.update_sequence),
                 supervisor: Mutex::new(None),
+                stop_requested: OnceLock::new(),
+                scope_invocation: OnceLock::new(),
+                scope_cleanup_pending: AtomicBool::new(false),
+                pending_scope_cleanup: Mutex::new(None),
                 ended_output: Arc::clone(&self.ended_output),
             }),
         );
@@ -761,7 +812,19 @@ impl Engine {
     }
 
     pub fn start(&self, id: &str) -> Result<()> {
+        self.start_with_environment(id, RunEnvironment::default())
+    }
+
+    pub fn start_with_environment(&self, id: &str, environment: RunEnvironment) -> Result<()> {
         let entry = self.entry(id)?;
+        ensure!(
+            environment.0.is_empty()
+                || matches!(
+                    entry.state.lock().unwrap().session.launch.kind,
+                    SessionKind::Run
+                ),
+            "Environment overrides require a run profile"
+        );
         entry.transition(SessionState::Starting, |_| {})?;
         let (tx, rx) = mpsc::sync_channel(64);
         let launch = {
@@ -779,17 +842,24 @@ impl Engine {
         match (self.spawn_supervisor)(
             std::thread::Builder::new().name("devdeck-pty".into()),
             Box::new(move || {
-                if !pty::run(
+                let mut pending = worker.pending_scope_cleanup.lock().unwrap();
+                let cleanup = pty::run(
                     &worker,
                     &launch,
+                    environment,
                     &manager,
                     &rx,
                     &shutdown_requested,
                     check_collection,
-                ) {
-                    // Record before the guard drops so supervisor waiters observe it.
+                );
+                if !cleanup.complete() {
                     supervisor.0.unreaped.fetch_add(1, Ordering::AcqRel);
+                    if !cleanup.scope_stopped {
+                        *pending = Some(cleanup.child_collected);
+                        worker.scope_cleanup_pending.store(true, Ordering::Release);
+                    }
                 }
+                drop(pending);
                 drop(supervisor);
             }),
         ) {
@@ -957,16 +1027,46 @@ impl Engine {
         self.send(id, Operation::Resize(cols, rows)).await
     }
 
+    /// Requests cancellation independently of the input and resize queue.
     pub async fn stop(&self, id: &str) -> Result<()> {
-        if self.session(id)?.state.finished() {
-            return Ok(());
+        let entry = self.entry(id)?;
+        {
+            let state = entry.state.lock().unwrap();
+            if !state.session.state.finished() {
+                ensure!(
+                    state.session.state == SessionState::Starting || state.commands.is_some(),
+                    "Terminal is unavailable"
+                );
+                entry.stop_requested.get_or_init(Instant::now);
+                return Ok(());
+            }
+            if !entry.scope_cleanup_pending.load(Ordering::Acquire) {
+                return Ok(());
+            }
         }
-        self.send(id, Operation::Stop).await
+
+        let manager = self.manager.clone();
+        self.supervisors.active.fetch_add(1, Ordering::AcqRel);
+        let supervisor = SupervisorGuard(Arc::clone(&self.supervisors));
+        tokio::task::spawn_blocking(move || {
+            let mut pending = entry.pending_scope_cleanup.lock().unwrap();
+            if let Some(child_collected) = *pending {
+                pty::retry_scope_cleanup(&entry, &manager)?;
+                *pending = None;
+                entry.scope_cleanup_pending.store(false, Ordering::Release);
+                if child_collected {
+                    supervisor.0.unreaped.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .context("Wait for terminal scope cleanup")?
     }
 
     /// Signals all supervisors independently of their bounded command queues.
     pub fn request_shutdown(&self) {
-        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_requested.get_or_init(Instant::now);
     }
 
     pub fn has_active_supervisors(&self) -> bool {
@@ -1102,6 +1202,136 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_environment_rejects_empty_assignment_and_nul_keys() {
+        for key in ["", "KEY=VALUE", "KEY\0VALUE"] {
+            assert!(RunEnvironment::new([(key.into(), "value".into())].into()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_run_while_input_queue_is_full_stops_the_process_tree() {
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+        use tokio::time::{sleep, timeout};
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let fixture = |name: &str, body: &str| {
+            let path = root.join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let run = fixture("run", "#!/bin/sh\nshift 14\nexec \"$@\"\n");
+        let job = fixture(
+            "job",
+            r#"#!/usr/bin/python3
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+child = subprocess.Popen(["/bin/sleep", "8"])
+Path(sys.argv[0] + ".child").write_text(str(child.pid))
+request = Path(sys.argv[0] + ".kill")
+while child.poll() is None:
+    if request.exists():
+        child.kill()
+        break
+    time.sleep(.01)
+child.wait()
+Path(sys.argv[0] + ".reaped").touch()
+os.execv("/bin/sleep", ["sleep", "8"])
+"#,
+        );
+        let ctl = fixture(
+            "ctl",
+            r#"#!/bin/sh
+case "$2" in
+    show)
+        if [ ! -f "$0.checking" ]; then
+            while [ ! -s "${0%/*}/job.child" ]; do sleep .01; done
+            : > "$0.checking"
+            while [ ! -f "$0.release" ]; do sleep .01; done
+            echo LoadState=not-found
+            exit 1
+        fi
+        printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+        ;;
+    kill)
+        if [ "$5" = SIGKILL ] && [ ! -f "${0%/*}/job.reaped" ]; then
+            : > "${0%/*}/job.kill"
+            while [ ! -f "${0%/*}/job.reaped" ]; do sleep .01; done
+        fi
+        ;;
+esac
+exit 0
+"#,
+        );
+        let (engine, _changes) = Engine::with_scope_manager(vec![], ScopeManager { run, ctl });
+        let session = engine
+            .register(
+                "full queue",
+                Launch {
+                    executable: job,
+                    args: vec![],
+                    cwd: root.clone(),
+                    kind: SessionKind::Run,
+                    project_id: Some("test".into()),
+                    agent_id: None,
+                },
+            )
+            .unwrap();
+        engine.start(&session.id).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !root.join("ctl.checking").exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pid = fs::read_to_string(root.join("job.child")).unwrap();
+        let child = PathBuf::from(format!("/proc/{}", pid.trim()));
+        assert!(child.exists());
+
+        let entry = engine.entry(&session.id).unwrap();
+        {
+            let state = entry.state.lock().unwrap();
+            let sender = state.commands.as_ref().unwrap();
+            loop {
+                let (result, _) = oneshot::channel();
+                match sender.try_send(Command {
+                    operation: Operation::Input(vec![b'x']),
+                    result,
+                }) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+        let requested = engine.stop(&session.id).await;
+        fs::write(root.join("ctl.release"), "").unwrap();
+        if requested.is_err() {
+            // Finish fixture cleanup even if cancellation regresses to a queue error.
+            engine.request_shutdown();
+        }
+        timeout(Duration::from_secs(5), engine.join(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = engine.session(&session.id).unwrap();
+        assert_eq!(stopped.state, SessionState::Terminated);
+        assert_eq!(engine.unreaped_scopes(), 0);
+        assert!(!Path::new(&format!("/proc/{}", stopped.pid.unwrap())).exists());
+        assert!(!child.exists());
+        fs::remove_dir_all(root).unwrap();
+        requested.unwrap();
+    }
 
     #[tokio::test]
     async fn lifecycle_queue_drains_outstanding_send_permit_after_close() {

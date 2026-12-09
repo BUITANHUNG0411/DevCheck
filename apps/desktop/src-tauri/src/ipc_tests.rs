@@ -296,3 +296,45 @@ fn project_ipc_validates_arguments_in_main_and_denies_other_windows() {
     );
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
 }
+
+#[test]
+fn run_profile_ipc_is_main_only_and_validates_before_launch() {
+    let database = Database::new();
+    database.sql("conn.execute(\"INSERT INTO projects VALUES (1, '/tmp')\")");
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    let profile = r#"{"project":"1","profile":{"name":"Compile","executable":"/bin/false","args":["a b",""],"directory":""}}"#;
+    invoke(&main, "run_profile_save", profile).unwrap();
+    let list = invoke(&main, "run_profile_list", r#"{"project":"1"}"#)
+        .unwrap()
+        .deserialize::<Vec<devdeck_core::profiles::RunProfile>>()
+        .unwrap();
+    assert_eq!(list[0].args, ["a b", ""]);
+    let invalid_override =
+        r#"{"project":"1","name":"Compile","environment":{"NOT=VALID":"synthetic-value"}}"#;
+    let error = invoke(&main, "run_profile_start", invalid_override).unwrap_err();
+    assert!(!error.contains("synthetic-value"));
+    assert!(
+        error.contains("Invalid environment variable name"),
+        "{error}"
+    );
+    assert!(
+        invoke(
+            &main,
+            "run_profile_delete",
+            r#"{"project":"1","name":"Compile"}"#
+        )
+        .is_ok()
+    );
+    for command in [
+        "run_profile_list",
+        "run_profile_save",
+        "run_profile_start",
+        "run_profile_delete",
+    ] {
+        let error = invoke(&other, command, "{}").unwrap_err();
+        assert!(error.contains("not allowed"), "{command}: {error}");
+    }
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}

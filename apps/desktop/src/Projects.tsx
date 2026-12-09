@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { desktop, errorMessage, projectApi, type GitChange, type GitInspection, type Project, type Session } from './terminal-api';
 
+import { RunProfiles } from './RunProfiles';
+
 type Discovery = Awaited<ReturnType<typeof projectApi.discover>>;
 
 const gitMessages = {
@@ -63,6 +65,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
+  const [profileProjectId, setProfileProjectId] = useState('');
   const [busy, setBusy] = useState(desktop);
   const [error, setError] = useState('');
   const mounted = useRef(false);
@@ -106,6 +109,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
     <p className="state-label unavailable">Local project registration is unavailable.</p>
   </div>;
 
+  const profileProject = projects?.find(project => project.id === profileProjectId && project.available);
   const registered = new Set(projects?.map(project => project.path));
   return <div className="project-workspace">
     <section className="panel project-panel" aria-labelledby="project-list-heading">
@@ -138,6 +142,9 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
               const result = await projectApi.gitStatus(project.id);
               if (mounted.current) setGit({ path: project.path, result });
             })}>Git status</button>}
+          {project.available && <button type="button" disabled={busy}
+            aria-label={`Run profiles for ${project.path}`} aria-pressed={profileProjectId === project.id}
+            onClick={() => setProfileProjectId(project.id)}>Run profiles</button>}
         </li>)}
       </ul>}
       {git && <section aria-labelledby="project-git-heading">
@@ -145,6 +152,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
         <ProjectGitStatus result={git.result} />
       </section>}
     </section>
+    {profileProject && <RunProfiles key={profileProject.id} project={profileProject} onLaunch={onLaunch} />}
     <section className="panel project-panel" aria-labelledby="project-register-heading">
       <h2 id="project-register-heading">Register a directory</h2>
       <form onSubmit={event => submit(event, register)}>

@@ -1,6 +1,6 @@
 [[permission]]
 identifier = "allow-workspace"
-description = "Permit the local workspace to use terminal, project, and media commands."
+description = "Permit the local workspace to use terminal, project, run profile, and media commands."
 commands.allow = [
     "terminal_list",
     "terminal_create",
@@ -17,4 +17,8 @@ commands.allow = [
     "project_discover",
     "project_git_status",
     "project_launch",
+    "run_profile_list",
+    "run_profile_save",
+    "run_profile_delete",
+    "run_profile_start",
 ]

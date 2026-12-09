@@ -160,7 +160,7 @@ async fn post_spawn_scope_failures_collect_the_direct_child() {
         fs::write(
             &ctl,
             format!(
-                "#!/bin/sh\ncase \"$*\" in *is-active*) exit {active};; *SIGKILL*) exit 1;; esac\nexit 0\n"
+                "#!/bin/sh\ncase \"$2\" in show) if [ {active} = 1 ]; then echo LoadState=not-found; exit 1; fi; printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; kill) [ \"$5\" != SIGKILL ] || exit 1;; esac\nexit 0\n"
             ),
         )
         .unwrap();

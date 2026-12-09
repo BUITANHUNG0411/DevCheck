@@ -17,6 +17,9 @@ pub struct ProjectRecord {
     pub path: String,
 }
 
+mod profiles;
+pub use profiles::RunProfileRecord;
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let options = SqliteConnectOptions::new()

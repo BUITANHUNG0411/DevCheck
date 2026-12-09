@@ -323,6 +323,14 @@ async function mockWorkspace(page: import('@playwright/test').Page, history: Ses
             const start = args.after ? history.findIndex(session => session.id === args.after?.id) + 1 : 0;
             return history.slice(start, start + 50);
           }
+          if (command === 'terminal_stop') {
+            const session = [...sessions, ...history].find(item => item.id === args.id);
+            if (session?.scopeCleanupPending) {
+              session.scopeCleanupPending = false;
+              return;
+            }
+            throw new Error('No pending cleanup');
+          }
           if (command === 'terminal_rename') {
             await new Promise<void>((resolve, reject) => {
               mock.settleRename = error => error ? reject(new Error(error)) : resolve();
@@ -719,4 +727,29 @@ test('TASK-013 projects show loading, empty, errors and stale paths and confirm 
   await expect(list.getByRole('alert')).toHaveText('Project directory is unavailable');
   await expect(list.getByText('Directory unavailable', { exact: true })).toBeVisible();
   await expect(launch).toHaveCount(0);
+});
+
+test('TASK-015 keeps cleanup available for a finished run until the retry succeeds', async ({ page }) => {
+  const run: Session = {
+    ...workspaceSessions[0],
+    id: 'cancelled-run',
+    name: 'Cancelled build',
+    launch: { ...workspaceSessions[0].launch, kind: 'run' },
+    state: 'terminated',
+    scopeCleanupPending: true,
+    error: 'Terminal scope could not be stopped',
+  };
+  await mockWorkspace(page, [run]);
+  await page.getByRole('button', { name: 'Terminal history' }).click();
+  await page.getByRole('region', { name: 'History' }).getByRole('button', { name: /Cancelled build/ }).click();
+  const cleanup = page.getByRole('button', { name: 'Retry cleanup', exact: true });
+  await expect(cleanup).toBeVisible();
+  await cleanup.click();
+  await page.getByRole('dialog', { name: 'Retry cleanup' }).getByRole('button', { name: 'Retry cleanup' }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(cleanup).toBeHidden();
+  expect(await page.evaluate(() => (window as WorkspaceWindow).workspaceMock.calls
+    .filter(call => call.command === 'terminal_stop'))).toEqual([
+    { command: 'terminal_stop', args: { id: 'cancelled-run' } },
+  ]);
 });

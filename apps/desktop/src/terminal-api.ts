@@ -5,7 +5,7 @@ export type SessionState = 'creating' | 'starting' | 'running' | 'exited' | 'fai
 export interface Session {
   id: string;
   name: string;
-  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent'; projectId: string | null; agentId: string | null };
+  launch: { executable: string; args: string[]; cwd: string; kind: 'shell' | 'agent' | 'run'; projectId: string | null; agentId: string | null };
   state: SessionState;
   pid: number | null;
   processGroup: number | null;
@@ -14,6 +14,7 @@ export interface Session {
   exitCode: number | null;
   exitSignal: string | null;
   error: string | null;
+  scopeCleanupPending?: boolean;
 }
 
 export const desktop = isTauri();
@@ -101,4 +102,19 @@ export const projectApi = {
   discover: (root: string) => invoke<{ paths: string[]; truncated: boolean }>('project_discover', { root }),
   gitStatus: (id: string) => invoke<GitInspection>('project_git_status', { id }),
   launch: (id: string) => invoke<Session>('project_launch', { id }),
+};
+
+export interface RunProfile {
+  name: string;
+  executable: string;
+  args: string[];
+  directory: string;
+}
+
+export const runProfileApi = {
+  list: (project: string) => invoke<RunProfile[]>('run_profile_list', { project }),
+  save: (project: string, profile: RunProfile) => invoke<void>('run_profile_save', { project, profile }),
+  remove: (project: string, name: string) => invoke<void>('run_profile_delete', { project, name }),
+  start: (project: string, name: string, environment: Record<string, string>) =>
+    invoke<Session>('run_profile_start', { project, name, environment }),
 };

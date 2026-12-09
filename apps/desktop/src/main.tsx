@@ -13,6 +13,11 @@ type Dialog = { kind: 'create'; pane: Pane } | { kind: 'rename' | 'stop'; sessio
 const HISTORY_PAGE_SIZE = 50;
 type ListStatus = { kind: 'loading' | 'ready' | 'unavailable' } | { kind: 'error'; message: string };
 
+function stopLabel(session: Session) {
+  if (session.scopeCleanupPending) return 'Retry cleanup';
+  return session.launch.kind === 'run' ? 'Cancel run' : 'Close terminal';
+}
+
 function App() {
   const [page, setPage] = useState<Destination>('Overview');
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -227,7 +232,7 @@ function App() {
     </button>);
   }
 
-  const dialogTitle = dialog?.kind === 'create' ? 'New terminal' : dialog?.kind === 'rename' ? 'Rename terminal' : 'Close terminal';
+  const dialogTitle = dialog?.kind === 'create' ? 'New terminal' : dialog?.kind === 'rename' ? 'Rename terminal' : dialog ? stopLabel(dialog.session) : '';
   const workspace = page === 'Terminal';
   const showSplit = workspace && openPanes.length === 2;
 
@@ -318,6 +323,7 @@ function App() {
               const id = paneIds[pane];
               const active = id ? sessionById.get(id) : undefined;
               if (!workspace && !active && listStatus.kind !== 'ready' && listStatus.kind !== 'error') return null;
+              const retryRunCleanup = active?.launch.kind === 'run' && active.scopeCleanupPending;
               return <section key={pane} aria-label={workspace ? `Terminal pane ${pane + 1}` : undefined}
                 className="workbench" hidden={!workspace && focusedPane !== pane}
                 onFocusCapture={() => { if (workspace) setFocusedPane(pane); }}>
@@ -334,13 +340,13 @@ function App() {
                       {active && <>
                         <button className="icon-button" aria-label="Rename terminal" disabled={busy}
                           onClick={() => startDialog({ kind: 'rename', session: active })}><Pencil size={15} /></button>
-                        {finished(active.state)
-                          ? <button className="icon-button" aria-label="Restart terminal" disabled={busy}
+                        {finished(active.state) && !retryRunCleanup
+                          ? active.launch.kind !== 'run' && <button className="icon-button" aria-label="Restart terminal" disabled={busy}
                               onClick={() => {
                                 setFocusedPane(pane);
                                 void perform(async () => showLaunched(pane, await terminalApi.restart(active.id), active.id));
                               }}><RotateCcw size={15} /></button>
-                          : <button className="icon-button" aria-label="Close terminal" disabled={busy}
+                          : <button className="icon-button" aria-label={stopLabel(active)} disabled={busy}
                               onClick={() => startDialog({ kind: 'stop', session: active })}><Square size={15} /></button>}
                       </>}
                     </div>
@@ -382,11 +388,15 @@ function App() {
         <div className="dialog-header"><h2 id="dialog-title">{dialogTitle}</h2><button type="button" className="icon-button" aria-label="Dismiss dialog" disabled={busy} onClick={() => dialogRef.current?.close()}><X size={18} /></button></div>
         {dialog.kind !== 'stop' && <label>Session name<input name="name" required maxLength={80} defaultValue={dialog.kind === 'rename' ? dialog.session.name : 'Shell'} /></label>}
         {dialog.kind === 'create' && <label>Working directory<input name="cwd" placeholder="Home directory" /></label>}
-        {dialog.kind === 'stop' && <p>Close {dialog.session.name} and stop its managed shell?</p>}
+        {dialog.kind === 'stop' && <p>{dialog.session.scopeCleanupPending
+          ? <>Retry stopping the remaining processes for {dialog.session.name}?</>
+          : dialog.session.launch.kind === 'run'
+            ? <>Cancel {dialog.session.name} and stop its processes?</>
+            : <>Close {dialog.session.name} and stop its managed shell?</>}</p>}
         {dialogError && <p className="error" role="alert">{dialogError}</p>}
         <div className="dialog-actions">
           <button type="button" className="secondary" disabled={busy} onClick={() => dialogRef.current?.close()}>Cancel</button>
-          <button type="submit" className={dialog.kind === 'stop' ? 'danger' : 'primary'} disabled={busy}>{dialog.kind === 'create' ? 'Create terminal' : dialog.kind === 'rename' ? 'Save name' : 'Close terminal'}</button>
+          <button type="submit" className={dialog.kind === 'stop' ? 'danger' : 'primary'} disabled={busy}>{dialog.kind === 'create' ? 'Create terminal' : dialog.kind === 'rename' ? 'Save name' : dialogTitle}</button>
         </div>
       </form>
     </dialog>}

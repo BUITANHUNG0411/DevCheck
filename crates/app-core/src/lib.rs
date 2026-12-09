@@ -1,10 +1,13 @@
 pub mod git;
 pub mod media;
+pub mod profiles;
 pub mod projects;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use devdeck_persistence::Store;
-use devdeck_terminal::{Engine, Launch, LifecycleQueue, LifecycleUpdate, Session};
+use devdeck_terminal::{
+    Engine, Launch, LifecycleQueue, LifecycleUpdate, RunEnvironment, Session, SessionKind,
+};
 use std::{
     fs::{File, OpenOptions},
     path::Path,
@@ -162,9 +165,22 @@ impl App {
     /// synchronously. An App-owned task handles the initial insert, admission recheck
     /// and start or rejection, even if the caller drops the future.
     pub async fn launch(&self, name: &str, mut launch: Launch) -> Result<Session> {
+        ensure!(
+            !matches!(launch.kind, SessionKind::Run),
+            "Run this profile again from Projects"
+        );
         if let Some(id) = &launch.project_id {
             launch.cwd = self.project_directory(id).await?;
         }
+        self.launch_session(name, launch, Default::default()).await
+    }
+
+    async fn launch_session(
+        &self,
+        name: &str,
+        launch: Launch,
+        environment: RunEnvironment,
+    ) -> Result<Session> {
         let mut admitted = false;
         self.admission.send_if_modified(|admission| {
             admitted = !admission.closed;
@@ -176,7 +192,7 @@ impl App {
         let session = self.engine.register(name, launch)?;
         let engine = Arc::clone(&self.engine);
         tokio::spawn(async move {
-            let result = resolve_launch(&engine, &slot.0, &session.id).await;
+            let result = resolve_launch(&engine, &slot.0, &session.id, environment).await;
             drop(slot);
             result
         })
@@ -265,6 +281,7 @@ async fn resolve_launch(
     engine: &Engine,
     admission: &watch::Sender<Admission>,
     id: &str,
+    environment: RunEnvironment,
 ) -> Result<Session> {
     if let Err(error) = engine.save(id).await {
         // The insert did not commit; nothing durable needs resolving.
@@ -288,7 +305,7 @@ async fn resolve_launch(
     }
     // A shutdown that closes admission after this check still stops the supervisor:
     // this task holds a pending slot, and supervisors observe the shutdown request.
-    if let Err(start_error) = engine.start(id) {
+    if let Err(start_error) = engine.start_with_environment(id, environment) {
         // Thread creation and other pre-spawn failures already move the entry to
         // Failed. Acknowledge that state before releasing this launch's lease slot.
         if let Err(save_error) = engine.save(id).await {
@@ -426,6 +443,16 @@ mod actor {
 }
 
 #[cfg(test)]
+fn test_scope_control(root: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ctl = root.join("test-scope-control");
+    std::fs::write(&ctl, "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n").unwrap();
+    std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ctl
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use devdeck_terminal::SessionState;
@@ -493,7 +520,7 @@ mod tests {
             vec![],
             ScopeManager {
                 run,
-                ctl: "/bin/true".into(),
+                ctl: super::test_scope_control(root.path()),
             },
         );
         let store = Store::open(&path).await.unwrap();
@@ -715,7 +742,7 @@ mod tests {
         let ctl = root.path().join("ctl");
         std::fs::write(
             &ctl,
-            "#!/bin/sh\n[ \"$2\" = stop ] && { echo 'injected stop failure' >&2; exit 1; }\nexit 0\n",
+            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n[ \"$2\" = stop ] && { echo 'injected stop failure' >&2; exit 1; }\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1070,7 +1097,7 @@ mod tests {
             vec![],
             ScopeManager {
                 run,
-                ctl: "/bin/true".into(),
+                ctl: super::test_scope_control(root.path()),
             },
         );
         let store = Store::open(&path).await.unwrap();
@@ -1359,7 +1386,7 @@ mod tests {
                 vec![],
                 ScopeManager {
                     run,
-                    ctl: "/bin/true".into(),
+                    ctl: super::test_scope_control(root.path()),
                 },
             );
             let app = App::assemble(store, Arc::new(engine), changes, ownership);
@@ -1422,7 +1449,7 @@ mod tests {
         std::fs::write(
             &ctl,
             format!(
-                "#!/bin/sh\nif [ \"$*\" = \"--user show-environment\" ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0; fi\nexit 0\n",
+                "#!/bin/sh\nif [ \"$*\" = \"--user show-environment\" ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0; fi\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\nexit 0\n",
                 entered.display(),
                 proceed.display()
             ),
@@ -1631,7 +1658,7 @@ mod tests {
             recovered,
             ScopeManager {
                 run,
-                ctl: "/bin/true".into(),
+                ctl: super::test_scope_control(root.path()),
             },
         );
         let app = App::assemble(
@@ -1650,8 +1677,11 @@ mod tests {
         .await
         .unwrap();
 
-        // Writes for an unrelated session fill the queue while SQLite is locked.
-        let mut lock = hold_write_lock(&path);
+        // Keep the runtime available to commit the Running write while the
+        // fixture waits to acquire its lock, before filling the queue.
+        let mut lock = tokio::task::spawn_blocking(move || hold_write_lock(&path))
+            .await
+            .unwrap();
         let fill = |round: usize| {
             (0..256).any(|index| {
                 app.engine()
@@ -1703,7 +1733,7 @@ mod tests {
             vec![history.clone()],
             ScopeManager {
                 run,
-                ctl: "/bin/true".into(),
+                ctl: super::test_scope_control(root.path()),
             },
         );
         let store = Store::open(&root.path().join("devdeck.sqlite"))
@@ -1799,7 +1829,7 @@ mod tests {
             vec![history.clone()],
             ScopeManager {
                 run,
-                ctl: "/bin/true".into(),
+                ctl: super::test_scope_control(root.path()),
             },
         );
         let store = Store::open(&root.path().join("devdeck.sqlite"))
@@ -1891,7 +1921,7 @@ mod tests {
         let ctl = root.path().join("ctl");
         std::fs::write(
             &ctl,
-            "#!/bin/sh\ncase \"$*\" in *SIGHUP*) echo 'injected SIGHUP failure' >&2; exit 1;; esac\nexit 0\n",
+            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\ncase \"$*\" in *SIGHUP*) echo 'injected SIGHUP failure' >&2; exit 1;; esac\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1945,7 +1975,7 @@ mod tests {
         let ctl = root.path().join("ctl");
         std::fs::write(
             &ctl,
-            "#!/bin/sh\ncase \"$*\" in *stop*) exit 1;; esac\nexit 0\n",
+            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\ncase \"$*\" in *stop*) exit 1;; esac\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1986,6 +2016,7 @@ mod tests {
             &ctl,
             r#"#!/bin/sh
 case "$2" in
+    show) printf 'ActiveState=active\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';;
     stop)
         if [ -e "$0.first-stop" ]; then
             : > "$0.retrying"
@@ -2064,7 +2095,7 @@ exit 0
         let ctl = root.path().join("ctl");
         std::fs::write(
             &ctl,
-            "#!/bin/sh\ncase \"$*\" in *SIGHUP*) exit 1;; *stop*) : > \"$0.stopped\";; esac\n",
+            "#!/bin/sh\ncase \"$2\" in show) printf 'ActiveState=active\\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\ncase \"$*\" in *SIGHUP*) exit 1;; *stop*) : > \"$0.stopped\";; esac\n",
         )
         .unwrap();
         std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2110,3 +2141,6 @@ exit 0
         app.close().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod run_profiles_tests;

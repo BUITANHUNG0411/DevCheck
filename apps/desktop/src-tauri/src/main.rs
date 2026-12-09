@@ -1,6 +1,7 @@
-use devdeck_core::App;
+use devdeck_core::{App, profiles::RunProfile};
 use devdeck_terminal::{Launch, Session};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -88,6 +89,58 @@ async fn project_launch(core: State<'_, Core>, id: String) -> CommandResult<Sess
     let core = core.read().await;
     active_core(&core)?
         .launch_project(&id, desktop_shell())
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn run_profile_list(
+    core: State<'_, Core>,
+    project: String,
+) -> CommandResult<Vec<RunProfile>> {
+    let core = core.read().await;
+    active_core(&core)?
+        .run_profiles(&project)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn run_profile_save(
+    core: State<'_, Core>,
+    project: String,
+    profile: RunProfile,
+) -> CommandResult<()> {
+    let core = core.read().await;
+    active_core(&core)?
+        .save_run_profile(&project, profile)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn run_profile_delete(
+    core: State<'_, Core>,
+    project: String,
+    name: String,
+) -> CommandResult<()> {
+    let core = core.read().await;
+    active_core(&core)?
+        .delete_run_profile(&project, &name)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn run_profile_start(
+    core: State<'_, Core>,
+    project: String,
+    name: String,
+    environment: BTreeMap<String, String>,
+) -> CommandResult<Session> {
+    let core = core.read().await;
+    active_core(&core)?
+        .run_profile(&project, &name, environment)
         .await
         .map_err(readable)
 }
@@ -206,6 +259,10 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         project_discover,
         project_git_status,
         project_launch,
+        run_profile_list,
+        run_profile_save,
+        run_profile_delete,
+        run_profile_start,
     ])
 }
 
@@ -231,6 +288,7 @@ async fn finish_shutdown(core: &Core) -> anyhow::Result<()> {
 }
 
 fn main() {
+    devdeck_terminal::run_profile_exec_if_requested();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

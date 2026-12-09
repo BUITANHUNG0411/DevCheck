@@ -242,7 +242,7 @@ mod tests {
             vec![],
             ScopeManager {
                 run,
-                ctl: "/bin/true".into(),
+                ctl: crate::test_scope_control(root.path()),
             },
         );
         let store = Store::open(&root.path().join("devdeck.sqlite"))
