@@ -66,6 +66,22 @@ async fn codex_item_lifecycle_violations_are_invalid_stream() {
 }
 
 #[tokio::test]
+async fn codex_declined_command_is_denied() {
+    let item = "{\"type\":\"item.completed\",\"item\":{\"id\":\"cmd\",\"type\":\"command_execution\",\"command\":\"git push\",\"status\":\"declined\"}}\n";
+    assert_eq!(codex(&format!("{TURN}{item}{DONE}")).await, Outcome::Denied);
+}
+
+#[tokio::test]
+async fn codex_denied_item_then_error_without_terminal_is_denied() {
+    let item = "{\"type\":\"item.completed\",\"item\":{\"id\":\"cmd\",\"type\":\"command_execution\",\"command\":\"rm -rf x\",\"status\":\"failed\",\"aggregated_output\":\"permission denied\"}}\n";
+    let error = "{\"type\":\"error\",\"message\":\"stream ended\"}\n";
+    assert_eq!(
+        codex(&format!("{TURN}{item}{error}")).await,
+        Outcome::Denied
+    );
+}
+
+#[tokio::test]
 async fn codex_provider_errors_are_failed_not_invalid_stream() {
     // turn.failed before turn.started, with a string error (synthetic quota text).
     let before_turn = "{\"type\":\"thread.started\",\"thread_id\":\"fixture\"}\n{\"type\":\"turn.failed\",\"error\":\"usage limit reached\"}\n";
@@ -83,4 +99,43 @@ async fn codex_provider_errors_are_failed_not_invalid_stream() {
     // Events after a terminal provider failure stay invalid.
     let after = format!("{before_turn}{DONE}");
     assert_eq!(codex(&after).await, Outcome::InvalidStream);
+}
+
+#[tokio::test]
+async fn codex_reconnect_error_before_completed_turn_succeeds() {
+    let error = "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n";
+    assert_eq!(
+        codex(&format!("{TURN}{error}{DONE}")).await,
+        Outcome::Succeeded
+    );
+    // A turn.failed after the reconnect error still fails.
+    let turn_failed = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"gave up\"}}\n";
+    assert_eq!(
+        codex(&format!("{TURN}{error}{turn_failed}")).await,
+        Outcome::Failed
+    );
+}
+
+#[tokio::test]
+async fn codex_item_count_is_bounded() {
+    let item = |id: &str| {
+        format!(
+            "{{\"type\":\"item.started\",\"item\":{{\"id\":\"{id}\",\"type\":\"agent_message\",\"text\":\"\"}}}}\n"
+        )
+    };
+    let many = |count: usize| {
+        let mut lines = String::new();
+        for id in 0..count {
+            lines.push_str(&item(&format!("i{id}")));
+        }
+        lines
+    };
+    assert_eq!(
+        codex(&format!("{TURN}{}{DONE}", many(4097))).await,
+        Outcome::InvalidStream
+    );
+    assert_eq!(
+        codex(&format!("{TURN}{}{DONE}", many(4096))).await,
+        Outcome::Succeeded
+    );
 }

@@ -5,6 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 const MAX_LINE: u64 = 128 * 1024;
 const MAX_STREAM: usize = 32 * 1024 * 1024;
+// Bound distinct item ids to keep the seen map from growing without limit.
+const MAX_ITEMS: usize = 4096;
 
 pub(super) async fn marker(reader: &mut (impl AsyncRead + Unpin)) -> bool {
     let mut ready = [0; 6];
@@ -135,12 +137,15 @@ pub(super) async fn read(reader: impl AsyncRead + Unpin, provider: AiProvider) -
         terminal = result;
     }
     match terminal {
+        None if failed && denied && matches!(provider, AiProvider::Codex) => Outcome::Denied,
         // A Codex provider error (for example quota or auth) ends the attempt
         // without a terminal event. It is a provider failure, not a protocol error.
         None if failed && matches!(provider, AiProvider::Codex) => Outcome::Failed,
         None => Outcome::InvalidStream,
         Some(_) if denied => Outcome::Denied,
-        Some(true) if !failed => Outcome::Succeeded,
+        // Codex turn.completed is authoritative even after a reconnect error;
+        // Antigravity keeps the stricter contract.
+        Some(true) if !failed || matches!(provider, AiProvider::Codex) => Outcome::Succeeded,
         Some(_) => Outcome::Failed,
     }
 }
@@ -171,6 +176,9 @@ fn codex_item(kind: &str, item: &Value, seen: &mut HashMap<String, (String, bool
         _ => true,
     };
     if !schema {
+        return false;
+    }
+    if seen.get(id).is_none() && seen.len() >= MAX_ITEMS {
         return false;
     }
     if let Some((previous, completed)) = seen.get(id)
@@ -210,6 +218,7 @@ fn is_denied(action: &Value) -> bool {
                             | "refused"
                             | "refusal"
                             | "rejected"
+                            | "declined"
                             | "approval_required"
                             | "sandbox_denied"
                             | "tool_denied"
