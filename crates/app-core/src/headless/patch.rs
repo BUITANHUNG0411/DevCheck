@@ -511,6 +511,14 @@ pub(super) fn check_patch(patch: &str) -> Result<()> {
 }
 
 fn validate_path(path: &str) -> Result<()> {
+    // Attributes are read from the working tree, so a patch that adds or changes
+    // .gitattributes could attach a filter driver to a patched path. Refuse any depth.
+    ensure!(
+        !path
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(".gitattributes")),
+        "Changes to .gitattributes are not supported in v1: {path:?}"
+    );
     ensure!(
         !path.is_empty()
             && path.len() <= PATH_LIMIT
@@ -648,65 +656,78 @@ fn missing_directories(root: &Path, paths: &[String]) -> Vec<PathBuf> {
 
 /// Restores every patched path from the base commit, removes files the patch
 /// added and the directories it created, then verifies the tree is clean again.
-async fn restore_base(
+pub(super) async fn restore_base(
     directory: &Path,
     base: &str,
     paths: &[String],
     created: &[PathBuf],
 ) -> Result<()> {
-    let listing = snapshot::git_output(
+    // Every step runs even when an earlier one fails, so the tree is restored as far
+    // as possible; the failures are reported together.
+    let mut failures = Vec::new();
+    match snapshot::git_output(
         snapshot::snapshot_git(directory).args(["ls-tree", "-r", "-z", "--name-only", base]),
         LIST_LIMIT,
     )
-    .await?;
-    let in_base: BTreeSet<&[u8]> = listing.split(|byte| *byte == 0).collect();
-    let mut restored = Vec::new();
-    for path in paths {
-        if in_base.contains(path.as_bytes()) {
-            restored.push(path.as_str());
-        } else {
-            match tokio::fs::remove_file(directory.join(path)).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("Remove a file the patch added"),
+    .await
+    {
+        Ok(listing) => {
+            let in_base: BTreeSet<&[u8]> = listing.split(|byte| *byte == 0).collect();
+            let mut restored = Vec::new();
+            for path in paths {
+                if in_base.contains(path.as_bytes()) {
+                    restored.push(path.as_str());
+                } else {
+                    match tokio::fs::remove_file(directory.join(path)).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => failures
+                            .push(format!("Remove a file the patch added ({path:?}): {error}")),
+                    }
+                }
+            }
+            if !restored.is_empty() {
+                let mut command = git::worktree_command(directory);
+                // `git restore` runs the post-checkout hook; rollback must run no
+                // repository-configured command.
+                command
+                    .args(["-c", "core.hooksPath=/dev/null"])
+                    .arg("--literal-pathspecs")
+                    .args(["restore", "--source", base, "--worktree", "--"])
+                    .args(&restored);
+                if let Err(error) = run(&mut command, None, 0).await {
+                    failures.push(format!(
+                        "Restore patched paths from the base commit: {error:#}"
+                    ));
+                }
             }
         }
-    }
-    if !restored.is_empty() {
-        let mut command = git::worktree_command(directory);
-        // `git restore` runs the post-checkout hook; rollback must run no
-        // repository-configured command.
-        command
-            .args(["-c", "core.hooksPath=/dev/null"])
-            .arg("--literal-pathspecs")
-            .args(["restore", "--source", base, "--worktree", "--"])
-            .args(&restored);
-        run(&mut command, None, 0)
-            .await
-            .context("Restore patched paths from the base commit")?;
+        Err(error) => failures.push(format!("List the base commit: {error:#}")),
     }
     for directory_path in created {
         // Only empty directories are removed; anything left is caught below.
         let _ = tokio::fs::remove_dir(directory.join(directory_path)).await;
     }
-    ensure!(
-        status_is_clean(directory).await?,
-        "The working tree is not clean after restoring the base"
-    );
+    match status_is_clean(directory).await {
+        Ok(true) => {}
+        Ok(false) => failures.push("The working tree is not clean after restoring the base".into()),
+        Err(error) => failures.push(format!("Verify the working tree: {error:#}")),
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("; "));
     Ok(())
 }
 
 /// Project path whose next apply fails after the forward write. Keyed by path
 /// because attempt IDs repeat across the independent test databases.
 #[cfg(test)]
-pub(super) static APPLY_FAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(super) static APPLY_FAULT: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
 
 /// Fails once after the forward apply succeeds, to exercise restoration.
 #[cfg(test)]
 fn injected_failure(project: &str) -> Result<()> {
-    let mut fault = APPLY_FAULT.lock().expect("Apply fault lock");
-    if fault.as_deref() == Some(project) {
-        *fault = None;
+    let mut faults = APPLY_FAULT.lock().expect("Apply fault lock");
+    if faults.remove(project) {
         anyhow::bail!("Injected failure after apply");
     }
     Ok(())
@@ -714,6 +735,26 @@ fn injected_failure(project: &str) -> Result<()> {
 
 #[cfg(not(test))]
 fn injected_failure(_project: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Project path whose restore reports failure after the restore step ran.
+#[cfg(test)]
+pub(super) static RESTORE_FAULT: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Fails once after the restore step, to drive a failed restore to `interrupted`.
+#[cfg(test)]
+fn injected_restore_failure(project: &str) -> Result<()> {
+    let mut faults = RESTORE_FAULT.lock().expect("Restore fault lock");
+    if faults.remove(project) {
+        anyhow::bail!("Injected restore failure");
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn injected_restore_failure(_project: &str) -> Result<()> {
     Ok(())
 }
 
@@ -803,7 +844,10 @@ impl App {
             return Ok(());
         };
         // A failed write can leave files removed or half-written, so restore from the base.
-        let reason = match restore_base(&directory_path, &record.base, &paths, &created).await {
+        let restored = restore_base(&directory_path, &record.base, &paths, &created)
+            .await
+            .and_then(|()| injected_restore_failure(&project_path));
+        let reason = match restored {
             Ok(()) => format!("Apply failed and was rolled back: {error:#}"),
             Err(restore) => {
                 let reason = format!(

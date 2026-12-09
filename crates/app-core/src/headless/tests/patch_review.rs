@@ -318,7 +318,10 @@ async fn headless_apply_failure_restores_the_tree_and_never_commits() {
     .await;
     let digest = stored(&app, pid, attempt).await.digest;
 
-    *patch::APPLY_FAULT.lock().unwrap() = Some(repo.to_str().unwrap().to_owned());
+    patch::APPLY_FAULT
+        .lock()
+        .unwrap()
+        .insert(repo.to_str().unwrap().to_owned());
     let error = app
         .apply_headless_patch(&project, &attempt.to_string(), &digest)
         .await
@@ -814,5 +817,192 @@ async fn headless_apply_rollback_runs_no_repository_hooks() {
     );
     // TASK-022 review: rollback restores through git, which must not run hooks.
     assert!(!marker.exists(), "rollback ran the post-checkout hook");
+    app.close().await.unwrap();
+}
+
+/// BL-064: a patch that adds or changes any `.gitattributes` could attach a filter
+/// driver to a patched path, so it is refused at derivation and at apply.
+#[tokio::test]
+async fn headless_patch_refuses_gitattributes_at_any_depth() {
+    let TestApp {
+        root: _root,
+        repo,
+        app,
+        project,
+        ..
+    } = test_app().await;
+    let pid: i64 = project.parse().unwrap();
+    let base = head(&repo).await;
+
+    let nested = record(&app, pid, &repo, &base, |source| {
+        fs::create_dir(source.join("docs")).unwrap();
+        fs::write(source.join("docs/.gitattributes"), "*.txt filter=evil\n").unwrap();
+        fs::write(source.join("tracked"), "changed").unwrap();
+    })
+    .await;
+    let rejected = stored(&app, pid, nested).await;
+    assert_eq!(rejected.state, "rejected");
+    assert!(
+        rejected.reason.contains(".gitattributes"),
+        "{}",
+        rejected.reason
+    );
+
+    let crafted = [
+        "diff --git a/.gitattributes b/.gitattributes\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+tracked filter=evil\n",
+        "diff --git a/docs/.gitattributes b/docs/.gitattributes\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/docs/.gitattributes\n@@ -0,0 +1 @@\n+* filter=evil\n",
+        "diff --git a/.GitAttributes b/.GitAttributes\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/.GitAttributes\n@@ -0,0 +1 @@\n+tracked filter=evil\n",
+    ];
+    for (index, text) in crafted.iter().enumerate() {
+        let attempt = app.store.start_headless(pid, "codex", &base).await.unwrap();
+        app.store
+            .finish_headless(attempt, "succeeded")
+            .await
+            .unwrap();
+        let digest = patch::sha256_hex(text.as_bytes());
+        app.store
+            .record_headless_patch(attempt, &base, &digest, text, None)
+            .await
+            .unwrap();
+        let error = app
+            .apply_headless_patch(&project, &attempt.to_string(), &digest)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(".gitattributes"),
+            "case {index}: {error:#}"
+        );
+        assert!(!repo.join(".gitattributes").exists(), "case {index}");
+        assert!(!repo.join("docs/.gitattributes").exists(), "case {index}");
+        assert!(!repo.join(".GitAttributes").exists(), "case {index}");
+        assert_eq!(stored(&app, pid, attempt).await.state, "ready");
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked")).unwrap(),
+        "committed"
+    );
+    app.close().await.unwrap();
+}
+
+/// BL-065: a failed removal of an added file must not stop the restore of the
+/// base paths; both failures are reported together.
+#[tokio::test]
+async fn headless_restore_attempts_every_step_after_a_failed_removal() {
+    let TestApp {
+        root: _root,
+        repo,
+        app,
+        ..
+    } = test_app().await;
+    let base = head(&repo).await;
+    fs::write(repo.join("tracked"), "changed").unwrap();
+    fs::create_dir(repo.join("ro")).unwrap();
+    fs::write(repo.join("ro/new.txt"), "added").unwrap();
+    // The removal of ro/new.txt fails; it comes first in the patch order.
+    fs::set_permissions(repo.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+    let paths = vec!["ro/new.txt".to_owned(), "tracked".to_owned()];
+    let result = patch::restore_base(&repo, &base, &paths, &[]).await;
+    fs::set_permissions(repo.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("ro/new.txt"), "{error:#}");
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked")).unwrap(),
+        "committed",
+        "the base path was not restored after the failed removal"
+    );
+    app.close().await.unwrap();
+}
+
+/// BL-063: the bootstrap's workspace export stalls for more than 2 s after the
+/// provider exits. The successful run must still yield a ready patch.
+#[tokio::test]
+async fn headless_export_waits_for_a_stalled_bootstrap_export_after_provider_exit() {
+    let TestApp {
+        root: _root,
+        app,
+        project,
+        ..
+    } = test_app().await;
+    let approval = app
+        .prepare_headless_with(&project, AiProvider::Codex, fake(script_edit_tracked()))
+        .await
+        .unwrap();
+    // The bootstrap runs this trusted audit.py before the export. It delays the
+    // first workspace scan, which only the export performs, by 4 s once, so the
+    // export finishes more than 2 s after the provider exited.
+    let root = app
+        .headless
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .as_ref()
+        .unwrap()
+        .root
+        .path()
+        .to_owned();
+    let audit = root.join("provider/audit.py");
+    let original = fs::read_to_string(&audit).unwrap();
+    fs::write(
+        &audit,
+        format!(
+            "import os as _os, sys as _sys, time as _time\n_original_scandir = _os.scandir\ndef _stalled_scandir(path='.'):\n    if _sys._getframe(1).f_code.co_name == 'scan':\n        _os.scandir = _original_scandir\n        _time.sleep(4)\n    return _original_scandir(path)\n_os.scandir = _stalled_scandir\n{original}"
+        ),
+    )
+    .unwrap();
+    app.approve_headless(&approval.token, "synthetic prompt".into())
+        .await
+        .unwrap();
+    assert_eq!(state(&app, &project).await, "succeeded");
+    let attempt = app.headless_attempts(&project).await.unwrap()[0].id.clone();
+    let view = app.headless_patch(&project, &attempt).await.unwrap();
+    assert_eq!(view.state, "ready", "{}", view.reason);
+    assert!(view.patch.contains("+changed by provider"));
+    app.close().await.unwrap();
+}
+
+/// BL-063: a failed restore after a failed apply drives the patch to `interrupted`
+/// and keeps the error that explains it.
+#[tokio::test]
+async fn headless_apply_failed_restore_marks_the_patch_interrupted() {
+    let TestApp {
+        root: _root,
+        repo,
+        app,
+        project,
+        ..
+    } = test_app().await;
+    let pid: i64 = project.parse().unwrap();
+    let base = head(&repo).await;
+    let attempt = record(&app, pid, &repo, &base, |source| {
+        fs::write(source.join("tracked"), "changed").unwrap();
+    })
+    .await;
+    let digest = stored(&app, pid, attempt).await.digest;
+
+    patch::APPLY_FAULT
+        .lock()
+        .unwrap()
+        .insert(repo.to_str().unwrap().to_owned());
+    patch::RESTORE_FAULT
+        .lock()
+        .unwrap()
+        .insert(repo.to_str().unwrap().to_owned());
+    let error = app
+        .apply_headless_patch(&project, &attempt.to_string(), &digest)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("could not be verified as restored"),
+        "{error:#}"
+    );
+    let interrupted = stored(&app, pid, attempt).await;
+    assert_eq!(interrupted.state, "interrupted");
+    assert!(
+        interrupted.reason.contains("Injected restore failure"),
+        "{}",
+        interrupted.reason
+    );
     app.close().await.unwrap();
 }
