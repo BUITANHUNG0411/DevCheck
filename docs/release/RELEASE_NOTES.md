@@ -22,7 +22,7 @@ Each of these needs a process already running as the same user, unless stated ot
 | BL-023 | The native test verifier trusts X11 window properties, its WebDriver loopback port and PID files from its own isolated run (test tooling only). |
 | BL-031 | A rename of the project directory between DevDeck's identity check and the shell start can start the shell in the moved directory. |
 | BL-034 | Git helper suppression is per filter name; a process that rewrites repository config between the preflight and `git status` can enable a helper. |
-| BL-038 | Scope control by unit name: a same-name replacement scope created in the gap between the identity check and `systemctl kill/stop` could receive the signal. Closed by BL-042. |
+| BL-038 | Scope control by unit name: a same-name replacement scope created in the gap between the identity check and `systemctl kill/stop` could receive the signal. To be closed by BL-042 (open). |
 | BL-048 | A process with write access to a PATH directory could swap the AI CLI executable between discovery and launch. |
 | BL-052 | The network broker enforces host:443 and the TLS SNI but cannot see the HTTP authority inside the tunnel (domain fronting through a shared upstream). |
 | BL-067 | A concurrent edit by the same user between the clean-tree check and the patch write is not prevented. |
@@ -34,3 +34,32 @@ Each of these needs a process already running as the same user, unless stated ot
 
 - BL-042 process-lifecycle hardening (owned cgroup handle for terminals, agents and run profiles) is marked required before release.
 - BL-061 licence and homepage, BL-066 LFS support, BL-069 Codex live smoke, BL-070 AGY in v1.
+
+## Open BACKLOG items not listed above
+
+These rows are not closed in `docs/development/BACKLOG.md` and are not in the tables above. Each one is listed with the owner field it records. Full text is in the BACKLOG. Rows that the BACKLOG notes record as closed are marked `closed` in the BACKLOG and are not listed here.
+
+| Row | Owner (as recorded) | Finding (summary) | Status note |
+| --- | --- | --- | --- |
+| BL-022 | unassigned (harness) | `tools/devdeck_harness/gates.py` requires the WebDriver executables before running TASK-010's offline verifier, so a runner without them fails the offline gate. Drop ... | Open. |
+| BL-033 | TASK-030 | Project listing and discovery hold the Tauri Core read lock across filesystem work; an unresponsive mount can delay `finish_shutdown`'s exclusive lock. Decouple ... | Open. |
+| BL-037 | TASK-030 | The 3-second deadline bounds Git subprocesses but not the directory revalidation and submodule metadata reads, which run while the Tauri command holds the shared core ... | Open. |
+| BL-039 | BL-042 | Cancelling during scope activation can leave a descendant running: ownership (InvocationID) is recorded only after a successful active-scope probe, so cleanup and ... | Open. |
+| BL-040 | BL-042 | A cancel accepted during natural-exit cleanup can lose its retries: `finish` reads `stop_requested` once before cleanup, so transient failures take the natural-exit path ... | Open. |
+| BL-047 | TASK-024 | Verify the Focus flow in the Fedora WebView end to end (the Tauri IPC test passes on the host; no native Focus scenario exists yet). | Open. |
+| BL-050 | BL-042 | Scope ownership, cleanup retries and shutdown deadlines have produced repeated findings across tasks. Fold them into the process-lifecycle hardening task BL-042 (owned ... | Open. |
+| BL-059 | TASK-027 | The verifier's ELF dependency check covers only `/usr/bin/devdeck-desktop`; include the bundled `libgsttauriasset.so` (`elfdeps --requires`) in the clean Fedora release ... | Open. |
+| BL-060 | BACKLOG | `publish()` moves the RPM and its checksum separately; an interruption between them can leave a new RPM beside an old checksum. Remove the old checksum first or publish ... | Open. |
+| BL-062 | BACKLOG | Release `1.fc45` and the accepted RPM name spellings are hard-coded in the verifier; parameterise them for version bumps and new Fedora releases. | Open. |
+| BL-072 | BACKLOG | Redaction misses bare JWTs, long hex strings and `sess-` tokens; the live test panics (FAIL) instead of printing `state=registerFailed` when the synthetic repo path is ... | Open. |
+| BL-076 | BACKLOG | An inherited `DEVDECK_NATIVE_BUILD` is trusted without a freshness check; record the HEAD hash in `main-title` and compare on reuse. | Open. |
+| BL-078 | BACKLOG | `EXPORT_TIMEOUT` appears unreachable: `unshare --fork` keeps stdout open until the bootstrap exits, so the export wait happens inside `RUN_TIMEOUT`. The BL-063 ... | Open. |
+| BL-079 | BACKLOG | `headless_restore_attempts_every_step_after_a_failed_removal` relies on a 0555 directory blocking removal; skip it when running as root. | Open. |
+| BL-080 | BACKLOG | Terminal search fallback over retained output (BL-026) re-reads up to 512 KiB per missed keystroke with no debounce or cancellation, announces "No match" before the ... | Open. |
+| BL-081 | BACKLOG | The Projects `onLaunch` path calls `showLaunched` without `launchStarted`, so it keeps the unconditional replace (BL-025 covered create/restart only); the BL-025 test ... | Open. |
+| BL-084 | BACKLOG | The BL-055 test mutates the process environment (`set_var`) while other test threads run; pass the extra environment into the fixture helper instead. The BL-051 test ... | Open. |
+| BL-085 | BACKLOG | Discovery: a symlink inside the user's tree pointing into `/proc` (e.g. from a cloned repository) is still resolved when the user submits that symlink as the root; it ... | Open. |
+| BL-087 | BACKLOG | Codex stream: a denied item followed by an `error` event and EOF reports `failed` instead of `denied` (`crates/app-core/src/headless/stream.rs:140`, use `None if failed && !denied`); the item-id map ... | Open. |
+| BL-088 | BACKLOG | Headless form: the cancel error "Headless attempt is no longer active" (token already admitted) is shown as "snapshot expired" although the run is queued — add an ... | Open. |
+| BL-089 | BACKLOG | Verifiers: `stop_child_group` sends no SIGKILL if the group leader exits within the grace period, so a member ignoring SIGTERM can survive (send SIGKILL to the group ... | Open. |
+| BL-091 | BACKLOG | Clean-install verifier hardening (TASK-027 review follow-ups: SIGHUP-independent scope check, stricter A2 seed checks, BLOCKED reporting of missing host prerequisites, RPM source commit in the manifest). Verification tooling only; no product behaviour. | Open |
