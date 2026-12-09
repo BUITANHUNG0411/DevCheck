@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::{Child, ChildStdout, Command},
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 
 pub(crate) const GIT: &str = "/usr/bin/git";
@@ -83,16 +83,28 @@ pub enum GitChangeKind {
 impl App {
     pub async fn project_git_status(&self, id: &str) -> Result<GitInspection> {
         let project = self.registered_project(id).await?;
-        let directory = tokio::task::spawn_blocking(move || {
-            let path = revalidate(&project.path)?;
-            open_canonical_directory(&path).context("Open project directory")
-        })
-        .await
-        .context("Check project directory")?;
-        let Ok(directory) = directory else {
-            return Ok(GitInspection::DirectoryUnavailable);
-        };
-        Ok(inspect(&descriptor_path(&directory)).await)
+        let deadline = Instant::now() + STATUS_TIMEOUT;
+        let directory = timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if project.path.ends_with("stall-preflight") {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                let path = revalidate(&project.path)?;
+                open_canonical_directory(&path).context("Open project directory")
+            }),
+        )
+        .await;
+        match directory {
+            Err(_) => Ok(GitInspection::TimedOut),
+            Ok(task) => {
+                let Ok(directory) = task.context("Check project directory")? else {
+                    return Ok(GitInspection::DirectoryUnavailable);
+                };
+                Ok(inspect(&descriptor_path(&directory), deadline).await)
+            }
+        }
     }
 }
 
@@ -132,8 +144,8 @@ pub(crate) fn worktree_command(directory: &Path) -> Command {
     command
 }
 
-async fn inspect(directory: &Path) -> GitInspection {
-    match read_status(directory, Instant::now() + STATUS_TIMEOUT, || {}).await {
+async fn inspect(directory: &Path, deadline: Instant) -> GitInspection {
+    match read_status(directory, deadline, || {}).await {
         Ok(status) => GitInspection::Ready { status },
         Err(outcome) => outcome,
     }
@@ -315,7 +327,10 @@ async fn inspection_inputs(
                 return Err(GitInspection::Failed);
             }
             let child = repo.join(path);
-            match tokio::fs::symlink_metadata(&child).await {
+            let metadata = timeout_at(deadline, tokio::fs::symlink_metadata(&child))
+                .await
+                .map_err(|_| GitInspection::TimedOut)?;
+            match metadata {
                 Ok(metadata) if metadata.is_dir() => directories.push(child),
                 Ok(_) => (),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -941,5 +956,20 @@ mod tests {
         })
         .await
         .expect("descendant survived the inspection deadline");
+    }
+
+    #[tokio::test]
+    async fn stalled_directory_preflight_times_out_within_the_status_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("stall-preflight");
+        std::fs::create_dir(&repo).unwrap();
+        init(&repo);
+        let app = App::open(&root.path().join("data")).await.unwrap();
+        let project = app.register_project(repo.to_str().unwrap()).await.unwrap();
+        let started = std::time::Instant::now();
+        let result = app.project_git_status(&project.id).await.unwrap();
+        assert_eq!(result, GitInspection::TimedOut);
+        assert!(started.elapsed() < STATUS_TIMEOUT + Duration::from_secs(1));
+        app.close().await.unwrap();
     }
 }
