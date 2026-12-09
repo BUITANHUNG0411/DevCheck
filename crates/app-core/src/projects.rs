@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_PATH_BYTES: usize = 4095;
@@ -120,10 +120,38 @@ pub(super) fn revalidate(path: &str) -> Result<PathBuf> {
     Ok(canonical.into())
 }
 
+/// Components of `path` after lexical `.` and `..` handling, before any symlink
+/// resolution. A root such as `/proc/self/cwd` must not pass only because the
+/// kernel resolves it to an ordinary directory.
+fn lexical_components(path: &Path) -> Vec<&OsStr> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => parts.push(name),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    parts
+}
+
+fn is_proc_or_sys_path(path: &Path) -> bool {
+    matches!(
+        lexical_components(path).first(),
+        Some(first) if *first == "proc" || *first == "sys"
+    )
+}
+
 fn discover(
     root: &Path,
     same_mount: impl Fn(&fs::File, &OsStr) -> io::Result<bool>,
 ) -> Result<Discovery> {
+    ensure!(
+        !is_proc_or_sys_path(root),
+        "Choose a root outside /proc or /sys"
+    );
     let root = PathBuf::from(canonical_directory(root)?);
     ensure!(
         !root.starts_with("/proc") && !root.starts_with("/sys"),
@@ -171,6 +199,20 @@ mod tests {
         assert!(found.truncated);
         assert!(!found.paths.is_empty());
         assert!(found.paths.len() <= DISCOVERY_ENTRY_LIMIT);
+    }
+
+    #[test]
+    fn discovery_refuses_proc_roots_that_resolve_elsewhere() {
+        // Both spellings resolve to the calling process's cwd, an ordinary
+        // directory, so only the unresolved components can reject them.
+        for root in ["/proc/self/cwd", "/sys/../proc/self/cwd"] {
+            let error = discover(Path::new(root), is_same_mount_directory).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Choose a root outside /proc or /sys",
+                "{root}"
+            );
+        }
     }
 
     #[test]

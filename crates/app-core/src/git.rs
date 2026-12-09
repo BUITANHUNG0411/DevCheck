@@ -172,7 +172,11 @@ fn status_command(directory: &Path, filters: &BTreeSet<&[u8]>) -> Command {
 
 fn gitlink_command(directory: &Path, empty_tree: &str) -> Command {
     let mut command = worktree_command(directory);
+    // A repository-configured diff.orderFile is read even with --raw; a missing
+    // file would fail this preflight, so neutralise it with the null file.
     command.args([
+        "-c",
+        "diff.orderFile=/dev/null",
         "diff",
         "--cached",
         "--raw",
@@ -637,6 +641,8 @@ mod tests {
                 &[
                     "-c",
                     "core.fsmonitor=false",
+                    "-c",
+                    "diff.orderFile=/dev/null",
                     "diff",
                     "--cached",
                     "--raw",
@@ -655,6 +661,8 @@ mod tests {
                 &[
                     "-c",
                     "core.fsmonitor=false",
+                    "-c",
+                    "diff.orderFile=/dev/null",
                     "diff",
                     "--cached",
                     "--raw",
@@ -733,6 +741,27 @@ mod tests {
 
     fn init(repo: &Path) {
         fixture_git(repo, &["init", "--initial-branch=main", "--template="]);
+    }
+
+    #[tokio::test]
+    async fn gitlink_preflight_ignores_an_unrelated_diff_order_file() {
+        let repo = tempfile::tempdir().unwrap();
+        init(repo.path());
+        // Git reads diff.orderFile only when the cached --raw diff has entries,
+        // so the index needs a staged file for the preflight to reach it.
+        std::fs::write(repo.path().join("staged"), b"staged change").unwrap();
+        fixture_git(repo.path(), &["update-index", "--add", "--", "staged"]);
+        std::fs::write(repo.path().join("untracked"), b"pending change").unwrap();
+        // The status itself never reads diff.orderFile; only the --raw gitlink
+        // preflight does, and a missing file would fail it.
+        fixture_git(
+            repo.path(),
+            &["config", "diff.orderFile", "missing-order-file"],
+        );
+        let result = read_status(repo.path(), Instant::now() + STATUS_TIMEOUT, || {})
+            .await
+            .unwrap();
+        assert_eq!(result.changes.len(), 2);
     }
 
     #[tokio::test]
