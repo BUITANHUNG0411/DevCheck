@@ -1,3 +1,18 @@
+# Decision request — TASK-025 deferrals (2026-12-10) — OPEN
+
+**Context:** TASK-025 acceptance A1 (`docs/development/acceptance/TASK-025.md`) requires every BACKLOG item owned by TASK-025 to be fixed with a named regression test **or explicitly deferred by the owner with the reason recorded**. The supervisor is fixing the rest in work packages (plan: `~/.local/state/devdeck/claude-wp/t025/PLAN.md`; first package integrated on `devdeck/runner` at `bf1d408`). The loop does not wait for this answer; these four rows are held until you decide.
+
+| Row | Item | Why defer | Recommendation |
+|---|---|---|---|
+| BL-006 | Failed-write logging can block an executor if stderr stalls | Fix needs a non-blocking tracing writer, a crate not in `Cargo.lock` | Defer to post-v1; record as a known limitation |
+| BL-044 | Focus statistics use SQLite `localtime`, wrong DST rules outside SQLite's supported year range | Fix needs a timezone source (new dependency) | Defer; document the supported date range in the user docs (TASK-028) |
+| BL-031 | PTY start-directory rename race between the identity check and the shell start | Same-user TOCTOU, no privilege boundary crossed | Owner-accepted risk under the standing same-user rule; list in release notes (A2) |
+| BL-023 | Native verifier trusts X11 window properties, the WebDriver port and PID files from its own isolated run | Same-user, test tooling only | Owner-accepted risk; list in release notes |
+
+**Decision needed:** approve the four deferrals as recommended (A), or name the rows to fix now (B). Default if unanswered: the supervisor keeps them open and TASK-025 cannot be marked DONE on A1 for these rows.
+
+---
+
 # Decision request — Codex workspace credits depleted (2026-12-09) — DECIDED
 
 **Resolution:** owner chose a fallback: Claude Haiku codes with full task context, a fresh Claude Opus reviews read-only, a task that fails the loop check twice with Haiku switches to Claude Sonnet, and work returns to Codex when credits return (CLAUDE.md, AGENTS.md §13 Sonnet row). TASK-026 accepted (`b485cad`); TASK-022 running with Haiku.
