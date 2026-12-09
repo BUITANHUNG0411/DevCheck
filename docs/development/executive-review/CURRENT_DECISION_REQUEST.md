@@ -1,6 +1,6 @@
 # Current decision request — TASK-014 Git inspection: security trade-off
 
-**Status:** OPEN (2026-12-09 ~02:40 UTC+7). The runner is stopped (stop marker set) and the machine was powered off per the overnight rules. The previous request (TASK-030, decided A) is in this file's Git history.
+**Status:** decided: A (2026-12-09, owner). Re-check git config after status and discard the result if it changed; fix 947–950 in the same attempt; accept if review finds no new security issue. Executed: TASK-014 requeued (attempts 2/6) with that evidence; loop resumed under the overnight rules. Opened 2026-12-09 ~02:40 UTC+7. The previous request (TASK-030, decided A) is in this file's Git history.
 
 ## Tóm tắt (tiếng Việt)
 TASK-014 (trạng thái Git chỉ đọc) qua gate ở lượt 2, nhưng review vẫn còn **1 finding SECURITY**. Policy cấm chấp nhận khi còn finding bảo mật, và sửa triệt để cần chọn một đánh đổi bảo mật, nên tôi dừng để owner quyết định. TASK-014 hiện BLOCKED (2/6 attempts); candidate được giữ nguyên, chưa chấp nhận.
