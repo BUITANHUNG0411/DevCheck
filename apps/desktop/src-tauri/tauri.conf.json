@@ -24,5 +24,34 @@
       }
     }
   },
-  "bundle": { "active": true, "targets": ["rpm"], "icon": ["icons/icon.png"] }
+  "bundle": {
+    "active": true,
+    "targets": ["rpm"],
+    "icon": ["icons/icon.png"],
+    "category": "Utility",
+    "shortDescription": "Local-first developer command center for Fedora",
+    "license": "LicenseRef-All-Rights-Reserved",
+    "homepage": "file:///usr/share/doc/devdeck/about.txt",
+    "linux": {
+      "rpm": {
+        "release": "1.fc45",
+        "depends": [
+          "gtk3",
+          "webkit2gtk4.1",
+          "glibc",
+          "glib2",
+          "libgcc",
+          "dbus-libs",
+          "bash",
+          "git-core",
+          "systemd",
+          "coreutils",
+          "util-linux",
+          "util-linux-core",
+          "python3"
+        ],
+        "files": { "/usr/share/doc/devdeck/about.txt": "rpm/about.txt" }
+      }
+    }
+  }
 }

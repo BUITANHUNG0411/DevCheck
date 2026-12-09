@@ -1,0 +1,6 @@
+DevDeck 0.1.0
+
+DevDeck is a local-first developer command center for Fedora. It brings
+terminals, projects, build profiles, and focus sessions into one desktop app.
+
+This RPM is a local release candidate for Fedora 45 x86_64.
