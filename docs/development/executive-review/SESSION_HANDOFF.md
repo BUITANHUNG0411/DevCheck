@@ -10,6 +10,12 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-10 04:30 (supervises everything below) — autonomous run: TASK-027/028 DONE, TASK-029 READY-FOR-OWNER, BL-042 in progress
+- DONE on `devdeck/runner`: TASK-027 (`50b9199`, clean install/upgrade/removal in rootless Fedora 45 containers), TASK-028 (`5328f54`, docs + traceability). TASK-029 report `docs/development/RELEASE_REPORT.md` (`90998be`): PARTIAL/BLOCKED at `5328f54`, G1-G12 PASS, G13 live provider BLOCKED, RPM sha256 `4f562d1c…`; journal BLOCKED = READY-FOR-OWNER (no tag/publish/merge).
+- BL-042 (owned cgroup handle; acceptance `docs/development/acceptance/BL-042.md`, `1c86fad`): uncommitted candidate in `~/.local/state/devdeck/claude-wp/bl042/work` (new `crates/terminal-engine/src/cgroup.rs`, pty.rs/lib.rs wiring, native test in tests/scope.rs). A1-A4 + A10 done with mutation checks; A5 (BL-040) with Haiku. Next: full gates, Opus review, native verifiers, integrate, then re-run TASK-029 gates at the new revision.
+- Coder trial (owner, temporary): OpenCode `beeknoee/deepseek/deepseek-v4-flash-0731`, edit-only briefs, always `< /dev/null` (inherited stdin hangs opencode); observer log `~/.local/state/devdeck/trial-nemotron.md`. Fallback Haiku after 3 failures/rate limit.
+- After BL-042: remaining BACKLOG by priority (security, regressions, rest); skip BL-061/066/069/070 (owner). End: MORNING_SUMMARY.md here.
+
 ## Update 2026-12-10 (supervises everything below) — TASK-025 accepted; TASK-027 next (overnight mode)
 - TASK-025 **DONE** (`devdeck/runner` up to `a632171`): 11 work packages (Haiku + fresh Opus reviews; repair rounds on wp1 and wp8), supervisor BL-006 log sink, A2 release notes (`docs/release/RELEASE_NOTES.md`), A3 dependency list (`docs/release/DEPENDENCIES.md`), A4/A5 tests. Final gates PASS; native `task-024-native.py all` PASS; no leftovers. Deferrals with reasons in BACKLOG (owner may veto).
 - Overnight mode (owner 2026-12-10): supervisor decides non-security/same-user deferrals; owner-only decisions → decision request + that task BLOCKED; TASK-027 BLOCKED with a plan if no disposable Fedora env without sudo; TASK-029 prepare only (no tag/publish/merge); morning summary when nothing is runnable.
