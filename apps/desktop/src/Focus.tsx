@@ -96,6 +96,7 @@ export function Focus({ focus }: { focus: ReturnType<typeof useFocus> }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [retry, setRetry] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const pageGeneration = useRef(0);
 
   useEffect(() => {
@@ -113,21 +114,28 @@ export function Focus({ focus }: { focus: ReturnType<typeof useFocus> }) {
     const request = ++pageGeneration.current;
     setLoadingMore(false);
     setHistoryError('');
+    // The first page replaces the cursor that Load more would use, so block Load more until it lands.
+    setRefreshing(true);
     void Promise.all([focusApi.history(null), focusApi.statistics()]).then(
       ([records, statistics]) => {
         if (request !== pageGeneration.current) return;
         setHistory(records);
         setTotals(statistics);
         setHasMore(records.length === HISTORY_PAGE_SIZE);
+        setRefreshing(false);
       },
-      error => { if (request === pageGeneration.current) setHistoryError(errorMessage(error)); },
+      error => {
+        if (request !== pageGeneration.current) return;
+        setHistoryError(errorMessage(error));
+        setRefreshing(false);
+      },
     );
     return () => { pageGeneration.current++; };
   }, [timerId, localDay, retry]);
 
   async function loadMore() {
     const before = history?.at(-1)?.id;
-    if (!before || loadingMore) return;
+    if (!before || loadingMore || refreshing) return;
     const request = pageGeneration.current;
     setLoadingMore(true);
     setHistoryError('');
@@ -205,7 +213,7 @@ export function Focus({ focus }: { focus: ReturnType<typeof useFocus> }) {
           {new Date(record.startedUtcMs).toLocaleString()} · {projectLabel(record.projectPath)} · {durationText(record.elapsedMs)} · {record.status === 'completed' ? 'Completed' : 'Interrupted'}
         </li>)}
       </ul>}
-      {hasMore && <button type="button" disabled={loadingMore} onClick={() => void loadMore()}>Load more focus history</button>}
+      {hasMore && <button type="button" disabled={loadingMore || refreshing} onClick={() => void loadMore()}>Load more focus history</button>}
     </section>
   </div>;
 }

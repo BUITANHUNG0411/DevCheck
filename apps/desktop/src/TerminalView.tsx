@@ -8,6 +8,8 @@ import { errorMessage, finished, terminalApi, type Session } from './terminal-ap
 
 const INPUT_CHUNK_SIZE = 8192;
 const READ_RETRY_DELAY_MS = 1000;
+// Bounds the reads that search makes over the engine's retained output.
+const MAX_RETAINED_READS = 64;
 const inputQueues = new Map<string, Promise<void>>();
 
 export function TerminalView({ session, onError, focusOtherPane }: {
@@ -32,6 +34,8 @@ export function TerminalView({ session, onError, focusOtherPane }: {
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState('');
   const [found, setFound] = useState(true);
+  const [retained, setRetained] = useState(false);
+  const findRequest = useRef(0);
 
   useEffect(() => {
     live.current = session.state === 'running';
@@ -204,13 +208,38 @@ export function TerminalView({ session, onError, focusOtherPane }: {
     };
   }, [hintId, session.id]);
 
-  function find(value: string, previous = false) {
+  // xterm keeps only its scrollback. The engine retains more output, so a miss
+  // there is checked against the retained bytes before reporting no match.
+  async function retainedContains(value: string) {
+    const decoder = new TextDecoder();
+    let text = '';
+    let offset = 0;
+    for (let reads = 0; reads < MAX_RETAINED_READS; reads++) {
+      const chunk = await terminalApi.read(session.id, offset);
+      text += decoder.decode(chunk.bytes, { stream: true });
+      offset = chunk.offset + chunk.bytes.length;
+      if (chunk.finished || !chunk.bytes.length) break;
+    }
+    return text.toLowerCase().includes(value.toLowerCase());
+  }
+
+  async function find(value: string, previous = false) {
     setQuery(value);
+    const request = ++findRequest.current;
+    setRetained(false);
     if (!value) {
       search.current?.clearDecorations();
       setFound(true);
-    } else {
-      setFound((previous ? search.current?.findPrevious(value) : search.current?.findNext(value)) ?? false);
+      return;
+    }
+    const inScrollback = (previous ? search.current?.findPrevious(value) : search.current?.findNext(value)) ?? false;
+    setFound(inScrollback);
+    if (inScrollback) return;
+    try {
+      const inRetained = await retainedContains(value);
+      if (request === findRequest.current) setRetained(inRetained);
+    } catch (error) {
+      if (request === findRequest.current) onErrorRef.current(errorMessage(error));
     }
   }
 
@@ -234,7 +263,7 @@ export function TerminalView({ session, onError, focusOtherPane }: {
       <input autoFocus aria-label="Find in terminal" placeholder="Find in terminal" value={query} onChange={event => find(event.target.value)} />
       <button type="button" disabled={!query} onClick={() => find(query, true)}>Previous match</button>
       <button type="submit" disabled={!query}>Next match</button>
-      <span role="status">{found ? '' : 'No match'}</span>
+      <span role="status">{found ? '' : retained ? 'Match is outside the scrollback' : 'No match'}</span>
     </form>}
     <p className="terminal-hint muted" id={hintId}>Press Ctrl+F6 to focus the toolbar.{focusOtherPane &&
       ' Press Ctrl+Shift+F6 to focus the other pane.'}</p>

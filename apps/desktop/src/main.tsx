@@ -12,6 +12,8 @@ import './styles.css';
 type Dialog = { kind: 'create'; pane: Pane } | { kind: 'rename' | 'stop'; session: Session };
 
 const HISTORY_PAGE_SIZE = 50;
+// Bounds reloads for a completed session that the list reports but History never returns.
+const MISSING_HISTORY_RETRIES = 5;
 type ListStatus = { kind: 'loading' | 'ready' | 'unavailable' } | { kind: 'error'; message: string };
 
 function stopLabel(session: Session) {
@@ -41,6 +43,9 @@ function App() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const lastHistoryRefresh = useRef<Session[] | null>(null);
+  const missingHistoryRetries = useRef(new Map<string, number>());
+  // Cursor of the last failed History request, so Retry repeats that exact request.
+  const failedHistoryAfter = useRef<Session | null>(null);
   const [error, setError] = useState('');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [busy, setBusy] = useState(false);
@@ -121,11 +126,17 @@ function App() {
     setError('');
   }
 
-  function showLaunched(pane: Pane, session: Session, replaces?: string) {
+  function showLaunched(pane: Pane, session: Session, replaces?: string, launchStarted = nextListRequest.current) {
+    // A list snapshot requested after the launch began is at least as new as
+    // the launch reply, so keep its row rather than regress to the reply state.
+    const snapshotNewer = lastAppliedRequest.current > launchStarted;
     // Any list request started before the launch reply can contain an older
     // snapshot. Fence those requests before showing the returned session.
     lastAppliedRequest.current = ++nextListRequest.current;
-    setSessions(current => [session, ...current.filter(value => value.id !== session.id)]);
+    setSessions(current => {
+      if (snapshotNewer && current.some(value => value.id === session.id)) return current;
+      return [session, ...current.filter(value => value.id !== session.id)];
+    });
     setPaneIds(current => {
       if (replaces !== undefined && current[pane] !== replaces) return current;
       return pane === 0 ? [session.id, current[1]] : [current[0], session.id];
@@ -160,9 +171,13 @@ function App() {
         page = await terminalApi.historyPage(page.at(-1)!);
         items.push(...page);
       }
+      failedHistoryAfter.current = null;
       setHistory(current => after ? [...current, ...items] : items);
       setMoreHistory(page.length === HISTORY_PAGE_SIZE);
     } catch (error) {
+      failedHistoryAfter.current = after;
+      // A failed first page must not leave stale rows that the retry would use as a cursor.
+      if (!after) setHistory([]);
       setHistoryError(errorMessage(error));
     } finally {
       setHistoryLoading(false);
@@ -173,13 +188,18 @@ function App() {
     if (!historyOpen || historyLoading || lastHistoryRefresh.current === sessions) return;
     const loadedIds = new Set(history.map(session => session.id));
     const cursor = moreHistory ? history.at(-1) : undefined;
-    const missingCompletion = sessions.some(session =>
+    const missing = sessions.filter(session =>
       finished(session.state) && !loadedIds.has(session.id) &&
+      (missingHistoryRetries.current.get(session.id) ?? 0) < MISSING_HISTORY_RETRIES &&
       (!cursor || session.createdAt > cursor.createdAt ||
         (session.createdAt === cursor.createdAt && session.id > cursor.id)));
-    if (missingCompletion) {
+    if (missing.length) {
       // The list can observe an exit before it commits to History. Retry at
-      // most once per list snapshot and keep the already loaded pages visible.
+      // most once per list snapshot, bounded per session, and keep the already
+      // loaded pages visible.
+      for (const session of missing) {
+        missingHistoryRetries.current.set(session.id, (missingHistoryRetries.current.get(session.id) ?? 0) + 1);
+      }
       lastHistoryRefresh.current = sessions;
       void loadHistory(null, Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE)));
     }
@@ -207,8 +227,9 @@ function App() {
     const data = new FormData(event.currentTarget);
     void perform(async () => {
       if (dialog.kind === 'create') {
+        const launchStarted = nextListRequest.current;
         const session = await terminalApi.create(String(data.get('name')), String(data.get('cwd') ?? '').trim() || null);
-        showLaunched(dialog.pane, session);
+        showLaunched(dialog.pane, session, undefined, launchStarted);
       } else if (dialog.kind === 'rename') {
         await terminalApi.rename(dialog.session.id, String(data.get('name')));
       } else {
@@ -277,7 +298,10 @@ function App() {
           {sessionRows(liveSessions)}
         </section>}
         {desktop && <button aria-expanded={historyOpen} aria-controls="terminal-history" onClick={() => {
-          if (!historyOpen) void loadHistory(null);
+          if (!historyOpen) {
+            missingHistoryRetries.current.clear();
+            void loadHistory(null);
+          }
           setHistoryOpen(!historyOpen);
         }}>Terminal history</button>}
         <section id="terminal-history" className="session-list" aria-label="History" hidden={!historyOpen}>
@@ -287,8 +311,8 @@ function App() {
           {historyError && <p role="alert">{historyError}</p>}
           {!historyLoading && !historyError && !completed.length && <p className="muted">No completed sessions</p>}
           {(moreHistory || historyError) && <button disabled={historyLoading}
-            onClick={() => void loadHistory(history.at(-1) ?? null)}>
-            {moreHistory ? 'Load more history' : 'Retry history'}
+            onClick={() => void loadHistory(historyError ? failedHistoryAfter.current : history.at(-1) ?? null)}>
+            {historyError ? 'Retry history' : 'Load more history'}
           </button>}
         </section>
       </div>}
@@ -348,7 +372,10 @@ function App() {
                           ? !launchFromProjects && <button className="icon-button" aria-label="Restart terminal" disabled={busy}
                               onClick={() => {
                                 setFocusedPane(pane);
-                                void perform(async () => showLaunched(pane, await terminalApi.restart(active.id), active.id));
+                                void perform(async () => {
+                                  const launchStarted = nextListRequest.current;
+                                  showLaunched(pane, await terminalApi.restart(active.id), active.id, launchStarted);
+                                });
                               }}><RotateCcw size={15} /></button>
                           : <button className="icon-button" aria-label={stopLabel(active)} disabled={busy}
                               onClick={() => startDialog({ kind: 'stop', session: active })}><Square size={15} /></button>}
@@ -378,7 +405,7 @@ function App() {
                         <h3>{sessions.length ? 'Choose a terminal' : 'Open a terminal'}</h3>
                         <p>{sessions.length ? 'Select a terminal from the session list.' : 'Start an interactive shell in your home or a working directory.'}</p>
                       </>}
-                    {desktop && <button className="secondary" disabled={busy} onClick={createTerminal}>New terminal <ArrowRight size={16} /></button>}
+                    {desktop && <button className="secondary" disabled={busy} onClick={() => startDialog({ kind: 'create', pane })}>New terminal <ArrowRight size={16} /></button>}
                   </div>}
               </section>;
             })}
