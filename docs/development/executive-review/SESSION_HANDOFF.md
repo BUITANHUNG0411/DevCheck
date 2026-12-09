@@ -10,6 +10,11 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-10 (supervises everything below) — TASK-025 accepted; TASK-027 next (overnight mode)
+- TASK-025 **DONE** (`devdeck/runner` up to `a632171`): 11 work packages (Haiku + fresh Opus reviews; repair rounds on wp1 and wp8), supervisor BL-006 log sink, A2 release notes (`docs/release/RELEASE_NOTES.md`), A3 dependency list (`docs/release/DEPENDENCIES.md`), A4/A5 tests. Final gates PASS; native `task-024-native.py all` PASS; no leftovers. Deferrals with reasons in BACKLOG (owner may veto).
+- Overnight mode (owner 2026-12-10): supervisor decides non-security/same-user deferrals; owner-only decisions → decision request + that task BLOCKED; TASK-027 BLOCKED with a plan if no disposable Fedora env without sudo; TASK-029 prepare only (no tag/publish/merge); morning summary when nothing is runnable.
+- Owner decisions still open: BL-042 (owned cgroup handle, required before release), BL-061, BL-066, BL-069, BL-070.
+
 ## Update 2026-12-10 (supervises everything below) — TASK-024 accepted; TASK-025 next (Haiku)
 - TASK-024 **DONE** (`a0ad49e`, backlog `9112c41`): Haiku attempt 2 stopped at the 90-minute cap (owner); every native verifier now reuses one `devdeck-desktop` build via `DEVDECK_NATIVE_BUILD`. Opus review REPAIR (1 blocking) → one repair round → ACCEPT. Host `task-024-native.py all`: 66 PASS, 0 FAIL, 0 BLOCKED. A7: no product defects. Follow-ups BL-073..BL-076; BL-057 scheduled-worker variant → TASK-025.
 - Next: TASK-025 (stabilization; BACKLOG rows owned by TASK-025), then TASK-027, TASK-028, TASK-029 (blockers BL-069, BL-070).
