@@ -809,3 +809,279 @@ test('Focus controls an attributed timer across navigation and shows completed s
   await expect(page.getByRole('region', { name: 'Focus history' })).toContainText('/work/project · 1 min · Completed');
   await expect(page.getByRole('region', { name: 'Completed focus statistics' })).toContainText('This week · /work/project · 1 min · 1 session');
 });
+
+test('TASK-021 keeps a long standalone run cancellable after 51 newer attempts settle', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const settled = Array.from({ length: 51 }, (_, index) => ({
+      id: String(52 - index), provider: 'codex', base: 'b'.repeat(40), state: 'succeeded',
+    }));
+    let history: typeof settled = [];
+    let live = true;
+    const route = async (command: string, args: { handle?: string } = {}) => {
+      switch (command) {
+        case 'terminal_list':
+        case 'headless_tasks': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_attempts': return live
+          ? [...history.slice(0, 50), { id: '1', provider: 'codex', base: 'a'.repeat(40), state: 'running' }]
+          : history.slice(0, 50);
+        case 'headless_cancel':
+          if (args.handle !== '1' || !live) throw new Error('Unexpected cancellation handle');
+          live = false;
+          return;
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: { invoke: route },
+      settleNewerAttempts: () => { history = settled; },
+    });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const history = page.getByRole('list', { name: 'Headless attempt history' });
+  const live = history.getByRole('listitem').filter({ hasText: 'aaaaaaaaaaaa' });
+  await expect(live).toContainText('Running');
+  await page.evaluate(() => (window as unknown as { settleNewerAttempts: () => void }).settleNewerAttempts());
+  await expect(history.getByText('Completed', { exact: true })).toHaveCount(50);
+  await expect(live).toContainText('Running');
+  await live.getByRole('button', { name: 'Cancel run' }).click();
+  await expect(live).toHaveCount(0);
+  await expect(history.getByText('Completed', { exact: true })).toHaveCount(50);
+});
+
+test('TASK-021 keeps cancellation and snapshot discard available when both workers are busy', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const base = 'a'.repeat(40);
+    const workers = [
+      { id: '1', provider: 'codex', base, state: 'running' },
+      { id: '2', provider: 'codex', base, state: 'running', taskId: '3' },
+    ];
+    const task = { id: '3', name: 'Running task', state: 'running', ready: false, dependencies: [] };
+    let prepared: string | null = null;
+    let queued: string | null = null;
+    let release: (() => void) | undefined;
+    let counter = 0;
+    const route = async (command: string, args: { token?: string; handle?: string } = {}) => {
+      switch (command) {
+        case 'terminal_list': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_tasks': return [task];
+        case 'headless_attempts':
+          return queued ? [{ id: queued, provider: 'codex', base, state: 'queued' }, ...workers] : workers;
+        case 'headless_prepare':
+          prepared = 'snapshot-' + ++counter;
+          return { token: prepared, project: project.id, path: project.path, provider: 'codex', base, upstreams: [] };
+        case 'headless_approve':
+          if (!prepared || args.token !== prepared) throw new Error('Missing prepared snapshot');
+          queued = prepared;
+          prepared = null;
+          await new Promise<void>(resolve => { release = resolve; });
+          return args.token;
+        case 'headless_cancel':
+          if (args.handle === prepared) prepared = null;
+          else if (args.handle === queued) queued = null;
+          else throw new Error('Unexpected cancellation handle');
+          return;
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: { invoke: route },
+      headlessFixture: { admitted: () => !!release, release: () => { release?.(); release = undefined; } },
+    });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  const prepare = panel.getByRole('button', { name: 'Prepare tracked snapshot' });
+  const approve = panel.getByRole('button', { name: 'Approve and run' });
+  const discard = panel.getByRole('button', { name: 'Discard snapshot' });
+  const history = panel.getByRole('list', { name: 'Headless attempt history' });
+  const queued = history.getByRole('listitem').filter({ hasText: 'Queued' });
+
+  async function submit() {
+    await prepare.click();
+    await panel.getByRole('textbox', { name: 'Prompt' }).fill('Synthetic queued prompt');
+    await approve.click();
+    await expect.poll(() => page.evaluate(() =>
+      (window as unknown as { headlessFixture: { admitted: () => boolean } }).headlessFixture.admitted()
+    )).toBe(true);
+  }
+
+  const release = () => page.evaluate(() =>
+    (window as unknown as { headlessFixture: { release: () => void } }).headlessFixture.release()
+  );
+
+  await submit();
+  await expect(approve).toBeDisabled();
+  await expect(discard).toBeEnabled();
+  await expect(panel.getByRole('button', { name: 'Cancel task' })).toBeEnabled();
+  await expect(history.getByRole('listitem').filter({ hasText: 'Running' })
+    .getByRole('button', { name: 'Cancel run' })).toBeEnabled();
+  await release();
+  await expect(prepare).toBeEnabled();
+  await expect(queued).toBeVisible();
+  await queued.getByRole('button', { name: 'Cancel run' }).click();
+  await expect(queued).toHaveCount(0);
+  await expect(history.getByText('Running', { exact: true })).toHaveCount(2);
+
+  await submit();
+  await discard.click();
+  await expect(discard).toHaveCount(0);
+  await release();
+  await expect(prepare).toBeEnabled();
+  await expect(queued).toHaveCount(0);
+  await expect(history.getByText('Running', { exact: true })).toHaveCount(2);
+});
+
+test('TASK-021 standalone approval keeps the prompt and snapshot after a locked SQLite insert', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const base = 'a'.repeat(40);
+    let inserted = false;
+    let rejectInsert = true;
+    const route = async (command: string, args: { token?: string; prompt?: string } = {}) => {
+      switch (command) {
+        case 'terminal_list':
+        case 'headless_tasks': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_attempts':
+          return inserted ? [{ id: '1', provider: 'codex', base, state: 'queued' }] : [];
+        case 'headless_prepare':
+          return { token: 'fixture-snapshot', project: project.id, path: project.path, provider: 'codex', base, upstreams: [] };
+        case 'headless_approve':
+          if (args.token !== 'fixture-snapshot' || args.prompt !== 'Keep this prompt') throw new Error('Approval changed');
+          if (rejectInsert) {
+            rejectInsert = false;
+            throw new Error('Record queued headless attempt: database is locked');
+          }
+          inserted = true;
+          return '1';
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  const prompt = panel.getByRole('textbox', { name: 'Prompt' });
+  const approve = panel.getByRole('button', { name: 'Approve and run' });
+  const history = panel.getByRole('list', { name: 'Headless attempt history' });
+  await panel.getByRole('button', { name: 'Prepare tracked snapshot' }).click();
+  await prompt.fill('Keep this prompt');
+  await approve.click();
+
+  await expect(panel.getByRole('alert')).toContainText('database is locked');
+  await expect(prompt).toHaveValue('Keep this prompt');
+  await expect(panel.getByRole('button', { name: 'Discard snapshot' })).toBeEnabled();
+  await expect(history.getByText('Queued', { exact: true })).toHaveCount(0);
+
+  await approve.click();
+  await expect(prompt).toHaveCount(0);
+  await expect(history.getByText('Queued', { exact: true })).toBeVisible();
+});
+
+test('TASK-021 protects a scheduled snapshot during submission and keeps it after discard fails', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const task = { id: '3', name: 'Ready task', state: 'pending', ready: true, dependencies: [] };
+    let rejectSubmission: (() => void) | undefined;
+    let rejectDiscard = true;
+    const route = async (command: string, args: { handle?: string } = {}) => {
+      switch (command) {
+        case 'terminal_list':
+        case 'headless_attempts': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_tasks': return [task];
+        case 'headless_prepare':
+          return { token: 'scheduled-snapshot', project: project.id, path: project.path,
+            provider: 'codex', base: 'a'.repeat(40), upstreams: [], task: task.id };
+        case 'headless_approve':
+          return new Promise((_, reject) => {
+            rejectSubmission = () => reject(new Error('Queue write failed'));
+          });
+        case 'headless_cancel':
+          if (args.handle !== 'scheduled-snapshot') throw new Error('Unexpected cancellation handle');
+          if (rejectDiscard) {
+            rejectDiscard = false;
+            throw new Error('Discard failed');
+          }
+          return;
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: { invoke: route },
+      rejectSubmission: () => rejectSubmission?.(),
+    });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  const prompt = panel.getByRole('textbox', { name: 'Prompt' });
+  const discard = panel.getByRole('button', { name: 'Discard snapshot' });
+  await panel.getByRole('button', { name: 'Prepare task snapshot' }).click();
+  await prompt.fill('Keep this scheduled prompt');
+  await panel.getByRole('button', { name: 'Approve and queue' }).click();
+  await expect(discard).toBeDisabled();
+  await page.evaluate(() => (window as unknown as { rejectSubmission: () => void }).rejectSubmission());
+  await expect(panel.getByRole('alert')).toHaveText('Queue write failed');
+  await discard.click();
+  await expect(panel.getByRole('alert')).toHaveText('Discard failed');
+  await expect(prompt).toHaveValue('Keep this scheduled prompt');
+  await discard.click();
+  await expect(prompt).toHaveCount(0);
+});
+
+test('TASK-021 clears an expired standalone snapshot when discard reports it is gone', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const route = async (command: string) => {
+      switch (command) {
+        case 'terminal_list':
+        case 'headless_attempts':
+        case 'headless_tasks': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_prepare':
+          return { token: 'expired-snapshot', project: project.id, path: project.path,
+            provider: 'codex', base: 'a'.repeat(40), upstreams: [] };
+        case 'headless_cancel': throw new Error('Headless attempt is no longer active');
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  const prepare = panel.getByRole('button', { name: 'Prepare tracked snapshot' });
+  await prepare.click();
+  await panel.getByRole('textbox', { name: 'Prompt' }).fill('Expired before approval');
+  await panel.getByRole('button', { name: 'Discard snapshot' }).click();
+  await expect(panel.getByRole('textbox', { name: 'Prompt' })).toHaveCount(0);
+  await expect(prepare).toBeEnabled();
+  await prepare.click();
+  await expect(panel.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
+});

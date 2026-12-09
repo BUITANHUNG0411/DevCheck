@@ -94,9 +94,9 @@ impl App {
         let store = Store::open(&data.join("devdeck.sqlite")).await?;
         let (engine, changes) = Engine::new(store.recover().await?);
         store.recover_focus().await?;
-        store.recover_headless().await?;
+        let queued = store.recover_headless().await?;
         let focus = focus::Handle::spawn(store.clone(), ownership.try_clone()?);
-        let headless = headless::Runner::owned(ownership.try_clone()?);
+        let headless = headless::Runner::owned(ownership.try_clone()?, queued);
         let mut app = Self::assemble(store, Arc::new(engine), changes, ownership);
         app.focus = Some(focus);
         app.headless = headless;
@@ -530,7 +530,7 @@ mod tests {
             .unwrap();
     }
 
-    fn hold_write_lock(path: &Path) -> std::process::Child {
+    pub(super) fn hold_write_lock(path: &Path) -> std::process::Child {
         use std::{
             io::{BufRead, BufReader},
             process::{Command, Stdio},

@@ -42,7 +42,23 @@ struct TestApp {
 
 async fn test_app() -> TestApp {
     let root = tempfile::tempdir().unwrap();
-    let repo = root.path().join("project");
+    let repo = fixture_repo(root.path(), "project");
+    let app = App::open(&root.path().join("app")).await.unwrap();
+    let project = app
+        .register_project(repo.to_str().unwrap())
+        .await
+        .unwrap()
+        .id;
+    TestApp {
+        root,
+        repo,
+        app,
+        project,
+    }
+}
+
+fn fixture_repo(root: &Path, name: &str) -> std::path::PathBuf {
+    let repo = root.join(name);
     fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q"]);
     fs::write(repo.join("tracked"), "committed").unwrap();
@@ -79,18 +95,7 @@ async fn test_app() -> TestApp {
             std::str::from_utf8(&commit.stdout).unwrap().trim(),
         ],
     );
-    let app = App::open(&root.path().join("app")).await.unwrap();
-    let project = app
-        .register_project(repo.to_str().unwrap())
-        .await
-        .unwrap()
-        .id;
-    TestApp {
-        root,
-        repo,
-        app,
-        project,
-    }
+    repo
 }
 
 fn fake(python: String) -> impl FnOnce(AiProvider, &Path) -> Result<sandbox::Provider> {
@@ -107,7 +112,7 @@ async fn state(app: &App, project: &str) -> String {
     timeout(Duration::from_secs(8), async {
         loop {
             if let Some(attempt) = app.headless_attempts(project).await.unwrap().first()
-                && attempt.state != "running"
+                && !matches!(attempt.state.as_str(), "queued" | "running")
             {
                 return attempt.state.clone();
             }
@@ -1038,5 +1043,45 @@ async fn headless_discarded_approval_cannot_launch_provider() {
             .is_err()
     );
     assert!(app.headless_attempts(&project).await.unwrap().is_empty());
+    app.close().await.unwrap();
+}
+
+mod scheduler;
+
+#[tokio::test]
+async fn headless_discarding_an_expired_snapshot_succeeds_and_allows_fresh_preparation() {
+    let TestApp {
+        root: _root,
+        app,
+        project,
+        ..
+    } = test_app().await;
+    let approval = app
+        .prepare_headless_with(&project, AiProvider::Codex, fake(success()))
+        .await
+        .unwrap();
+    app.cancel_headless(&approval.token).await.unwrap();
+    // The snapshot is now gone from the pending slot, the queue and the workers: the same
+    // state the five-minute expiry leaves. Discarding it again must succeed (TASK-021 review
+    // 1128 regression: base cleared the approval form whatever the discard outcome).
+    app.cancel_headless(&approval.token).await.unwrap();
+    app.cancel_headless(&uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    // Numeric handles name attempts or tasks; an unmatched one stays an error.
+    assert!(app.cancel_headless("4242").await.is_err());
+    assert!(app.cancel_headless("not-a-snapshot").await.is_err());
+    // Only the canonical hyphenated form issued by preparation counts as a snapshot token.
+    assert!(
+        app.cancel_headless("00000000000000000000000000000001")
+            .await
+            .is_err()
+    );
+    let fresh = app
+        .prepare_headless_with(&project, AiProvider::Codex, fake(success()))
+        .await
+        .unwrap();
+    assert_ne!(fresh.token, approval.token);
+    app.cancel_headless(&fresh.token).await.unwrap();
     app.close().await.unwrap();
 }

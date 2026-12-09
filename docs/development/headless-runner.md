@@ -1,8 +1,20 @@
 # Shipped headless runner
 
-In Projects, open **Headless runs**, select a provider and prepare the tracked snapshot. DevDeck shows the exact Git commit and approved HTTPS destinations. **Approve and run** sends the prompt and allows the selected provider to read the snapshot. Preparing, discarding or letting approval expire starts no provider. An interrupted attempt needs a fresh preparation and approval.
+In Projects, open **Headless runs**, select a provider and prepare the tracked snapshot. DevDeck shows the exact Git commit and approved HTTPS destinations. **Approve and run** confirms the run after SQLite records its queued attempt. If SQLite rejects the write, the form keeps the snapshot and prompt for retry. When a worker slot opens, the selected provider receives the prompt and can read the snapshot. **Cancel run** withdraws a queued run or stops its worker. Preparing, discarding or letting approval expire starts no provider. An interrupted attempt needs a fresh preparation and approval.
 
 The runner reads committed Git objects and keeps local edits, untracked files, Git metadata and populated submodule worktrees out of the snapshot. It preserves tracked file modes and symlinks. The sandbox roots absolute symlinks inside its own filesystem. Workspace changes are disposable. Patch review and integration are covered by TASK-022.
+
+## Scheduled tasks
+
+Add a task in **Headless runs** and select any existing tasks in the same project as prerequisites. DevDeck rejects unknown prerequisites, self-dependencies and cycles. A task becomes ready for snapshot preparation when all prerequisites have been applied. The approval shows a fresh tracked snapshot at the current committed base.
+
+**Approve and queue** places the task behind earlier approvals. At most two workers run across all projects, including standalone runs. A slot stays occupied until its process tree is reaped and its outcome recorded. Cancel a queued task to withdraw its approval, or cancel a running task to stop its worker. Either way its dependants stay blocked.
+
+Task definitions, prerequisites, queue positions and attempt history live in SQLite. A restart marks in-flight work and queued standalone attempts interrupted and restores queued tasks in admission order. Prompts and approval tokens stay in memory. Each restored task keeps its position while it waits for a fresh snapshot and approval. Workers start later entries only after earlier entries have been approved or cancelled. If SQLite rejects a scheduled claim, the task keeps its position and requires fresh approval. Failed, cancelled and interrupted tasks require a fresh snapshot and explicit retry approval.
+
+Headless runs lists all active attempts alongside the 50 most recent settled attempts. If SQLite rejects a standalone claim, the queued attempt keeps its position and is retried up to five times with backoff from 100 ms to 1.6 s. After those retries it remains queued and cancellable, and the next scheduler event can try the claim again. Claim retries happen before the provider starts. A scheduled snapshot can be discarded before submission. If discard fails, the approval form keeps the prompt.
+
+A successful worker records **Result produced**. Its dependants can prepare a snapshot only after the integration code records the exact successful attempt as applied through `App::mark_headless_applied`. TASK-022 owns applying the patch and calling that hook. Run `python3 tools/devdeck_verify/task-021-native.py` on a configured Fedora desktop to exercise the scheduled task controls with a synthetic provider.
 
 ## Runtime boundary
 

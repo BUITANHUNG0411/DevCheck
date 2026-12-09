@@ -2,6 +2,8 @@
 mod sandbox;
 mod snapshot;
 mod stream;
+mod tasks;
+pub use tasks::Task;
 
 use crate::{
     App,
@@ -9,23 +11,33 @@ use crate::{
     projects::revalidate,
 };
 use anyhow::{Context, Result, ensure};
-use devdeck_persistence::HeadlessAttempt;
+use devdeck_persistence::{HeadlessAttempt, Store};
 use devdeck_terminal::directory::{descriptor_path, open_canonical_directory};
 use serde::Serialize;
 use std::{
+    collections::{HashMap, VecDeque},
     fs::File,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::watch,
     time::{Instant, timeout, timeout_at},
 };
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
 const MAX_PROMPT: usize = 65536;
+const WORKERS: usize = 2;
+const QUEUE_LIMIT: usize = 16;
+const CLAIM_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+];
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +48,8 @@ pub struct Approval {
     provider: AiProvider,
     base: String,
     upstreams: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +83,8 @@ pub struct Attempt {
     provider: String,
     base: String,
     state: String,
+    #[serde(rename = "taskId", skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
 }
 
 impl From<HeadlessAttempt> for Attempt {
@@ -78,6 +94,7 @@ impl From<HeadlessAttempt> for Attempt {
             provider: value.provider,
             base: value.base,
             state: value.state,
+            task_id: value.task_id.map(|id| id.to_string()),
         }
     }
 }
@@ -85,16 +102,47 @@ impl From<HeadlessAttempt> for Attempt {
 struct Prepared {
     approval: Approval,
     project: i64,
+    task: Option<(i64, i64)>,
     expires: Instant,
     root: TempDir,
     provider: sandbox::Provider,
 }
 
+type Completion = Option<Result<i64, &'static str>>;
+
 struct Running {
-    token: String,
+    project: i64,
+    task: Option<i64>,
     id: Option<i64>,
     cancel: Option<watch::Sender<bool>>,
-    result: watch::Receiver<Option<Result<i64, &'static str>>>,
+    user_cancelled: bool,
+    result: watch::Receiver<Completion>,
+}
+
+struct Work {
+    attempt: Option<i64>,
+    pending: Prepared,
+    prompt: String,
+    credential: Box<dyn FnOnce(&Prepared) -> String + Send>,
+    lease: Option<File>,
+    claim_retry: Option<(usize, Instant)>,
+}
+
+enum QueueEntry {
+    AwaitingApproval { project: i64, task: i64 },
+    Approved(Box<Work>),
+}
+
+impl QueueEntry {
+    fn task(&self) -> Option<(i64, i64)> {
+        match self {
+            Self::AwaitingApproval { project, task } => Some((*project, *task)),
+            Self::Approved(work) => work
+                .pending
+                .task
+                .map(|(task, _)| (work.pending.project, task)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -102,27 +150,37 @@ struct State {
     closed: bool,
     preparing: bool,
     pending: Option<Prepared>,
-    running: Option<Running>,
+    queued: VecDeque<QueueEntry>,
+    running: HashMap<String, Running>,
 }
 
 #[derive(Default)]
 pub(crate) struct Runner {
     state: Arc<Mutex<State>>,
+    actions: Arc<tokio::sync::Mutex<()>>,
     lease: Option<File>,
 }
 
 impl Runner {
-    pub(crate) fn owned(lease: File) -> Self {
+    pub(crate) fn owned(lease: File, queued: Vec<(i64, i64)>) -> Self {
+        let state = State {
+            queued: queued
+                .into_iter()
+                .map(|(project, task)| QueueEntry::AwaitingApproval { project, task })
+                .collect(),
+            ..State::default()
+        };
         Self {
             lease: Some(lease),
-            state: Arc::default(),
+            state: Arc::new(Mutex::new(state)),
+            actions: Arc::default(),
         }
     }
 
     fn reserve(&self) -> Result<Preparation<'_>> {
         let mut state = self.state.lock().expect("Headless state lock");
         ensure!(
-            !state.closed && !state.preparing && state.running.is_none(),
+            !state.closed && !state.preparing,
             "Headless runner is busy or shutting down"
         );
         state.preparing = true;
@@ -130,23 +188,25 @@ impl Runner {
         Ok(Preparation(self))
     }
 
-    fn request_shutdown(&self) -> Option<watch::Receiver<Option<Result<i64, &'static str>>>> {
-        let mut state = self.state.lock().expect("Headless state lock");
-        state.closed = true;
-        state.pending = None;
-        state.running.as_ref().map(|run| {
-            if let Some(cancel) = &run.cancel {
-                cancel.send_replace(true);
-            }
-            run.result.clone()
-        })
+    fn request_shutdown(&self) -> Vec<watch::Receiver<Completion>> {
+        close_queue(&mut self.state.lock().expect("Headless state lock"))
     }
 
     pub(crate) async fn shutdown(&self, deadline: Instant) -> Result<()> {
-        if let Some(mut result) = self.request_shutdown() {
-            wait_for_result(&mut result, deadline).await?;
+        let results = self.request_shutdown();
+        // Finish durable admissions before surrendering the directory lease.
+        drop(
+            timeout_at(deadline, self.actions.lock())
+                .await
+                .context("Wait for headless queue changes")?,
+        );
+        let mut failure = Ok(());
+        for mut result in results {
+            if let Err(error) = wait_for_result(&mut result, deadline).await {
+                failure = Err(error);
+            }
         }
-        Ok(())
+        failure
     }
 }
 
@@ -154,6 +214,24 @@ impl Drop for Runner {
     fn drop(&mut self) {
         self.request_shutdown();
     }
+}
+
+fn close_queue(state: &mut State) -> Vec<watch::Receiver<Completion>> {
+    state.closed = true;
+    let discarded = (state.pending.take(), std::mem::take(&mut state.queued));
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(move || drop(discarded));
+    }
+    state
+        .running
+        .values()
+        .map(|run| {
+            if let Some(cancel) = &run.cancel {
+                cancel.send_replace(true);
+            }
+            run.result.clone()
+        })
+        .collect()
 }
 
 struct Preparation<'a>(&'a Runner);
@@ -165,7 +243,7 @@ impl Drop for Preparation<'_> {
 }
 
 async fn wait_for_result(
-    result: &mut watch::Receiver<Option<Result<i64, &'static str>>>,
+    result: &mut watch::Receiver<Completion>,
     deadline: Instant,
 ) -> Result<i64> {
     (*timeout_at(deadline, result.wait_for(Option::is_some))
@@ -226,10 +304,11 @@ fn installed_provider(kind: AiProvider, root: &std::path::Path) -> Result<sandbo
 
 impl App {
     pub async fn prepare_headless(&self, id: &str, kind: AiProvider) -> Result<Approval> {
-        self.prepare_headless_with(id, kind, installed_provider)
+        self.prepare_snapshot(id, kind, None, installed_provider)
             .await
     }
 
+    #[cfg(test)]
     async fn prepare_headless_with(
         &self,
         id: &str,
@@ -238,9 +317,38 @@ impl App {
         + Send
         + 'static,
     ) -> Result<Approval> {
+        self.prepare_snapshot(id, kind, None, provider).await
+    }
+
+    async fn prepare_snapshot(
+        &self,
+        id: &str,
+        kind: AiProvider,
+        task: Option<i64>,
+        provider: impl FnOnce(AiProvider, &std::path::Path) -> Result<sandbox::Provider>
+        + Send
+        + 'static,
+    ) -> Result<Approval> {
         let _reservation = self.headless.reserve()?;
         let project = self.registered_project(id).await?;
         let key = project.id;
+        let scheduled = if let Some(task) = task {
+            let revision = self
+                .store
+                .headless_task_revision(key, task)
+                .await?
+                .context("Task needs applied prerequisites and must be available for approval")?;
+            ensure!(
+                !is_active_task(
+                    &self.headless.state.lock().expect("Headless state lock"),
+                    task
+                ),
+                "Task already has a live approval"
+            );
+            Some((task, revision))
+        } else {
+            None
+        };
         let path = project.path.clone();
         let (directory, root, provider) = tokio::task::spawn_blocking(move || {
             let directory = open_canonical_directory(&revalidate(&project.path)?)?;
@@ -269,6 +377,7 @@ impl App {
             provider: kind,
             base,
             upstreams: provider.upstreams,
+            task: task.map(|id| id.to_string()),
         };
         let expires = Instant::now() + APPROVAL_LIFETIME;
         {
@@ -277,6 +386,7 @@ impl App {
             state.pending = Some(Prepared {
                 root,
                 project: key,
+                task: scheduled,
                 approval: approval.clone(),
                 provider,
                 expires,
@@ -307,7 +417,8 @@ impl App {
         Ok(approval)
     }
 
-    /// Starts an App-owned supervisor. Losing the IPC caller cannot abandon a run.
+    /// Admits work to the App-owned queue and returns a cancellation handle.
+    /// Losing the IPC caller cannot abandon approved work.
     pub async fn approve_headless(&self, token: &str, prompt: String) -> Result<String> {
         self.approve_headless_with(token, prompt, |pending| {
             if !pending.provider.upstreams.is_empty()
@@ -338,116 +449,187 @@ impl App {
             .as_ref()
             .map(File::try_clone)
             .transpose()?;
-        let pending;
-        let cancelled;
-        let settled;
-        {
-            let mut state = self.headless.state.lock().expect("Headless state lock");
-            ensure!(
-                !state.closed && state.running.is_none(),
-                "Headless runner is busy or shutting down"
-            );
-            let candidate = state
-                .pending
-                .as_ref()
-                .context("Prepare a headless snapshot first")?;
-            ensure!(
-                candidate.approval.token == token && candidate.expires > Instant::now(),
-                "Headless snapshot approval is invalid or expired"
-            );
-            pending = state.pending.take().context("Missing prepared snapshot")?;
-            let (cancel, receiver) = watch::channel(false);
-            let (sender, result) = watch::channel(None);
-            cancelled = receiver;
-            settled = sender;
-            state.running = Some(Running {
-                token: token.into(),
-                id: None,
-                cancel: Some(cancel),
-                result,
-            });
-        }
-        let (started, id) = oneshot::channel();
         let state = Arc::clone(&self.headless.state);
+        let actions = Arc::clone(&self.headless.actions);
         let store = self.store.clone();
+        let token = token.to_owned();
+        // Keep the durable approval and admission together even if IPC disconnects.
         tokio::spawn(async move {
-            let _lease = lease;
-            let kind = pending.approval.provider;
-            let attempt = store
-                .start_headless(pending.project, provider_name(kind), &pending.approval.base)
-                .await;
-            let outcome = match attempt {
-                Ok(id) => {
-                    if let Some(run) = &mut state.lock().expect("Headless state lock").running {
-                        run.id = Some(id);
-                    }
-                    let _ = started.send(Ok(id.to_string()));
-                    let secret = credential(&pending);
-                    let result = execute(pending, &prompt, &secret, cancelled.clone()).await;
-                    // Linearize cancellation after teardown, before publishing the
-                    // outcome. A late request reports that the run already settled.
-                    let cancelled = {
-                        let mut state = state.lock().expect("Headless state lock");
-                        if let Some(run) = &mut state.running {
-                            run.cancel.take();
-                        }
-                        *cancelled.borrow()
-                    };
-                    match result {
-                        Ok(outcome) => {
-                            let outcome = if cancelled {
-                                Outcome::Cancelled
-                            } else {
-                                outcome
-                            };
-                            store.finish_headless(id, outcome.db()).await.map(|()| id)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
+            let _actions = actions.lock().await;
+            let (pending, recovered) = {
+                let mut state = state.lock().expect("Headless state lock");
+                ensure!(!state.closed, "Headless runner is shutting down");
+                let candidate = state
+                    .pending
+                    .as_ref()
+                    .context("Prepare a headless snapshot first")?;
+                ensure!(
+                    candidate.approval.token == token && candidate.expires > Instant::now(),
+                    "Headless snapshot approval is invalid or expired"
+                );
+                let recovered = if let Some((task, _)) = candidate.task {
+                    ensure!(
+                        !is_active_task(&state, task),
+                        "Task already has a live approval"
+                    );
+                    let key = (candidate.project, task);
+                    state
+                        .queued
+                        .iter()
+                        .any(|entry| entry.task() == Some(key))
+                        .then_some(key)
+                } else {
+                    None
+                };
+                ensure!(
+                    recovered.is_some() || state.queued.len() < QUEUE_LIMIT,
+                    "Headless queue is full"
+                );
+                (
+                    state.pending.take().context("Missing prepared snapshot")?,
+                    recovered,
+                )
+            };
+            let admission = if let Some((task, revision)) = pending.task {
+                store
+                    .queue_headless_task(task, revision)
+                    .await
+                    .map(|()| None)
+            } else {
+                store
+                    .queue_headless_attempt(
+                        pending.project,
+                        provider_name(pending.approval.provider),
+                        &pending.approval.base,
+                    )
+                    .await
+                    .map(Some)
+            };
+            let attempt = match admission {
+                Ok(attempt) => attempt,
                 Err(error) => {
-                    let _ = started.send(Err("Could not record approved headless attempt"));
-                    Err(error)
+                    let mut locked = state.lock().expect("Headless state lock");
+                    if !locked.closed
+                        && !locked.preparing
+                        && locked.pending.is_none()
+                        && pending.expires > Instant::now()
+                    {
+                        locked.pending = Some(pending);
+                    } else {
+                        tokio::task::spawn_blocking(move || drop(pending));
+                    }
+                    return Err(error);
                 }
             };
-            let outcome = outcome.map_err(|error| {
-                tracing::warn!(%error, "Headless supervisor could not settle");
-                "Headless attempt could not settle. Check whether it is interrupted after restart."
-            });
-            let mut state = state.lock().expect("Headless state lock");
-            settled.send_replace(Some(outcome));
-            state.running = None;
-        });
-        id.await
-            .context("Headless supervisor exited unexpectedly")?
-            .map_err(anyhow::Error::msg)
+            let handle = attempt
+                .or(pending.task.map(|(task, _)| task))
+                .expect("Admitted headless work has an ID")
+                .to_string();
+            let mut locked = state.lock().expect("Headless state lock");
+            if locked.closed {
+                tokio::task::spawn_blocking(move || drop(pending));
+                return Ok(handle);
+            }
+            let entry = QueueEntry::Approved(Box::new(Work {
+                attempt,
+                pending,
+                prompt,
+                credential: Box::new(credential),
+                lease,
+                claim_retry: None,
+            }));
+            if let Some(key) = recovered {
+                // Claims, admissions and cancellations share the actions lock.
+                let slot = locked
+                    .queued
+                    .iter_mut()
+                    .find(|entry| entry.task() == Some(key))
+                    .expect("Recovered queue entry");
+                *slot = entry;
+            } else {
+                locked.queued.push_back(entry);
+            }
+            dispatch(&state, &actions, &store);
+            Ok(handle)
+        })
+        .await
+        .context("Headless admission exited unexpectedly")?
     }
 
     pub async fn cancel_headless(&self, token: &str) -> Result<()> {
-        let mut result = {
-            let mut state = self.headless.state.lock().expect("Headless state lock");
-            if state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.approval.token == token)
-            {
-                state.pending = None;
-                return Ok(());
-            }
-            let run = state
-                .running
-                .as_ref()
-                .filter(|run| {
-                    run.token == token || run.id.is_some_and(|id| id.to_string() == token)
-                })
-                .context("Headless attempt is no longer active")?;
-            run.cancel
-                .as_ref()
-                .context("Headless attempt is already settling")?
-                .send_replace(true);
-            run.result.clone()
-        };
-        wait_for_result(&mut result, Instant::now() + crate::SHUTDOWN_TIMEOUT).await?;
+        let token = token.to_owned();
+        let lease = self
+            .headless
+            .lease
+            .as_ref()
+            .map(File::try_clone)
+            .transpose()?;
+        let state = Arc::clone(&self.headless.state);
+        let actions = Arc::clone(&self.headless.actions);
+        let store = self.store.clone();
+        let result = tokio::spawn(async move {
+            let _lease = lease;
+            let _actions = actions.lock().await;
+            let (index, id) = {
+                let mut locked = state.lock().expect("Headless state lock");
+                if locked
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.approval.token == token)
+                {
+                    let pending = locked.pending.take();
+                    tokio::task::spawn_blocking(move || drop(pending));
+                    return Ok(None);
+                }
+                let queued = locked.queued.iter().enumerate().find_map(|(index, entry)| {
+                    let QueueEntry::Approved(work) = entry else {
+                        return None;
+                    };
+                    let id = work.attempt?;
+                    (work.pending.approval.token == token || id.to_string() == token)
+                        .then_some((index, id))
+                });
+                if let Some(queued) = queued {
+                    queued
+                } else if let Some(run) = locked.running.iter_mut().find_map(|(approval, run)| {
+                    (run.task.is_none()
+                        && (approval == &token
+                            || run.id.is_some_and(|id| id.to_string() == token)))
+                    .then_some(run)
+                }) {
+                    return request_cancel(run).map(Some);
+                } else {
+                    // An admitted snapshot (queued without an attempt yet, or a scheduled run)
+                    // must be cancelled through its own path, and a numeric handle names an
+                    // attempt or task rather than a snapshot. Only an unmatched snapshot token
+                    // expired or already settled, so only it has nothing left to discard.
+                    let admitted = locked.queued.iter().any(|entry| {
+                        matches!(entry, QueueEntry::Approved(work) if work.pending.approval.token == token)
+                    }) || locked.running.keys().any(|approval| approval == &token);
+                    ensure!(
+                        !admitted
+                            && uuid::Uuid::parse_str(&token)
+                                .is_ok_and(|id| id.hyphenated().to_string() == token),
+                        "Headless attempt is no longer active"
+                    );
+                    return Ok(None);
+                }
+            };
+            store.cancel_queued_headless_attempt(id).await?;
+            let work = state
+                .lock()
+                .expect("Headless state lock")
+                .queued
+                .remove(index);
+            tokio::task::spawn_blocking(move || drop(work));
+            dispatch(&state, &actions, &store);
+            Ok(None)
+        })
+        .await
+        .context("Headless cancellation exited unexpectedly")??;
+        if let Some(mut result) = result {
+            wait_for_result(&mut result, Instant::now() + crate::SHUTDOWN_TIMEOUT).await?;
+        }
         Ok(())
     }
 
@@ -461,6 +643,172 @@ impl App {
             .map(Attempt::from)
             .collect())
     }
+}
+
+fn is_active_task(state: &State, task: i64) -> bool {
+    state.running.values().any(|run| run.task == Some(task))
+        || state
+            .queued
+            .iter()
+            .any(|entry| matches!(entry, QueueEntry::Approved(work) if work.pending.task.is_some_and(|(id, _)| id == task)))
+}
+
+fn request_cancel(run: &mut Running) -> Result<watch::Receiver<Completion>> {
+    run.cancel
+        .as_ref()
+        .context("Headless attempt is already settling")?
+        .send_replace(true);
+    run.user_cancelled = true;
+    Ok(run.result.clone())
+}
+
+/// Claims share the actions lock with admission and cancellation. The reserved
+/// slot stays occupied through teardown and durable settlement.
+fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, store: &Store) {
+    let state = Arc::clone(state);
+    let actions = Arc::clone(actions);
+    let store = store.clone();
+    tokio::spawn(async move {
+        let claim = actions.lock().await;
+        let (mut work, token, cancelled, settled) = {
+            let mut locked = state.lock().expect("Headless state lock");
+            let Some(QueueEntry::Approved(head)) = locked.queued.front() else {
+                return;
+            };
+            if locked.closed
+                || locked.running.len() >= WORKERS
+                || head
+                    .claim_retry
+                    .is_some_and(|(_, due)| Instant::now() < due)
+            {
+                return;
+            }
+            let Some(QueueEntry::Approved(work)) = locked.queued.pop_front() else {
+                unreachable!("Approved queue head");
+            };
+            let token = work.pending.approval.token.clone();
+            let (cancel, cancelled) = watch::channel(false);
+            let (settled, result) = watch::channel(None);
+            locked.running.insert(
+                token.clone(),
+                Running {
+                    project: work.pending.project,
+                    task: work.pending.task.map(|(id, _)| id),
+                    id: None,
+                    cancel: Some(cancel),
+                    user_cancelled: false,
+                    result,
+                },
+            );
+            (work, token, cancelled, settled)
+        };
+        let pending = &work.pending;
+        let attempt = if let Some(id) = work.attempt {
+            store.claim_headless_attempt(id).await.map(|()| id)
+        } else {
+            store
+                .claim_headless(
+                    pending.project,
+                    pending.task.map(|(id, _)| id),
+                    provider_name(pending.approval.provider),
+                    &pending.approval.base,
+                )
+                .await
+        };
+        let id = match attempt {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(%error, "Headless supervisor could not claim queued work");
+                let retry_at = {
+                    let mut locked = state.lock().expect("Headless state lock");
+                    locked.running.remove(&token);
+                    settled.send_replace(Some(Err("Headless attempt could not start")));
+                    if locked.closed {
+                        tokio::task::spawn_blocking(move || drop(work));
+                        None
+                    } else if let Some((task, _)) = work.pending.task {
+                        // A failed scheduled claim requires new approval in place.
+                        locked.queued.push_front(QueueEntry::AwaitingApproval {
+                            project: work.pending.project,
+                            task,
+                        });
+                        tokio::task::spawn_blocking(move || drop(work));
+                        None
+                    } else {
+                        let retries = work.claim_retry.map_or(0, |(count, _)| count);
+                        let due = CLAIM_RETRY_DELAYS
+                            .get(retries)
+                            .map(|delay| Instant::now() + *delay);
+                        if let Some(due) = due {
+                            work.claim_retry = Some((retries + 1, due));
+                        }
+                        locked.queued.push_front(QueueEntry::Approved(work));
+                        due
+                    }
+                };
+                drop(claim);
+                if let Some(due) = retry_at {
+                    // Keep the head cancellable and release both locks during backoff.
+                    tokio::time::sleep_until(due).await;
+                    dispatch(&state, &actions, &store);
+                }
+                return;
+            }
+        };
+        {
+            let mut locked = state.lock().expect("Headless state lock");
+            locked
+                .running
+                .get_mut(&token)
+                .expect("Active headless slot")
+                .id = Some(id);
+        }
+        drop(claim);
+        dispatch(&state, &actions, &store);
+        let Work {
+            pending,
+            prompt,
+            credential,
+            lease: _lease,
+            ..
+        } = *work;
+        let scheduled = pending.task.is_some();
+        let secret = credential(&pending);
+        let result = execute(pending, &prompt, &secret, cancelled.clone()).await;
+        // Requests after this point report that the attempt is settling.
+        let user_cancelled = {
+            let mut locked = state.lock().expect("Headless state lock");
+            let run = locked
+                .running
+                .get_mut(&token)
+                .expect("Active headless slot");
+            run.cancel.take();
+            run.user_cancelled
+        };
+        let outcome = match result {
+            Ok(outcome) => {
+                let outcome = match (*cancelled.borrow(), user_cancelled, scheduled) {
+                    (true, false, true) => "interrupted",
+                    (true, _, _) => Outcome::Cancelled.db(),
+                    _ => outcome.db(),
+                };
+                store.finish_headless(id, outcome).await.map(|()| id)
+            }
+            Err(error) => {
+                // Without confirmed teardown, no replacement worker may start.
+                close_queue(&mut state.lock().expect("Headless state lock"));
+                Err(error)
+            }
+        };
+        let outcome = outcome.map_err(|error| {
+            tracing::warn!(%error, "Headless supervisor could not settle");
+            "Headless attempt could not settle. Check whether it is interrupted after restart."
+        });
+        let mut locked = state.lock().expect("Headless state lock");
+        settled.send_replace(Some(outcome));
+        locked.running.remove(&token);
+        dispatch(&state, &actions, &store);
+    });
 }
 
 async fn execute(

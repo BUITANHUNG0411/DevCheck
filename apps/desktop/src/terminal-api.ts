@@ -174,20 +174,35 @@ export interface HeadlessApproval {
   provider: AiProvider;
   base: string;
   upstreams: string[];
+  task?: string;
 }
 
 export interface HeadlessAttempt {
+  taskId?: string;
   id: string;
   provider: AiProvider;
   base: string;
-  state: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
     | 'denied' | 'invalidStream' | 'unavailable' | 'timedOut';
 }
 
+export interface HeadlessTask {
+  id: string;
+  name: string;
+  state: 'pending' | 'queued' | 'approvalRequired' | 'running' | 'failed' | 'cancelled'
+    | 'interrupted' | 'produced' | 'applied';
+  ready: boolean;
+  dependencies: string[];
+}
+
 export const headlessApi = {
-  prepare: (project: string, provider: AiProvider) =>
-    invoke<HeadlessApproval>('headless_prepare', { project, provider }),
+  prepare: (project: string, provider: AiProvider, task: string | null = null) =>
+    invoke<HeadlessApproval>('headless_prepare', { project, provider, task }),
   approve: (token: string, prompt: string) => invoke<string>('headless_approve', { token, prompt }),
   cancel: (handle: string) => invoke<void>('headless_cancel', { handle }),
   attempts: (project: string) => invoke<HeadlessAttempt[]>('headless_attempts', { project }),
+  tasks: (project: string) => invoke<HeadlessTask[]>('headless_tasks', { project }),
+  saveTask: (project: string, task: string | null, name: string, dependencies: string[]) =>
+    invoke<string>('headless_task_save', { project, task, name, dependencies }),
+  cancelTask: (project: string, task: string) => invoke<void>('headless_task_cancel', { project, task }),
 };

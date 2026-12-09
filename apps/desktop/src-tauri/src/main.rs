@@ -2,7 +2,7 @@ use devdeck_core::{
     App,
     ai_cli::{AiCli, AiProvider},
     focus::{FocusAction, FocusRecord, FocusStatus, FocusTotal},
-    headless::{Approval, Attempt},
+    headless::{Approval, Attempt, Task},
     profiles::RunProfile,
 };
 use devdeck_terminal::{Launch, Session};
@@ -177,11 +177,15 @@ async fn headless_prepare(
     core: State<'_, Core>,
     project: String,
     provider: AiProvider,
+    task: Option<String>,
 ) -> CommandResult<Approval> {
-    active_core(&*core.read().await)?
-        .prepare_headless(&project, provider)
-        .await
-        .map_err(readable)
+    let core = core.read().await;
+    let app = active_core(&core)?;
+    match task {
+        Some(task) => app.prepare_headless_task(&project, &task, provider).await,
+        None => app.prepare_headless(&project, provider).await,
+    }
+    .map_err(readable)
 }
 
 #[tauri::command]
@@ -208,6 +212,40 @@ async fn headless_cancel(core: State<'_, Core>, handle: String) -> CommandResult
 async fn headless_attempts(core: State<'_, Core>, project: String) -> CommandResult<Vec<Attempt>> {
     active_core(&*core.read().await)?
         .headless_attempts(&project)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_tasks(core: State<'_, Core>, project: String) -> CommandResult<Vec<Task>> {
+    active_core(&*core.read().await)?
+        .headless_tasks(&project)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_task_save(
+    core: State<'_, Core>,
+    project: String,
+    task: Option<String>,
+    name: String,
+    dependencies: Vec<String>,
+) -> CommandResult<String> {
+    active_core(&*core.read().await)?
+        .save_headless_task(&project, task.as_deref(), &name, dependencies)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_task_cancel(
+    core: State<'_, Core>,
+    project: String,
+    task: String,
+) -> CommandResult<()> {
+    active_core(&*core.read().await)?
+        .cancel_headless_task(&project, &task)
         .await
         .map_err(readable)
 }
@@ -384,6 +422,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         headless_approve,
         headless_cancel,
         headless_attempts,
+        headless_tasks,
+        headless_task_save,
+        headless_task_cancel,
         run_profile_list,
         run_profile_save,
         run_profile_delete,

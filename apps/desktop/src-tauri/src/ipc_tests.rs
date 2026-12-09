@@ -448,3 +448,42 @@ fn headless_ipc_requires_local_window_and_prepared_approval() {
     assert!(malformed.contains("Invalid project ID"), "{malformed}");
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
 }
+
+#[test]
+fn scheduler_ipc_validates_local_task_graph_and_has_no_apply_command() {
+    let database = Database::new();
+    database.sql("conn.execute(\"INSERT INTO projects (id, path) VALUES (1, '/fixture')\")");
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    let task = r#"{"project":"1","name":"build","dependencies":[]}"#;
+    for (cmd, args) in [
+        ("headless_task_save", task),
+        ("headless_tasks", r#"{"project":"1"}"#),
+        ("headless_task_cancel", r#"{"project":"1","task":"1"}"#),
+    ] {
+        let denied = invoke(&other, cmd, args).unwrap_err();
+        assert!(denied.contains("not allowed"), "{denied}");
+    }
+    let id = invoke(&main, "headless_task_save", task)
+        .unwrap()
+        .deserialize::<String>()
+        .unwrap();
+    let invalid =
+        format!(r#"{{"project":"1","task":"{id}","name":"cycle","dependencies":["{id}"]}}"#);
+    assert!(
+        invoke(&main, "headless_task_save", &invalid)
+            .unwrap_err()
+            .contains("depend on itself")
+    );
+    let listed = invoke(&main, "headless_tasks", r#"{"project":"1"}"#).unwrap();
+    let tauri::ipc::InvokeResponseBody::Json(json) = listed else {
+        panic!("Expected scheduled tasks as JSON");
+    };
+    assert!(json.contains(r#""name":"build""#), "{json}");
+    assert!(json.contains(r#""ready":true"#), "{json}");
+    assert!(invoke(&main, "headless_apply", r#"{"attempt":"1"}"#).is_err());
+    let cancel = format!(r#"{{"project":"1","task":"{id}"}}"#);
+    invoke(&main, "headless_task_cancel", &cancel).unwrap();
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
