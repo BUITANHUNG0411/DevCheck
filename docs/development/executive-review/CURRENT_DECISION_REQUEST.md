@@ -1,4 +1,6 @@
-# Decision request — TASK-025 deferrals (2026-12-10) — OPEN
+# Decision request — TASK-025 deferrals (2026-12-10) — DECIDED
+
+**Resolution (owner, 2026-12-10):** A for BL-044, BL-031 and BL-023 (deferred / owner-accepted risk as recommended, listed in release notes). BL-006: try a std-only fix first (bounded channel to a dedicated logging thread that drops logs when full and never blocks the executor); if it is small and passes review, fix it in TASK-025, otherwise defer to after v1. No new crates.
 
 **Context:** TASK-025 acceptance A1 (`docs/development/acceptance/TASK-025.md`) requires every BACKLOG item owned by TASK-025 to be fixed with a named regression test **or explicitly deferred by the owner with the reason recorded**. The supervisor is fixing the rest in work packages (plan: `~/.local/state/devdeck/claude-wp/t025/PLAN.md`; first package integrated on `devdeck/runner` at `bf1d408`). The loop does not wait for this answer; these four rows are held until you decide.
 
