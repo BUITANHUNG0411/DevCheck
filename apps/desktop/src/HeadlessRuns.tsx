@@ -3,6 +3,7 @@ import {
   errorMessage, headlessApi,
   type AiProvider, type HeadlessApproval, type HeadlessAttempt, type HeadlessPatch, type HeadlessTask, type Project,
 } from './terminal-api';
+import { EXPIRED_NOTICE, type ApprovalPhase, canDiscard, phaseAfterApprove, phaseAfterDiscard } from './headlessApproval';
 
 const name = { codex: 'Codex', antigravity: 'Antigravity' };
 const status: Record<HeadlessAttempt['state'], string> = {
@@ -47,7 +48,8 @@ export function HeadlessRuns({ project }: { project: Project }) {
   const [taskName, setTaskName] = useState('');
   const [dependencies, setDependencies] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [approving, setApproving] = useState(false);
+  const [phase, setPhase] = useState<ApprovalPhase>('none');
+  const approving = phase === 'submitting';
   const [review, setReview] = useState<HeadlessPatch | null>(null);
   const [error, setError] = useState('');
   const [historyError, setHistoryError] = useState('');
@@ -105,25 +107,63 @@ export function HeadlessRuns({ project }: { project: Project }) {
     });
   }
 
+  async function prepare(task: string | null) {
+    await run(async () => {
+      setApproval(await headlessApi.prepare(project.id, provider, task));
+      setPhase('prepared');
+    });
+  }
+
   function approve(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = new FormData(event.currentTarget).get('prompt');
-    if (approval && typeof prompt === 'string' && !approving) void submitApproval(approval, prompt);
+    if (approval && typeof prompt === 'string' && phase !== 'submitting') void submitApproval(approval, prompt);
   }
 
   async function submitApproval(snapshot: HeadlessApproval, prompt: string) {
-    setApproving(true);
+    setPhase('submitting');
     setError('');
+    let failure: string | null = null;
     try {
       await headlessApi.approve(snapshot.token, prompt);
-      setApproval(null);
-      setAttempts(await headlessApi.attempts(project.id));
-      setTasks(await headlessApi.tasks(project.id));
-    } catch (failure) {
-      setError(errorMessage(failure));
-    } finally {
-      setApproving(false);
+    } catch (reason) {
+      failure = errorMessage(reason);
     }
+    const next = phaseAfterApprove(failure);
+    setPhase(next);
+    if (next === 'admitted') {
+      setApproval(null);
+      try {
+        setAttempts(await headlessApi.attempts(project.id));
+        setTasks(await headlessApi.tasks(project.id));
+      } catch (refreshFailure) {
+        setError(errorMessage(refreshFailure));
+      }
+    } else if (next === 'expired') {
+      setApproval(null);
+      setError(EXPIRED_NOTICE);
+    } else {
+      setError(failure ?? '');
+    }
+  }
+
+  async function discard(snapshot: HeadlessApproval) {
+    setBusy(true);
+    setError('');
+    let failure: string | null = null;
+    try {
+      await headlessApi.cancel(snapshot.token);
+    } catch (reason) {
+      failure = errorMessage(reason);
+    } finally {
+      setBusy(false);
+    }
+    const scheduled = !!snapshot.task;
+    const next = phaseAfterDiscard(failure, scheduled);
+    setPhase(next);
+    if (next === 'none' || next === 'expired') setApproval(null);
+    if (next === 'expired') setError(EXPIRED_NOTICE);
+    else if (failure !== null) setError(failure);
   }
 
   async function openReview(attempt: HeadlessAttempt) {
@@ -139,7 +179,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
     });
   }
 
-  return <section className="panel project-panel" aria-labelledby="headless-heading">
+  return <section className="panel project-panel" aria-labelledby="headless-heading" data-approval-phase={phase}>
     <h2 id="headless-heading">Headless runs</h2>
     <p className="muted">{project.path}</p>
     {error && <p role="alert">{error}</p>}
@@ -148,19 +188,11 @@ export function HeadlessRuns({ project }: { project: Project }) {
       <p>Approval lets {name[approval.provider]} receive your prompt and files tracked at this commit.</p>
       <p><code>{approval.base}</code></p>
       <p>Approved destinations: {approval.upstreams.join(', ') || 'None (offline)'}</p>
-      <label>Prompt<textarea name="prompt" required maxLength={16384} rows={4} /></label>
+      <label>Prompt<textarea name="prompt" required maxLength={16384} rows={4} readOnly={approving} /></label>
       <div className="project-actions">
         <button className="primary" type="submit" disabled={busy || approving}>{approval.task ? 'Approve and queue' : 'Approve and run'}</button>
-        <button type="button" disabled={busy || (approving && !!approval.task)} onClick={() => void run(async () => {
-          // A scheduled snapshot may already be admitted, so keep it until discard succeeds.
-          // A standalone snapshot cannot run without approval: clear it whatever the outcome.
-          try {
-            await headlessApi.cancel(approval.token);
-            setApproval(null);
-          } finally {
-            if (!approval.task) setApproval(null);
-          }
-        })}>Discard snapshot</button>
+        <button type="button" disabled={busy || !canDiscard(phase, !!approval.task)}
+          onClick={() => void discard(approval)}>Discard snapshot</button>
       </div>
     </form> : <div className="project-actions">
       <label>Provider <select value={provider} disabled={busy || approving}
@@ -169,7 +201,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
         <option value="antigravity">Antigravity</option>
       </select></label>
       <button type="button" disabled={busy || approving}
-        onClick={() => void run(async () => setApproval(await headlessApi.prepare(project.id, provider)))}>
+        onClick={() => void prepare(null)}>
         Prepare tracked snapshot
       </button>
     </div>}
@@ -196,7 +228,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
         {task.dependencies.length > 0 && <span>Prerequisites: {task.dependencies.map(id => `#${id}`).join(', ')}</span>}
         <span role="status">{task.state === 'pending' && task.ready ? 'Ready for approval' : taskStatus[task.state]}</span>
         {task.ready && <button type="button" disabled={busy || approving || !!approval}
-          onClick={() => void run(async () => setApproval(await headlessApi.prepare(project.id, provider, task.id)))}>
+          onClick={() => void prepare(task.id)}>
           {task.state === 'failed' || task.state === 'interrupted' || task.state === 'cancelled'
             ? 'Prepare retry' : 'Prepare task snapshot'}
         </button>}
