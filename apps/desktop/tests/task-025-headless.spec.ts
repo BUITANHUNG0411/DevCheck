@@ -151,14 +151,15 @@ test('TASK-025 standalone discard leaves the form to none even when the discard 
   await expect(panel.getByRole('textbox', { name: 'Prompt' })).toHaveCount(0);
 });
 
-test('TASK-025 prepared enters expired when a scheduled discard reports the snapshot gone', async ({ page }) => {
+test('TASK-025 discarding an admitted scheduled snapshot reports it is in History, not expired', async ({ page }) => {
   const panel = await install(page, { scheduled: true, approve: [], cancel: [{ error: 'Headless attempt is no longer active' }] });
   await panel.getByRole('button', { name: 'Prepare task snapshot' }).click();
   await panel.getByRole('textbox', { name: 'Prompt' }).fill('Gone prompt');
   await panel.getByRole('button', { name: 'Discard snapshot' }).click();
-  await expect(panel).toHaveAttribute('data-approval-phase', 'expired');
+  await expect(panel).toHaveAttribute('data-approval-phase', 'admitted');
   await expect(panel.getByRole('textbox', { name: 'Prompt' })).toHaveCount(0);
-  await expect(panel.getByRole('alert')).toHaveText('This snapshot has expired. Prepare a new one.');
+  await expect(panel.getByRole('alert')).toHaveText('This run was already admitted. Cancel it from History.');
+  await expect(panel.getByRole('alert')).not.toContainText('expired');
 });
 
 test('TASK-025 submitting disables scheduled discard until admission settles', async ({ page }) => {
@@ -184,4 +185,23 @@ test('TASK-025 failed keeps a scheduled snapshot after a generic discard failure
   await panel.getByRole('button', { name: 'Discard snapshot' }).click();
   await expect(panel).toHaveAttribute('data-approval-phase', 'none');
   await expect(prompt).toHaveCount(0);
+});
+
+test('TASK-025 a late approve reply after discard and a new prepare does not touch the new snapshot', async ({ page }) => {
+  const panel = await install(page, { scheduled: false, approve: [{ hold: true }], cancel: [{}] });
+  await panel.getByRole('button', { name: 'Prepare tracked snapshot' }).click();
+  await expect(panel).toHaveAttribute('data-approval-phase', 'prepared');
+  await panel.getByRole('textbox', { name: 'Prompt' }).fill('First prompt');
+  await panel.getByRole('button', { name: 'Approve and run' }).click();
+  await expect(panel).toHaveAttribute('data-approval-phase', 'submitting');
+  await panel.getByRole('button', { name: 'Discard snapshot' }).click();
+  await expect(panel).toHaveAttribute('data-approval-phase', 'none');
+  await panel.getByRole('button', { name: 'Prepare tracked snapshot' }).click();
+  await expect(panel).toHaveAttribute('data-approval-phase', 'prepared');
+  await panel.getByRole('textbox', { name: 'Prompt' }).fill('Second prompt');
+  await release(page);
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+  await expect(panel).toHaveAttribute('data-approval-phase', 'prepared');
+  await expect(panel.getByRole('textbox', { name: 'Prompt' })).toHaveValue('Second prompt');
+  await expect(panel.getByRole('alert')).toHaveCount(0);
 });

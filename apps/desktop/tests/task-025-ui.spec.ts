@@ -43,6 +43,9 @@ interface TaskMock {
   deferFocusHistory: boolean;
   releaseFocusHistory?: () => void;
   holdLists: boolean;
+  listCallsAtLaunch: number;
+  deferRead: boolean;
+  releaseRead?: () => void;
   gate?: Promise<void>;
   openLists?: () => void;
 }
@@ -61,6 +64,7 @@ interface MockConfig {
   history: Session[];
   retainedOutput?: string;
   focusHistory?: unknown[];
+  projects?: { id: string; path: string; available: boolean }[];
 }
 
 // Mocks the Tauri commands these regressions touch, so the production bundle runs without a host process.
@@ -69,7 +73,7 @@ async function installMock(page: Page, config: MockConfig) {
     const sessions = config.sessions;
     const mock: TaskMock = {
       calls: [], history: config.history, failHistory: false, deferCreate: false, pendingCreate: false,
-      deferFocusHistory: false, holdLists: false,
+      deferFocusHistory: false, holdLists: false, listCallsAtLaunch: 0, deferRead: false,
     };
     let timer: { id: string; projectPath: null; remainingMs: number; paused: boolean } | null = null;
     const frame = (text: string) => {
@@ -112,13 +116,31 @@ async function installMock(page: Page, config: MockConfig) {
               if (args.after && start === 0) return [];
               return list.slice(start, start + 50);
             }
-            case 'terminal_read': return frame(config.retainedOutput ?? `Output for ${args.id}\r\n`);
+            case 'terminal_read':
+              if (mock.deferRead) {
+                mock.deferRead = false;
+                await new Promise<void>(resolve => { mock.releaseRead = resolve; });
+              }
+              return frame(config.retainedOutput ?? `Output for ${args.id}\r\n`);
             case 'terminal_resize':
             case 'terminal_input':
             case 'terminal_stop':
               return;
             case 'media_now_playing': return { kind: 'unavailable' };
-            case 'project_list': return [];
+            case 'project_list': return config.projects ?? [];
+            case 'project_launch': {
+              const created = { ...sessions[0], id: 'fresh', name: 'Project shell', state: 'running' as const };
+              sessions.push(created);
+              if (mock.deferCreate) {
+                mock.deferCreate = false;
+                mock.pendingCreate = true;
+                mock.listCallsAtLaunch = mock.calls.filter(call => call.command === 'terminal_list').length;
+                await new Promise<void>(resolve => { mock.releaseCreate = resolve; });
+                mock.pendingCreate = false;
+                return { ...created, state: 'starting' as const };
+              }
+              return created;
+            }
             case 'focus_status': return { timer, checkpointError: false };
             case 'focus_start':
               timer = { id: '1', projectPath: null, remainingMs: 60_000, paused: false };
@@ -167,7 +189,13 @@ test('BL-025 a starting launch reply cannot regress a newer polled snapshot', as
     const mock = (window as WindowWithMock).task025;
     mock.holdLists = true;
     mock.releaseCreate?.();
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    // Wait until the launch reply reached the pane: the selected name only
+    // becomes 'Shell' once showLaunched ran, independent of list polling.
+    const deadline = performance.now() + 2000;
+    while (performance.now() < deadline
+      && document.querySelector('[aria-label="Terminal pane 1"] .selected-name')?.textContent !== 'Shell') {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
     return [...document.querySelectorAll('.session-row')]
       .filter(row => row.textContent?.includes('Shell')).map(row => row.textContent);
   });
@@ -180,6 +208,42 @@ test('BL-025 a starting launch reply cannot regress a newer polled snapshot', as
     mock.openLists?.();
   });
   await expect(page.locator('.session-row').filter({ hasText: 'Shell' })).toContainText('running');
+});
+
+test('BL-081 a Projects launch reply cannot regress a newer polled snapshot', async ({ page }) => {
+  await installMock(page, {
+    sessions: [session('alpha', 'Alpha')], history: [],
+    projects: [{ id: '7', path: '/work/project', available: true }],
+  });
+  // Stay on Projects until the reply: navigating away unmounts Projects and its onLaunch is dropped.
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects', exact: true }).click();
+  await page.evaluate(() => { (window as WindowWithMock).task025.deferCreate = true; });
+  await page.getByRole('button', { name: 'Open terminal for /work/project' }).click();
+  await expect.poll(() => page.evaluate(() => (window as WindowWithMock).task025.pendingCreate)).toBe(true);
+  // A list poll that started after the launch began (so it is newer than the launch request)
+  // reports the session as running. Wait until one has been served, then release the reply.
+  await expect.poll(() => page.evaluate(() => {
+    const mock = (window as WindowWithMock).task025;
+    return mock.calls.filter(call => call.command === 'terminal_list').length > mock.listCallsAtLaunch;
+  })).toBe(true);
+
+  // Hold later list responses so only the reply's own state can reach the sidebar afterwards.
+  await page.evaluate(() => {
+    const mock = (window as WindowWithMock).task025;
+    mock.holdLists = true;
+    mock.releaseCreate?.();
+  });
+  // The reply succeeded and Projects navigated to the terminal view, which shows the pane's session.
+  await expect(page.locator('[aria-label="Terminal pane 1"] .selected-name')).toHaveText('Project shell');
+  const row = page.locator('.session-row').filter({ hasText: 'Project shell' });
+  await expect(row).toContainText('running');
+  await expect(row).not.toContainText('starting');
+  await page.evaluate(() => {
+    const mock = (window as WindowWithMock).task025;
+    mock.holdLists = false;
+    mock.openLists?.();
+  });
+  await expect(row).toContainText('running');
 });
 
 test('BL-026 search reports a match held in retained output beyond the xterm scrollback', async ({ page }) => {
@@ -198,6 +262,63 @@ test('BL-026 search reports a match held in retained output beyond the xterm scr
   await expect(pane.getByText('Match is outside the scrollback', { exact: true })).toBeVisible();
   await search.fill('absent phrase');
   await expect(pane.getByText('No match', { exact: true })).toBeVisible();
+});
+
+test('BL-080 retained search is debounced and reads only after typing pauses', async ({ page }) => {
+  const filler = Array.from({ length: 4200 }, (_, index) => `filler line ${index}`).join('\r\n');
+  await installMock(page, {
+    sessions: [session('alpha', 'Alpha')], history: [], retainedOutput: `NEEDLE early\r\n${filler}\r\n`,
+  });
+  await openTerminal(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  const pane = page.getByRole('region', { name: 'Terminal pane 1' });
+  await expect(pane.locator('.xterm-rows')).toContainText('filler line 4199');
+  await pane.getByRole('button', { name: 'Search terminal output' }).click();
+  const search = pane.getByRole('textbox', { name: 'Find in terminal' });
+  const status = pane.getByRole('status');
+  const readsBefore = await callCount(page, 'terminal_read');
+  await search.pressSequentially('needle early', { delay: 30 });
+  // Still inside the debounce window after the last keystroke: checking, not 'No match'.
+  await expect(status).toHaveText('Searching…');
+  await expect(pane.getByText('Match is outside the scrollback', { exact: true })).toBeVisible();
+  // Each keystroke would have read without debounce (12 keys); the supersede check keeps reads to the last one.
+  expect(await callCount(page, 'terminal_read') - readsBefore).toBeLessThanOrEqual(2);
+});
+
+test('BL-080 status never shows No match before the retained check finishes', async ({ page }) => {
+  const filler = Array.from({ length: 4200 }, (_, index) => `filler line ${index}`).join('\r\n');
+  await installMock(page, {
+    sessions: [session('alpha', 'Alpha')], history: [], retainedOutput: `NEEDLE early\r\n${filler}\r\n`,
+  });
+  await openTerminal(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  const pane = page.getByRole('region', { name: 'Terminal pane 1' });
+  await expect(pane.locator('.xterm-rows')).toContainText('filler line 4199');
+  await pane.getByRole('button', { name: 'Search terminal output' }).click();
+  const search = pane.getByRole('textbox', { name: 'Find in terminal' });
+  const status = pane.getByRole('status');
+  await page.evaluate(() => { (window as WindowWithMock).task025.deferRead = true; });
+  await search.fill('needle early');
+  // The retained read is held open, so the check is still running.
+  await expect.poll(() => page.evaluate(() => typeof (window as WindowWithMock).task025.releaseRead === 'function')).toBe(true);
+  await expect(status).toHaveText('Searching…');
+  await page.evaluate(() => (window as WindowWithMock).task025.releaseRead?.());
+  await expect(status).toHaveText('Match is outside the scrollback');
+});
+
+test('BL-080 ANSI escapes do not split a retained match', async ({ page }) => {
+  const filler = Array.from({ length: 4200 }, (_, index) => `filler line ${index}`).join('\r\n');
+  await installMock(page, {
+    sessions: [session('alpha', 'Alpha')], history: [],
+    retainedOutput: `spl\u001b[31mit-word\u001b[0m\r\n${filler}\r\n`,
+  });
+  await openTerminal(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  const pane = page.getByRole('region', { name: 'Terminal pane 1' });
+  await expect(pane.locator('.xterm-rows')).toContainText('filler line 4199');
+  await pane.getByRole('button', { name: 'Search terminal output' }).click();
+  await pane.getByRole('textbox', { name: 'Find in terminal' }).fill('split-word');
+  await expect(pane.getByText('Match is outside the scrollback', { exact: true })).toBeVisible();
 });
 
 test('BL-027 retry after a failed first History page repeats that page, not the stale last row', async ({ page }) => {

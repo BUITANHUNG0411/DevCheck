@@ -10,7 +10,13 @@ const INPUT_CHUNK_SIZE = 8192;
 const READ_RETRY_DELAY_MS = 1000;
 // Bounds the reads that search makes over the engine's retained output.
 const MAX_RETAINED_READS = 64;
+// Debounces the retained-output check and lets a newer keystroke supersede it.
+const RETAINED_DEBOUNCE_MS = 250;
 const inputQueues = new Map<string, Promise<void>>();
+
+function stripAnsi(text: string) {
+  return text.replace(/\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g, '');
+}
 
 export function TerminalView({ session, onError, focusOtherPane }: {
   session: Session;
@@ -35,6 +41,7 @@ export function TerminalView({ session, onError, focusOtherPane }: {
   const [query, setQuery] = useState('');
   const [found, setFound] = useState(true);
   const [retained, setRetained] = useState(false);
+  const [checking, setChecking] = useState(false);
   const findRequest = useRef(0);
 
   useEffect(() => {
@@ -192,6 +199,7 @@ export function TerminalView({ session, onError, focusOtherPane }: {
     })();
     return () => {
       disposed = true;
+      findRequest.current++;
       if (retryTimer !== undefined) {
         clearTimeout(retryTimer);
         retryTimer = undefined;
@@ -210,17 +218,19 @@ export function TerminalView({ session, onError, focusOtherPane }: {
 
   // xterm keeps only its scrollback. The engine retains more output, so a miss
   // there is checked against the retained bytes before reporting no match.
-  async function retainedContains(value: string) {
+  async function retainedContains(value: string, request: number) {
     const decoder = new TextDecoder();
     let text = '';
     let offset = 0;
     for (let reads = 0; reads < MAX_RETAINED_READS; reads++) {
+      if (request !== findRequest.current) return false;
       const chunk = await terminalApi.read(session.id, offset);
+      if (request !== findRequest.current) return false;
       text += decoder.decode(chunk.bytes, { stream: true });
       offset = chunk.offset + chunk.bytes.length;
       if (chunk.finished || !chunk.bytes.length) break;
     }
-    return text.toLowerCase().includes(value.toLowerCase());
+    return stripAnsi(text).toLowerCase().includes(stripAnsi(value).toLowerCase());
   }
 
   async function find(value: string, previous = false) {
@@ -230,16 +240,25 @@ export function TerminalView({ session, onError, focusOtherPane }: {
     if (!value) {
       search.current?.clearDecorations();
       setFound(true);
+      setChecking(false);
       return;
     }
     const inScrollback = (previous ? search.current?.findPrevious(value) : search.current?.findNext(value)) ?? false;
     setFound(inScrollback);
-    if (inScrollback) return;
+    if (inScrollback) {
+      setChecking(false);
+      return;
+    }
+    setChecking(true);
+    await new Promise<void>(resolve => setTimeout(resolve, RETAINED_DEBOUNCE_MS));
+    if (request !== findRequest.current) return;
     try {
-      const inRetained = await retainedContains(value);
+      const inRetained = await retainedContains(value, request);
       if (request === findRequest.current) setRetained(inRetained);
     } catch (error) {
       if (request === findRequest.current) onErrorRef.current(errorMessage(error));
+    } finally {
+      if (request === findRequest.current) setChecking(false);
     }
   }
 
@@ -263,7 +282,7 @@ export function TerminalView({ session, onError, focusOtherPane }: {
       <input autoFocus aria-label="Find in terminal" placeholder="Find in terminal" value={query} onChange={event => find(event.target.value)} />
       <button type="button" disabled={!query} onClick={() => find(query, true)}>Previous match</button>
       <button type="submit" disabled={!query}>Next match</button>
-      <span role="status">{found ? '' : retained ? 'Match is outside the scrollback' : 'No match'}</span>
+      <span role="status">{found ? '' : checking ? 'Searching…' : retained ? 'Match is outside the scrollback' : 'No match'}</span>
     </form>}
     <p className="terminal-hint muted" id={hintId}>Press Ctrl+F6 to focus the toolbar.{focusOtherPane &&
       ' Press Ctrl+Shift+F6 to focus the other pane.'}</p>

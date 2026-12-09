@@ -1,9 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   errorMessage, headlessApi,
   type AiProvider, type HeadlessApproval, type HeadlessAttempt, type HeadlessPatch, type HeadlessTask, type Project,
 } from './terminal-api';
-import { EXPIRED_NOTICE, type ApprovalPhase, canDiscard, phaseAfterApprove, phaseAfterDiscard } from './headlessApproval';
+import { ADMITTED_NOTICE, EXPIRED_NOTICE, type ApprovalPhase, canDiscard, phaseAfterApprove, phaseAfterDiscard } from './headlessApproval';
 
 const name = { codex: 'Codex', antigravity: 'Antigravity' };
 const status: Record<HeadlessAttempt['state'], string> = {
@@ -41,7 +41,12 @@ const taskStatus: Record<HeadlessTask['state'], string> = {
 
 export function HeadlessRuns({ project }: { project: Project }) {
   const [provider, setProvider] = useState<AiProvider>('codex');
+  const heldToken = useRef<string | null>(null);
   const [approval, setApproval] = useState<HeadlessApproval | null>(null);
+  function hold(next: HeadlessApproval | null) {
+    heldToken.current = next?.token ?? null;
+    setApproval(next);
+  }
   const [attempts, setAttempts] = useState<HeadlessAttempt[]>([]);
   const [tasks, setTasks] = useState<HeadlessTask[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
@@ -109,7 +114,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
 
   async function prepare(task: string | null) {
     await run(async () => {
-      setApproval(await headlessApi.prepare(project.id, provider, task));
+      hold(await headlessApi.prepare(project.id, provider, task));
       setPhase('prepared');
     });
   }
@@ -129,10 +134,22 @@ export function HeadlessRuns({ project }: { project: Project }) {
     } catch (reason) {
       failure = errorMessage(reason);
     }
+    if (heldToken.current !== snapshot.token) {
+      // The form has moved on to a newer snapshot; only History still matters.
+      if (failure === null) {
+        try {
+          setAttempts(await headlessApi.attempts(project.id));
+          setTasks(await headlessApi.tasks(project.id));
+        } catch (refreshFailure) {
+          // Ignore: a stale refresh failure must not touch the newer snapshot's form.
+        }
+      }
+      return;
+    }
     const next = phaseAfterApprove(failure);
     setPhase(next);
     if (next === 'admitted') {
-      setApproval(null);
+      hold(null);
       try {
         setAttempts(await headlessApi.attempts(project.id));
         setTasks(await headlessApi.tasks(project.id));
@@ -140,7 +157,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
         setError(errorMessage(refreshFailure));
       }
     } else if (next === 'expired') {
-      setApproval(null);
+      hold(null);
       setError(EXPIRED_NOTICE);
     } else {
       setError(failure ?? '');
@@ -158,12 +175,30 @@ export function HeadlessRuns({ project }: { project: Project }) {
     } finally {
       setBusy(false);
     }
+    if (heldToken.current !== snapshot.token) {
+      if (failure === null) {
+        try {
+          setAttempts(await headlessApi.attempts(project.id));
+        } catch (refreshFailure) {
+          // Ignore: a stale refresh failure must not touch the newer snapshot's form.
+        }
+      }
+      return;
+    }
     const scheduled = !!snapshot.task;
     const next = phaseAfterDiscard(failure, scheduled);
     setPhase(next);
-    if (next === 'none' || next === 'expired') setApproval(null);
+    if (next === 'none' || next === 'expired') hold(null);
     if (next === 'expired') setError(EXPIRED_NOTICE);
-    else if (failure !== null) setError(failure);
+    else if (next === 'admitted') {
+      hold(null);
+      setError(ADMITTED_NOTICE);
+      try {
+        setAttempts(await headlessApi.attempts(project.id));
+      } catch (refreshFailure) {
+        setError(errorMessage(refreshFailure));
+      }
+    } else if (failure !== null) setError(failure);
   }
 
   async function openReview(attempt: HeadlessAttempt) {
@@ -237,7 +272,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
         {['pending', 'queued', 'approvalRequired', 'running'].includes(task.state) &&
           <button type="button" disabled={busy} onClick={() => void run(async () => {
             await headlessApi.cancelTask(project.id, task.id);
-            setApproval(current => current?.task === task.id ? null : current);
+            if (approval?.task === task.id) hold(null);
             setTasks(await headlessApi.tasks(project.id));
           })}>Cancel task</button>}
       </li>)}

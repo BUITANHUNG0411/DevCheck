@@ -64,7 +64,7 @@ function ProjectGitStatus({ result }: { result: GitInspection }) {
   </>;
 }
 
-export function Projects({ onLaunch }: { onLaunch: (session: Session) => void }) {
+export function Projects({ launchStarted, onLaunch }: { launchStarted: () => number; onLaunch: (session: Session, launchStarted: number) => void }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [git, setGit] = useState<{ path: string; result: GitInspection } | null>(null);
@@ -134,13 +134,14 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
             ? <button type="button" disabled={busy} aria-label={`Open terminal for ${project.path}`}
                 onClick={() => void run(async () => {
                   let session: Session;
+                  const started = launchStarted();
                   try {
                     session = await projectApi.launch(project.id);
                   } catch (failure) {
                     setProjects(await projectApi.list().catch(() => projects));
                     throw failure;
                   }
-                  if (mounted.current) onLaunch(session);
+                  if (mounted.current) onLaunch(session, started);
                 })}>Open terminal</button>
             : <span className="state-label unavailable">Directory unavailable</span>}
           {project.available && <button type="button" disabled={busy} aria-label={`Git status for ${project.path}`}
@@ -179,8 +180,9 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
           {tool.status === 'available' ? <>
             <code>{tool.executable}</code>
             <button type="button" disabled={busy} onClick={() => void run(async () => {
+              const started = launchStarted();
               const session = await aiCliApi.launch(aiProject.id, tool.provider);
-              if (mounted.current) onLaunch(session);
+              if (mounted.current) onLaunch(session, started);
             })}>Launch {aiNames[tool.provider]}</button>
           </> : <span className="state-label unavailable">
             {tool.status === 'unavailable' ? 'Unavailable' : 'No usable executable'}
@@ -189,7 +191,7 @@ export function Projects({ onLaunch }: { onLaunch: (session: Session) => void })
       </ul>
     </section>}
     {headlessProject && <HeadlessRuns key={headlessProject.id} project={headlessProject} />}
-    {profileProject && <RunProfiles key={profileProject.id} project={profileProject} onLaunch={onLaunch} />}
+    {profileProject && <RunProfiles key={profileProject.id} project={profileProject} launchStarted={launchStarted} onLaunch={onLaunch} />}
     <section className="panel project-panel" aria-labelledby="project-register-heading">
       <h2 id="project-register-heading">Register a directory</h2>
       <form onSubmit={event => submit(event, register)}>

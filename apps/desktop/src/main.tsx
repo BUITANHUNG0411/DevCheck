@@ -334,11 +334,12 @@ function App() {
             : <button disabled={!desktop} onClick={split}>Split terminal</button>}
         </div>}
         {page === 'Settings' && <Appearance {...theme} />}
-        {page === 'Projects' && <Projects onLaunch={session => {
-          setError('');
-          showLaunched(focusedPane, session);
-          navigate('Terminal');
-        }} />}
+        {page === 'Projects' && <Projects launchStarted={() => nextListRequest.current}
+          onLaunch={(session, launchStarted) => {
+            setError('');
+            showLaunched(focusedPane, session, undefined, launchStarted);
+            navigate('Terminal');
+          }} />}
         {page === 'Focus' && <Focus focus={focus} />}
         {page === 'Agents' && <UnavailableView page={page} />}
         <div hidden={!terminalPage}>

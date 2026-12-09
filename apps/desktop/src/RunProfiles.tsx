@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { errorMessage, runProfileApi, type Project, type RunProfile, type Session } from './terminal-api';
 
-export function RunProfiles({ project, onLaunch }: { project: Project; onLaunch: (session: Session) => void }) {
+export function RunProfiles({ project, launchStarted, onLaunch }: { project: Project; launchStarted: () => number; onLaunch: (session: Session, launchStarted: number) => void }) {
   const [profiles, setProfiles] = useState<RunProfile[] | null>(null);
   const [selected, setSelected] = useState('');
   const [overrides, setOverrides] = useState<number[]>([]);
@@ -70,8 +70,9 @@ export function RunProfiles({ project, onLaunch }: { project: Project; onLaunch:
     }
     setOverrides([]);
     void perform(async () => {
+      const started = launchStarted();
       const session = await runProfileApi.start(project.id, editing.name, Object.fromEntries(values));
-      if (mounted.current) onLaunch(session);
+      if (mounted.current) onLaunch(session, started);
     });
   }
 
