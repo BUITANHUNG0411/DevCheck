@@ -12,7 +12,7 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 
 ## Update 2026-12-09 (supervises everything below) — TASK-015 accepted (decision A)
 - TASK-015: **DONE by owner decision A** (`e20e785`, backlog `a320d84`): 1000 owner-accepted risk BL-038; BL-042 = required process-lifecycle hardening task before release (owned cgroup handle). Native task-015/013/010 PASS on host.
-- TASK-016: attempt 1 failed the gate (TS2345 in Focus.tsx) and added an unapproved direct `jiff` dependency; attempt 2 evidence asks to remove it, use SQLite 'localtime' for day bucketing, and number its migration after 0004.
+- TASK-016: **DONE by owner decision** (`f52880a`, backlog `e5e300a`; one-round rule; findings BL-043..BL-047). Next: TASK-018, then TASK-020 ...
 - Loop rules: never power off/suspend; PAUSE → decision request, stop runner, push, wait. A task-only pause blocks just that task; the loop continues.
 
 ## Update 2026-12-09 ~12:40 (supervises everything below) — loop resumed after decision A
