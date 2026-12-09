@@ -1,6 +1,6 @@
 # Current decision request — TASK-020 dependency edges (no pause)
 
-**Status:** OPEN (2026-12-09). The loop is **not** paused. TASK-020 continues its repair round; integration waits for this answer. The previous request (Codex credits, decided A) is in this file's Git history.
+**Status:** decided: A (2026-12-09, owner). The `serde_json`, `uuid` and `tempfile` edges are approved, and `python3` becomes a runtime requirement (TASK-026 must declare it in the RPM). New standing rule, recorded in CLAUDE.md: crates already in `Cargo.lock` are auto-approved; ask only for crates new to the lockfile or new system packages. The previous request (Codex credits, decided A) is in this file's Git history.
 
 ## Tóm tắt (tiếng Việt)
 Candidate TASK-020 (headless runner) thêm vào `crates/app-core` ba cạnh dependency: `serde_json` (workspace), `uuid` và `tempfile` (chuyển từ dev-dependency sang dependency thường). Cả ba crate **đã có trong `Cargo.lock`**, nên không tải thêm package nào; chỉ danh sách dependency của `devdeck-core` trong lockfile thay đổi. CLAUDE.md yêu cầu owner duyệt việc này.
