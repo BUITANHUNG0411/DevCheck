@@ -26,6 +26,8 @@ commands.allow = [
     "headless_tasks",
     "headless_task_save",
     "headless_task_cancel",
+    "headless_patch",
+    "headless_patch_apply",
     "run_profile_list",
     "run_profile_save",
     "run_profile_delete",

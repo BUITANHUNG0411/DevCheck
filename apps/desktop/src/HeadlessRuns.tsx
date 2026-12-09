@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   errorMessage, headlessApi,
-  type AiProvider, type HeadlessApproval, type HeadlessAttempt, type HeadlessTask, type Project,
+  type AiProvider, type HeadlessApproval, type HeadlessAttempt, type HeadlessPatch, type HeadlessTask, type Project,
 } from './terminal-api';
 
 const name = { codex: 'Codex', antigravity: 'Antigravity' };
@@ -16,6 +16,14 @@ const status: Record<HeadlessAttempt['state'], string> = {
   invalidStream: 'Provider returned an invalid or incomplete stream',
   unavailable: 'Headless mode unavailable: containment could not be verified',
   timedOut: 'Timed out',
+};
+
+const patchStatus: Record<HeadlessPatch['state'], string> = {
+  ready: 'Ready to apply. Review the diff, then apply it to the project.',
+  applying: 'Applying',
+  applied: 'Applied to the working tree. Nothing was committed.',
+  rejected: 'Rejected. This attempt cannot be applied.',
+  interrupted: 'Interrupted while applying. Inspect the working tree before retrying.',
 };
 
 const taskStatus: Record<HeadlessTask['state'], string> = {
@@ -40,6 +48,7 @@ export function HeadlessRuns({ project }: { project: Project }) {
   const [dependencies, setDependencies] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [review, setReview] = useState<HeadlessPatch | null>(null);
   const [error, setError] = useState('');
   const [historyError, setHistoryError] = useState('');
 
@@ -115,6 +124,19 @@ export function HeadlessRuns({ project }: { project: Project }) {
     } finally {
       setApproving(false);
     }
+  }
+
+  async function openReview(attempt: HeadlessAttempt) {
+    await run(async () => setReview(await headlessApi.patch(project.id, attempt.id)));
+  }
+
+  // The apply call sends the digest of the diff shown here; the backend refuses any other.
+  async function applyReview(shown: HeadlessPatch) {
+    await run(async () => {
+      await headlessApi.applyPatch(project.id, shown.attempt, shown.digest);
+      setReview(await headlessApi.patch(project.id, shown.attempt));
+      setAttempts(await headlessApi.attempts(project.id));
+    });
   }
 
   return <section className="panel project-panel" aria-labelledby="headless-heading">
@@ -198,7 +220,21 @@ export function HeadlessRuns({ project }: { project: Project }) {
             await headlessApi.cancel(attempt.id);
             setAttempts(await headlessApi.attempts(project.id));
           })}>Cancel run</button>}
+        {attempt.state === 'succeeded' && <button type="button" disabled={busy || approving}
+          onClick={() => void openReview(attempt)}>Review diff</button>}
       </li>)}
     </ul>}
+    {review && <section className="project-panel" aria-labelledby="patch-review-heading">
+      <h3 id="patch-review-heading">Reviewed diff for attempt {review.attempt}</h3>
+      <p role="status">{patchStatus[review.state]}</p>
+      {review.reason && (review.state === 'rejected' || review.state === 'interrupted') && <p>{review.reason}</p>}
+      {review.patch && <pre tabIndex={0} aria-label="Reviewed diff">{review.patch}</pre>}
+      {review.state === 'ready' && <>
+        <p>Digest: <code>{review.digest}</code></p>
+        <button type="button" className="primary" disabled={busy || approving}
+          onClick={() => void applyReview(review)}>Apply reviewed diff</button>
+      </>}
+      <button type="button" disabled={busy} onClick={() => setReview(null)}>Close review</button>
+    </section>}
   </section>;
 }

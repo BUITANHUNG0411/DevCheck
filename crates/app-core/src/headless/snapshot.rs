@@ -29,13 +29,13 @@ fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn snapshot_git(directory: &Path) -> Command {
+pub(super) fn snapshot_git(directory: &Path) -> Command {
     let mut command = git_command(directory);
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command
 }
 
-async fn git_output(command: &mut Command, limit: usize) -> Result<Vec<u8>> {
+pub(super) async fn git_output(command: &mut Command, limit: usize) -> Result<Vec<u8>> {
     let mut child = command.kill_on_drop(true).spawn().context("Start Git")?;
     let mut bytes = Vec::new();
     child
@@ -178,4 +178,41 @@ pub(super) async fn materialize(directory: &Path, base: &str, target: &Path) -> 
         tokio::fs::symlink(link, path).await?;
     }
     Ok(())
+}
+
+/// Where the project's Git objects live, so a patch can be staged against the
+/// recorded base without ever writing into the project repository.
+#[derive(Clone)]
+pub(super) struct ObjectStore {
+    pub(super) path: PathBuf,
+    pub(super) format: &'static str,
+}
+
+pub(super) async fn object_store(directory: &Path) -> Result<ObjectStore> {
+    let path = git_output(
+        snapshot_git(directory).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ]),
+        4096,
+    )
+    .await?;
+    let path = path
+        .strip_suffix(b"\n")
+        .context("Invalid Git object directory")?;
+    let path = PathBuf::from(OsStr::from_bytes(path));
+    ensure!(path.is_absolute(), "Invalid Git object directory");
+    let format = git_output(
+        snapshot_git(directory).args(["rev-parse", "--show-object-format"]),
+        16,
+    )
+    .await?;
+    let format = match format.as_slice() {
+        b"sha1\n" => "sha1",
+        b"sha256\n" => "sha256",
+        _ => anyhow::bail!("Unsupported Git object format"),
+    };
+    Ok(ObjectStore { path, format })
 }

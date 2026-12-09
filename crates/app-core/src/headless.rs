@@ -1,8 +1,10 @@
 //! Approval, admission and durable outcomes for shipped headless attempts.
+mod patch;
 mod sandbox;
 mod snapshot;
 mod stream;
 mod tasks;
+pub use patch::PatchView;
 pub use tasks::Task;
 
 use crate::{
@@ -106,6 +108,7 @@ struct Prepared {
     expires: Instant,
     root: TempDir,
     provider: sandbox::Provider,
+    objects: snapshot::ObjectStore,
 }
 
 type Completion = Option<Result<i64, &'static str>>;
@@ -361,11 +364,12 @@ impl App {
         })
         .await
         .context("Prepare headless runner")??;
-        let base = timeout(PREPARE_TIMEOUT, async {
+        let (base, objects) = timeout(PREPARE_TIMEOUT, async {
             let directory = descriptor_path(&directory);
             let base = snapshot::base(&directory).await?;
             snapshot::materialize(&directory, &base, &root.path().join("source")).await?;
-            Ok::<_, anyhow::Error>(base)
+            let objects = snapshot::object_store(&directory).await?;
+            Ok::<_, anyhow::Error>((base, objects))
         })
         .await
         .context("Prepare Git snapshot timed out")??;
@@ -390,6 +394,7 @@ impl App {
                 approval: approval.clone(),
                 provider,
                 expires,
+                objects,
             });
         }
         let state = Arc::downgrade(&self.headless.state);
@@ -774,7 +779,10 @@ fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, st
         } = *work;
         let scheduled = pending.task.is_some();
         let secret = credential(&pending);
-        let result = execute(pending, &prompt, &secret, cancelled.clone()).await;
+        let (result, record) = match execute(pending, &prompt, &secret, cancelled.clone()).await {
+            Ok((outcome, record)) => (Ok(outcome), record),
+            Err(error) => (Err(error), None),
+        };
         // Requests after this point report that the attempt is settling.
         let user_cancelled = {
             let mut locked = state.lock().expect("Headless state lock");
@@ -792,7 +800,23 @@ fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, st
                     (true, _, _) => Outcome::Cancelled.db(),
                     _ => outcome.db(),
                 };
-                store.finish_headless(id, outcome).await.map(|()| id)
+                let settled = store.finish_headless(id, outcome).await.map(|()| id);
+                // The patch is recorded only after the attempt is durably succeeded.
+                if let Some(record) = record.filter(|_| outcome == Outcome::Succeeded.db())
+                    && settled.is_ok()
+                    && let Err(error) = store
+                        .record_headless_patch(
+                            id,
+                            &record.base,
+                            &record.digest,
+                            &record.patch,
+                            record.rejected.as_deref(),
+                        )
+                        .await
+                {
+                    tracing::warn!(%error, "Headless supervisor could not record the patch");
+                }
+                settled
             }
             Err(error) => {
                 // Without confirmed teardown, no replacement worker may start.
@@ -816,8 +840,8 @@ async fn execute(
     prompt: &str,
     secret: &str,
     cancel: watch::Receiver<bool>,
-) -> Result<Outcome> {
-    let outcome = sandbox::run(
+) -> Result<(Outcome, Option<patch::Record>)> {
+    let run = sandbox::run(
         pending.root.path(),
         pending.approval.provider,
         &pending.provider,
@@ -826,8 +850,25 @@ async fn execute(
         cancel,
     )
     .await;
+    let (outcome, export) = match run {
+        Ok(run) => (Ok(run.outcome), run.export),
+        Err(error) => (Err(error), Vec::new()),
+    };
+    // Derive the reviewable patch from the provider's export before the snapshot is discarded.
+    let record = match &outcome {
+        Ok(Outcome::Succeeded) => Some(
+            patch::derive_export(
+                &export,
+                &pending.approval.base,
+                &pending.objects,
+                &pending.root.path().join("patch"),
+            )
+            .await,
+        ),
+        _ => None,
+    };
     tokio::task::spawn_blocking(move || drop(pending.root)).await?;
-    outcome
+    Ok((outcome?, record))
 }
 
 #[cfg(test)]

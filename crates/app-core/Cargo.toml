@@ -10,6 +10,7 @@ devdeck-persistence = { path = "../persistence" }
 devdeck-terminal = { path = "../terminal-engine" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 tokio = { workspace = true, features = ["fs", "io-util", "process"] }

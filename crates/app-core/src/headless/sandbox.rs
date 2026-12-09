@@ -2,16 +2,20 @@ use super::{AiProvider, Outcome, stream};
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::AsyncWriteExt,
-    process::{Child, Command},
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStderr, Command},
     sync::watch,
     time::timeout,
 };
 
 const PYTHON: &str = "/usr/bin/python3";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
-const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RUN_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+/// Bounded wait for a successful provider's namespace, which includes the workspace export.
+pub(super) const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard cap for the bootstrap's workspace export (1 MiB content plus JSON overhead).
+const EXPORT_LIMIT: usize = 2 * 1024 * 1024;
 
 pub(super) struct Provider {
     pub program: String,
@@ -121,7 +125,10 @@ fn proxy(root: &Path, provider: &Provider) -> Result<Option<Child>> {
 }
 
 fn launch(root: &Path, provider: &Provider, host_net: &Path) -> Result<Child> {
+    // Descriptor 2 of the bootstrap is a pipe the host owns. The bootstrap
+    // dups it for the workspace export and gives the provider /dev/null.
     Ok(command("/usr/bin/unshare")
+        .stderr(Stdio::piped())
         .env("DEVDECK_HOST_NET", host_net)
         .args([
             "--user",
@@ -157,6 +164,38 @@ async fn send_frame(input: &mut (impl AsyncWriteExt + Unpin), frame: &[u8]) -> R
     Ok(())
 }
 
+/// Result of one sandboxed run. `export` is non-empty only for a successful run,
+/// and it is untrusted: the caller must validate it before use.
+pub(super) struct Run {
+    pub(super) outcome: Outcome,
+    pub(super) export: Vec<u8>,
+}
+
+async fn collect_export(reader: Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    match reader {
+        Some(reader) => timeout(Duration::from_secs(1), reader)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+/// Drains the export pipe to EOF, keeping at most `EXPORT_LIMIT + 1` bytes so an
+/// oversized export is detected without blocking the bootstrap.
+async fn read_export(mut pipe: ChildStderr) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => return kept,
+            Ok(read) if kept.len() <= EXPORT_LIMIT => kept.extend_from_slice(&chunk[..read]),
+            Ok(_) => {}
+        }
+    }
+}
+
 pub(super) async fn run(
     root: &Path,
     kind: AiProvider,
@@ -164,9 +203,10 @@ pub(super) async fn run(
     secret: &str,
     prompt: &str,
     mut cancel: watch::Receiver<bool>,
-) -> Result<Outcome> {
+) -> Result<Run> {
     let mut broker = None;
     let mut namespace = None;
+    let mut export_reader = None;
     let setup = async {
         broker = proxy(root, provider)?;
         if let Some(child) = &mut broker {
@@ -178,6 +218,11 @@ pub(super) async fn run(
         let host_net = tokio::fs::read_link("/proc/self/ns/net").await?;
         namespace = Some(launch(root, provider, &host_net)?);
         let child = namespace.as_mut().context("Missing sandbox")?;
+        // Start draining at once: the bootstrap blocks on writes larger than the pipe buffer.
+        export_reader = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(read_export(pipe)));
         ensure!(
             stream::marker(child.stdout.as_mut().context("Sandbox status pipe")?).await,
             "Headless containment unavailable"
@@ -220,7 +265,7 @@ pub(super) async fn run(
             tokio::select! {
                 biased;
                 _ = cancel.wait_for(|cancelled| *cancelled) => None,
-                exit = timeout(STOP_TIMEOUT, child.wait()) => exit.ok(),
+                exit = timeout(EXPORT_TIMEOUT, child.wait()) => exit.ok(),
             }
         } else {
             None
@@ -239,21 +284,33 @@ pub(super) async fn run(
     };
     let exit = exit?;
     if *cancel.borrow() {
-        return Ok(Outcome::Cancelled);
+        return Ok(Run {
+            outcome: Outcome::Cancelled,
+            export: Vec::new(),
+        });
     }
     for path in ["provider/denied", "broker/denied"] {
         match tokio::fs::read(root.join(path)).await {
-            Ok(mark) if mark == b"1" => return Ok(Outcome::Denied),
+            Ok(mark) if mark == b"1" => {
+                return Ok(Run {
+                    outcome: Outcome::Denied,
+                    export: Vec::new(),
+                });
+            }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Read sandbox policy outcome"),
         }
     }
-    Ok(
-        if (!exit || !broker_exit) && outcome == Outcome::Succeeded {
-            Outcome::Failed
-        } else {
-            outcome
-        },
-    )
+    let outcome = if (!exit || !broker_exit) && outcome == Outcome::Succeeded {
+        Outcome::Failed
+    } else {
+        outcome
+    };
+    let export = if outcome == Outcome::Succeeded {
+        collect_export(export_reader.take()).await
+    } else {
+        Vec::new()
+    };
+    Ok(Run { outcome, export })
 }

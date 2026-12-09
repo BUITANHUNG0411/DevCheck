@@ -2,7 +2,7 @@ use devdeck_core::{
     App,
     ai_cli::{AiCli, AiProvider},
     focus::{FocusAction, FocusRecord, FocusStatus, FocusTotal},
-    headless::{Approval, Attempt, Task},
+    headless::{Approval, Attempt, PatchView, Task},
     profiles::RunProfile,
 };
 use devdeck_terminal::{Launch, Session};
@@ -251,6 +251,31 @@ async fn headless_task_cancel(
 }
 
 #[tauri::command]
+async fn headless_patch(
+    core: State<'_, Core>,
+    project: String,
+    attempt: String,
+) -> CommandResult<PatchView> {
+    active_core(&*core.read().await)?
+        .headless_patch(&project, &attempt)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
+async fn headless_patch_apply(
+    core: State<'_, Core>,
+    project: String,
+    attempt: String,
+    digest: String,
+) -> CommandResult<()> {
+    active_core(&*core.read().await)?
+        .apply_headless_patch(&project, &attempt, &digest)
+        .await
+        .map_err(readable)
+}
+
+#[tauri::command]
 async fn run_profile_list(
     core: State<'_, Core>,
     project: String,
@@ -425,6 +450,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         headless_tasks,
         headless_task_save,
         headless_task_cancel,
+        headless_patch,
+        headless_patch_apply,
         run_profile_list,
         run_profile_save,
         run_profile_delete,

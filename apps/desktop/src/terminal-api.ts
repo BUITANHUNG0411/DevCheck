@@ -195,6 +195,15 @@ export interface HeadlessTask {
   dependencies: string[];
 }
 
+export interface HeadlessPatch {
+  attempt: string;
+  base: string;
+  digest: string;
+  state: 'ready' | 'applying' | 'applied' | 'rejected' | 'interrupted';
+  reason: string;
+  patch: string;
+}
+
 export const headlessApi = {
   prepare: (project: string, provider: AiProvider, task: string | null = null) =>
     invoke<HeadlessApproval>('headless_prepare', { project, provider, task }),
@@ -205,4 +214,7 @@ export const headlessApi = {
   saveTask: (project: string, task: string | null, name: string, dependencies: string[]) =>
     invoke<string>('headless_task_save', { project, task, name, dependencies }),
   cancelTask: (project: string, task: string) => invoke<void>('headless_task_cancel', { project, task }),
+  patch: (project: string, attempt: string) => invoke<HeadlessPatch>('headless_patch', { project, attempt }),
+  applyPatch: (project: string, attempt: string, digest: string) =>
+    invoke<void>('headless_patch_apply', { project, attempt, digest }),
 };

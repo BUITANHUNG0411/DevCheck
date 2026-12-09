@@ -17,6 +17,10 @@ impl Store {
             .execute(&mut *tx)
             .await
             .context("Recover headless attempts")?;
+        sqlx::query("UPDATE headless_patches SET state = 'interrupted', reason = 'Interrupted while applying. Inspect the working tree before retrying.' WHERE state = 'applying'")
+            .execute(&mut *tx)
+            .await
+            .context("Recover headless patches")?;
         sqlx::query("UPDATE headless_tasks SET state = 'interrupted' WHERE state = 'running'")
             .execute(&mut *tx)
             .await

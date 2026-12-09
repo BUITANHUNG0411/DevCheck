@@ -19,10 +19,12 @@ pub struct ProjectRecord {
 
 mod focus;
 mod headless;
+mod headless_patches;
 mod headless_tasks;
 mod profiles;
 pub use focus::{FocusRecord, FocusSegment, FocusTotal};
 pub use headless::HeadlessAttempt;
+pub use headless_patches::HeadlessPatch;
 pub use headless_tasks::HeadlessTask;
 pub use profiles::RunProfileRecord;
 

@@ -3,7 +3,11 @@
 import ctypes
 import errno
 import fcntl
+import filecmp
+import json
 import os
+import signal
+import stat
 import select
 import resource
 import socket
@@ -17,6 +21,12 @@ from contextlib import suppress
 # A Python relay thread can only live as long as this PID namespace.
 
 root, network, program, *args = sys.argv[1:]
+# Descriptor 2 is the host's export pipe. Save it, then point descriptor 2 at
+# /dev/null before any setup code runs, so no setup output can enter the export.
+export = os.dup(2)
+null = os.open("/dev/null", os.O_WRONLY)
+os.dup2(null, 2)
+os.close(null)
 # Load trusted code before entering the chroot. No provider-controlled import path.
 with open(root + "/provider/audit.py", "rb") as script:
     audit = {}
@@ -28,7 +38,7 @@ def policy_denied():
     os.pwrite(denied, b"1", 0)
 
 
-def spawn(command, env, stdin, record, close=None):
+def spawn(command, env, stdin, record, close=()):
     acknowledge, ready = os.pipe()
     # Reserve the lowest free descriptor before fork. The trusted child closes
     # this slot immediately before installing the filter; neither operation
@@ -48,7 +58,7 @@ def spawn(command, env, stdin, record, close=None):
             listener = audit["install"]()
             if listener != slot or os.read(acknowledge, 1) != b"1":
                 os._exit(125)
-            for fd in (listener, acknowledge, ready, denied, proc, close):
+            for fd in (listener, acknowledge, ready, denied, proc, *close):
                 if fd is not None:
                     os.close(fd)
             if stdin is not None:
@@ -129,6 +139,146 @@ def serve_proxy(listener):
         else:
             policy_denied()
             client.close()
+
+
+# Export limits. The host enforces the same bounds on untrusted input.
+EXPORT_FILES = 1000
+EXPORT_BYTES = 1024 * 1024
+EXPORT_JSON = 2 * 1024 * 1024
+EXPORT_REASONS = 100
+WALK_ENTRIES = 20000
+SNAPSHOT = "/source"
+WORKSPACE = "/workspace/project"
+
+
+class Rejected(Exception):
+    pass
+
+
+def drain_namespace():
+    # PID 1 is the only owner of the provider's leftover processes. Kill and reap
+    # them so the export cannot race with a descendant that still writes.
+    with suppress(ProcessLookupError):
+        os.kill(-1, signal.SIGKILL)
+    while True:
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            return
+
+
+def scan(top, reasons):
+    """Map relative paths to ("file", mode, size), ("link", target), or ("other",).
+
+    Symlinks are never followed. Directories are traversed but not recorded.
+    """
+    entries = {}
+    pending = [""]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(os.path.join(top, directory)) as listing:
+            for entry in listing:
+                try:
+                    entry.name.encode("utf-8")
+                except UnicodeEncodeError:
+                    reasons.append(f"non-UTF-8 path name in {directory or '.'}")
+                    continue
+                relative = f"{directory}/{entry.name}" if directory else entry.name
+                if any(part.lower() == ".git" for part in relative.split("/")):
+                    reasons.append(f"Git metadata is not exported: {relative}")
+                    continue
+                path = os.path.join(top, relative)
+                info = os.lstat(path)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(relative)
+                elif stat.S_ISLNK(info.st_mode):
+                    entries[relative] = ("link", os.readlink(path))
+                elif stat.S_ISREG(info.st_mode):
+                    entries[relative] = ("file", info.st_mode & 0o777, info.st_size)
+                else:
+                    entries[relative] = ("other",)
+                if len(entries) + len(pending) > WALK_ENTRIES:
+                    raise Rejected("workspace has too many entries to export")
+    return entries
+
+
+def read_text(path, reasons, relative):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
+        data = file.read(EXPORT_BYTES + 1)
+    if len(data) > EXPORT_BYTES:
+        reasons.append(f"file exceeds the 1 MiB export limit: {relative}")
+        return None
+    if b"\0" in data:
+        reasons.append(f"binary file is not exported: {relative}")
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        reasons.append(f"non-UTF-8 content is not exported: {relative}")
+        return None
+
+
+def build_export():
+    reasons = []
+    try:
+        base = scan(SNAPSHOT, reasons)
+        work = scan(WORKSPACE, reasons)
+    except Rejected as error:
+        return export_document({}, [str(error)])
+    files = {}
+    total = 0
+    for relative in sorted(base.keys() | work.keys()):
+        old = base.get(relative)
+        new = work.get(relative)
+        if new is None:
+            reasons.append(f"deletion is not supported in v1: {relative}")
+        elif new[0] == "other":
+            reasons.append(f"special file is not exported: {relative}")
+        elif new[0] == "link":
+            if old != new:
+                reasons.append(f"symlink change is not supported in v1: {relative}")
+        elif old is not None and old[0] != "file":
+            kind = "symlink" if old[0] == "link" else "type"
+            reasons.append(f"{kind} change is not supported in v1: {relative}")
+        elif old is not None and (old[1] ^ new[1]) & 0o111:
+            reasons.append(f"mode change is not supported in v1: {relative}")
+        elif old is not None and old[2] == new[2] and filecmp.cmp(
+            os.path.join(SNAPSHOT, relative), os.path.join(WORKSPACE, relative), shallow=False
+        ):
+            continue
+        else:
+            text = read_text(os.path.join(WORKSPACE, relative), reasons, relative)
+            if text is None:
+                continue
+            total += len(text.encode("utf-8"))
+            files[relative] = text
+            if len(files) > EXPORT_FILES:
+                return export_document({}, [f"more than {EXPORT_FILES} files changed"])
+            if total > EXPORT_BYTES:
+                return export_document({}, ["changed content exceeds the 1 MiB export limit"])
+    if reasons:
+        return export_document({}, reasons)
+    return export_document(files, [])
+
+
+def export_document(files, reasons):
+    document = json.dumps(
+        {"files": files, "rejected": reasons[:EXPORT_REASONS]}, ensure_ascii=False
+    ).encode("utf-8")
+    if len(document) > EXPORT_JSON:
+        document = json.dumps(
+            {"files": {}, "rejected": ["export document exceeds its size limit"]}
+        ).encode("utf-8")
+    return document
+
+
+def write_export(fd, document):
+    view = memoryview(document)
+    try:
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
 
 
 # These checks run before reading any start request or prompt.
@@ -251,7 +401,9 @@ if secret:
     env["OPENAI_API_KEY"] = secret.decode("utf-8")
 
 source, sink = os.pipe()
-child, done, watcher = spawn(drop_caps + [program, *args], env, source, policy_denied, close=sink)
+child, done, watcher = spawn(
+    drop_caps + [program, *args], env, source, policy_denied, close=(sink, export)
+)
 os.close(source)
 os.close(1)  # Only provider descendants own the stream after READY.
 
@@ -274,4 +426,10 @@ threading.Thread(target=watch_control, daemon=True).start()
 _, status = os.waitpid(child, 0)
 done.set()
 watcher.join()
-sys.exit(os.waitstatus_to_exitcode(status))
+exit_code = os.waitstatus_to_exitcode(status)
+drain_namespace()
+if exit_code == 0:
+    write_export(export, build_export())
+else:
+    os.close(export)
+sys.exit(exit_code)

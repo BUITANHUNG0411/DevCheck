@@ -450,6 +450,41 @@ fn headless_ipc_requires_local_window_and_prepared_approval() {
 }
 
 #[test]
+fn patch_review_ipc_is_local_and_validates_identifiers_and_digests() {
+    let database = Database::new();
+    let app = database.host();
+    let main = database.window(&app, "main");
+    let other = database.window(&app, "other");
+    let review = r#"{"project":"1","attempt":"1"}"#;
+    let apply = r#"{"project":"1","attempt":"1","digest":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    for (command, body) in [("headless_patch", review), ("headless_patch_apply", apply)] {
+        let denied = invoke(&other, command, body).unwrap_err();
+        assert!(denied.contains("not allowed"), "{denied}");
+    }
+    let invalid_attempt = invoke(
+        &main,
+        "headless_patch",
+        r#"{"project":"1","attempt":"../1"}"#,
+    )
+    .unwrap_err();
+    assert!(
+        invalid_attempt.contains("Invalid headless attempt ID"),
+        "{invalid_attempt}"
+    );
+    let invalid_digest = invoke(
+        &main,
+        "headless_patch_apply",
+        r#"{"project":"1","attempt":"1","digest":"not-a-digest"}"#,
+    )
+    .unwrap_err();
+    assert!(
+        invalid_digest.contains("Invalid reviewed diff digest"),
+        "{invalid_digest}"
+    );
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
+
+#[test]
 fn scheduler_ipc_validates_local_task_graph_and_has_no_apply_command() {
     let database = Database::new();
     database.sql("conn.execute(\"INSERT INTO projects (id, path) VALUES (1, '/fixture')\")");

@@ -19,7 +19,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-const GIT: &str = "/usr/bin/git";
+pub(crate) const GIT: &str = "/usr/bin/git";
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_SHA256_TREE: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -126,7 +126,7 @@ pub(crate) fn git_command(directory: &Path) -> Command {
     command
 }
 
-fn worktree_command(directory: &Path) -> Command {
+pub(crate) fn worktree_command(directory: &Path) -> Command {
     let mut command = git_command(directory);
     command.args(["-c", "core.fsmonitor=false"]);
     command
@@ -242,6 +242,25 @@ struct InspectionInputs {
     links: Vec<u8>,
     filter_keys: Vec<u8>,
     fsmonitor: Vec<u8>,
+}
+
+/// Names of the Git filter drivers configured for a project, sorted and unique.
+pub(crate) async fn configured_filter_names(
+    directory: &Path,
+) -> Result<Vec<Vec<u8>>, GitInspection> {
+    let inputs = inspection_inputs(directory, Instant::now() + STATUS_TIMEOUT).await?;
+    let names: BTreeSet<Vec<u8>> = inputs
+        .iter()
+        .flat_map(|repo| filter_names(&repo.filter_keys))
+        .map(<[u8]>::to_vec)
+        .collect();
+    Ok(names.into_iter().collect())
+}
+
+/// Porcelain status with fsmonitor disabled and the given filter drivers neutralised.
+pub(crate) fn hardened_status_command(directory: &Path, filters: &[Vec<u8>]) -> Command {
+    let names: BTreeSet<&[u8]> = filters.iter().map(Vec::as_slice).collect();
+    status_command(directory, &names)
 }
 
 async fn inspection_inputs(

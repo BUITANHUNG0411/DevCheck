@@ -1085,3 +1085,130 @@ test('TASK-021 clears an expired standalone snapshot when discard reports it is 
   await prepare.click();
   await expect(panel.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
 });
+
+test('TASK-022 shows a produced diff read-only and applies exactly the shown digest', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const digest = 'd'.repeat(64);
+    const diff = 'diff --git a/tracked b/tracked\n--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-committed\n+changed\n';
+    let state = 'ready';
+    const applied: unknown[] = [];
+    const route = async (command: string, args: { attempt?: string; digest?: string } = {}) => {
+      switch (command) {
+        case 'terminal_list': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_tasks': return [];
+        case 'headless_attempts': return [{ id: '5', provider: 'codex', base: 'a'.repeat(40), state: 'succeeded' }];
+        case 'headless_patch': return { attempt: '5', base: 'a'.repeat(40), digest, state, reason: '', patch: diff };
+        case 'headless_patch_apply':
+          applied.push(args);
+          state = 'applied';
+          return;
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route }, appliedCalls: applied });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  await panel.getByRole('button', { name: 'Review diff' }).click();
+  const diff = panel.getByRole('region', { name: 'Reviewed diff for attempt 5' });
+  await expect(diff.getByLabel('Reviewed diff')).toContainText('+changed');
+  await diff.getByRole('button', { name: 'Apply reviewed diff' }).click();
+  await expect(diff.getByRole('status').first()).toHaveText(/Applied to the working tree/);
+  const calls = await page.evaluate(() => (window as unknown as { appliedCalls: unknown[] }).appliedCalls);
+  expect(calls).toEqual([{ project: '17', attempt: '5', digest: 'd'.repeat(64) }]);
+});
+
+test('TASK-022 shows a conflict and keeps the patch ready to apply', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const route = async (command: string) => {
+      switch (command) {
+        case 'terminal_list': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_tasks': return [];
+        case 'headless_attempts': return [{ id: '5', provider: 'codex', base: 'a'.repeat(40), state: 'succeeded' }];
+        case 'headless_patch': return { attempt: '5', base: 'a'.repeat(40), digest: 'e'.repeat(64), state: 'ready', reason: '', patch: 'diff --git a/x b/x\n' };
+        case 'headless_patch_apply':
+          throw new Error('The patch conflicts with the working tree. Nothing was applied and the patch is retained.');
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  await panel.getByRole('button', { name: 'Review diff' }).click();
+  await panel.getByRole('button', { name: 'Apply reviewed diff' }).click();
+  await expect(panel.getByRole('alert')).toHaveText(/The patch conflicts with the working tree/);
+  await expect(panel.getByRole('button', { name: 'Apply reviewed diff' })).toBeEnabled();
+});
+
+test('TASK-022 refuses to apply onto a dirty tree and reports the refusal', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const route = async (command: string) => {
+      switch (command) {
+        case 'terminal_list': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_tasks': return [];
+        case 'headless_attempts': return [{ id: '6', provider: 'codex', base: 'b'.repeat(40), state: 'succeeded' }];
+        case 'headless_patch': return { attempt: '6', base: 'b'.repeat(40), digest: 'f'.repeat(64), state: 'ready', reason: '', patch: 'diff --git a/x b/x\n' };
+        case 'headless_patch_apply':
+          throw new Error('The project has uncommitted or untracked changes. Nothing was applied.');
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  await panel.getByRole('button', { name: 'Review diff' }).click();
+  await panel.getByRole('button', { name: 'Apply reviewed diff' }).click();
+  await expect(panel.getByRole('alert')).toHaveText('The project has uncommitted or untracked changes. Nothing was applied.');
+});
+
+test('TASK-022 shows an interrupted apply with the reason its restore was not verified', async ({ page }) => {
+  await page.addInitScript(() => {
+    const project = { id: '17', path: '/work/project', available: true };
+    const route = async (command: string) => {
+      switch (command) {
+        case 'terminal_list': return [];
+        case 'media_now_playing': return { kind: 'unavailable' };
+        case 'project_list': return [project];
+        case 'headless_tasks': return [];
+        case 'headless_attempts': return [{ id: '7', provider: 'codex', base: 'c'.repeat(40), state: 'succeeded' }];
+        case 'headless_patch': return {
+          attempt: '7', base: 'c'.repeat(40), digest: '0'.repeat(64), state: 'interrupted',
+          reason: 'Apply failed and the working tree could not be verified as restored. Inspect it before retrying.',
+          patch: '',
+        };
+        default: throw new Error('Unexpected command: ' + command);
+      }
+    };
+    Object.assign(window, { isTauri: true, __TAURI_INTERNALS__: { invoke: route } });
+  });
+
+  await page.goto(appUrl);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Projects' }).click();
+  await page.getByRole('button', { name: 'Headless runs for /work/project' }).click();
+  const panel = page.getByRole('region', { name: 'Headless runs', exact: true });
+  await panel.getByRole('button', { name: 'Review diff' }).click();
+  const review = panel.getByRole('region', { name: 'Reviewed diff for attempt 7' });
+  await expect(review.getByRole('status').first()).toHaveText(/Interrupted while applying/);
+  await expect(review).toContainText('could not be verified as restored');
+  await expect(review.getByRole('button', { name: 'Apply reviewed diff' })).toHaveCount(0);
+});

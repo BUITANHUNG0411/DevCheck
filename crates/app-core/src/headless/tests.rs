@@ -371,7 +371,8 @@ async fn headless_missing_runtime_containment_reports_unavailable_without_provid
             cancelled
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .outcome,
         Outcome::Unavailable
     );
 }
@@ -1085,3 +1086,5 @@ async fn headless_discarding_an_expired_snapshot_succeeds_and_allows_fresh_prepa
     app.cancel_headless(&fresh.token).await.unwrap();
     app.close().await.unwrap();
 }
+
+mod patch_review;
