@@ -10,6 +10,12 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-10 05:50 (supervises everything below) — backlog run in progress
+- Integrated on `devdeck/runner` since 04:30: BL-042 owned cgroup handle (`50f6b4f`; closes BL-038/039/040/050), BL-090 cancel prepare on shutdown (`db31bf9`), BL-037 Git preflight deadline (`295d360`; BL-033 closed as already fixed), verifier hardening BL-060/072/076/089/091 (`a320231`), BL-087 Codex stream classification (`567d5a9`). Each: frozen acceptance in `docs/development/acceptance/`, fresh Opus review ACCEPT, full gates incl. native task-024 (69) PASS.
+- Finding: the TASK-027 clean-install verifier had been ending DevDeck by deleting the WebDriver session (app killed, no scope cleanup), so earlier A4 evidence only proved PTY hangup; fixed in `a320231` (closes the window like a user), container A1-A6 PASS.
+- In progress: UI correctness WP (BL-088 U1/U2 done, BL-081 U3 test with Haiku, BL-080 U4 next) in `~/.local/state/devdeck/claude-wp/ui/work`. Then: refresh TASK-029 release report at the final revision (gates once), MORNING_SUMMARY.
+- Deferred with reasons: BL-092/093/094 (follow-ups). Skipped for owner: BL-061/066/069/070.
+
 ## Update 2026-12-10 04:30 (supervises everything below) — autonomous run: TASK-027/028 DONE, TASK-029 READY-FOR-OWNER, BL-042 in progress
 - DONE on `devdeck/runner`: TASK-027 (`50b9199`, clean install/upgrade/removal in rootless Fedora 45 containers), TASK-028 (`5328f54`, docs + traceability). TASK-029 report `docs/development/RELEASE_REPORT.md` (`90998be`): PARTIAL/BLOCKED at `5328f54`, G1-G12 PASS, G13 live provider BLOCKED, RPM sha256 `4f562d1c…`; journal BLOCKED = READY-FOR-OWNER (no tag/publish/merge).
 - BL-042 (owned cgroup handle; acceptance `docs/development/acceptance/BL-042.md`, `1c86fad`): uncommitted candidate in `~/.local/state/devdeck/claude-wp/bl042/work` (new `crates/terminal-engine/src/cgroup.rs`, pty.rs/lib.rs wiring, native test in tests/scope.rs). A1-A4 + A10 done with mutation checks; A5 (BL-040) with Haiku. Next: full gates, Opus review, native verifiers, integrate, then re-run TASK-029 gates at the new revision.
