@@ -10,6 +10,11 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 (supervises everything below) — TASK-015 accepted (decision A)
+- TASK-015: **DONE by owner decision A** (`e20e785`, backlog `a320d84`): 1000 owner-accepted risk BL-038; BL-042 = required process-lifecycle hardening task before release (owned cgroup handle). Native task-015/013/010 PASS on host.
+- TASK-016: attempt 1 failed the gate (TS2345 in Focus.tsx) and added an unapproved direct `jiff` dependency; attempt 2 evidence asks to remove it, use SQLite 'localtime' for day bucketing, and number its migration after 0004.
+- Loop rules: never power off/suspend; PAUSE → decision request, stop runner, push, wait. A task-only pause blocks just that task; the loop continues.
+
 ## Update 2026-12-09 ~12:40 (supervises everything below) — loop resumed after decision A
 - TASK-014: **DONE by owner decision A** (`c93aaed`, backlog `1b4dfa8`; residual concurrent-config race BL-034 owned by the owner). Next: TASK-015, TASK-016, TASK-018, TASK-020 ...
 - Scratchpad helper scripts were lost on the reboot; recreated (`start-runner.sh`, `next-attempt.sh`, `wait-runner.sh`). After a reboot, recreate them from this pattern before resuming.
