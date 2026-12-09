@@ -154,6 +154,7 @@ impl QueueEntry {
 struct State {
     closed: bool,
     preparing: bool,
+    prepare_cancel: Option<watch::Sender<bool>>,
     pending: Option<Prepared>,
     queued: VecDeque<QueueEntry>,
     running: HashMap<String, Running>,
@@ -167,6 +168,10 @@ pub(crate) struct Runner {
     state: Arc<Mutex<State>>,
     actions: Arc<tokio::sync::Mutex<()>>,
     lease: Option<File>,
+    #[cfg(test)]
+    stall_prepare: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    last_prepare_root: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Runner {
@@ -182,6 +187,10 @@ impl Runner {
             lease: Some(lease),
             state: Arc::new(Mutex::new(state)),
             actions: Arc::default(),
+            #[cfg(test)]
+            stall_prepare: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            last_prepare_root: Mutex::new(None),
         }
     }
 
@@ -193,7 +202,12 @@ impl Runner {
         );
         state.preparing = true;
         state.pending = None;
-        Ok(Preparation(self))
+        let (cancel, cancelled) = watch::channel(false);
+        state.prepare_cancel = Some(cancel);
+        Ok(Preparation {
+            runner: self,
+            cancelled,
+        })
     }
 
     fn request_shutdown(&self) -> Vec<watch::Receiver<Completion>> {
@@ -226,6 +240,9 @@ impl Drop for Runner {
 
 fn close_queue(state: &mut State) -> Vec<watch::Receiver<Completion>> {
     state.closed = true;
+    if let Some(cancel) = state.prepare_cancel.take() {
+        cancel.send_replace(true);
+    }
     let discarded = (state.pending.take(), std::mem::take(&mut state.queued));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn_blocking(move || drop(discarded));
@@ -242,11 +259,16 @@ fn close_queue(state: &mut State) -> Vec<watch::Receiver<Completion>> {
         .collect()
 }
 
-struct Preparation<'a>(&'a Runner);
+struct Preparation<'a> {
+    runner: &'a Runner,
+    cancelled: watch::Receiver<bool>,
+}
 
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().expect("Headless state lock").preparing = false;
+        let mut state = self.runner.state.lock().expect("Headless state lock");
+        state.preparing = false;
+        state.prepare_cancel = None;
     }
 }
 
@@ -337,7 +359,7 @@ impl App {
         + Send
         + 'static,
     ) -> Result<Approval> {
-        let _reservation = self.headless.reserve()?;
+        let mut reservation = self.headless.reserve()?;
         let project = self.registered_project(id).await?;
         let key = project.id;
         let scheduled = if let Some(task) = task {
@@ -369,15 +391,42 @@ impl App {
         })
         .await
         .context("Prepare headless runner")??;
-        let (base, objects) = timeout(PREPARE_TIMEOUT, async {
+        #[cfg(test)]
+        {
+            *self
+                .headless
+                .last_prepare_root
+                .lock()
+                .expect("prepare root") = Some(root.path().to_path_buf());
+        }
+        #[cfg(test)]
+        let stall = self
+            .headless
+            .stall_prepare
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let snapshot = timeout(PREPARE_TIMEOUT, async {
+            #[cfg(test)]
+            if stall {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             let directory = descriptor_path(&directory);
             let base = snapshot::base(&directory).await?;
             snapshot::materialize(&directory, &base, &root.path().join("source")).await?;
             let objects = snapshot::object_store(&directory).await?;
             Ok::<_, anyhow::Error>((base, objects))
-        })
-        .await
-        .context("Prepare Git snapshot timed out")??;
+        });
+        let outcome: anyhow::Result<_> = tokio::select! {
+            result = snapshot => result.context("Prepare Git snapshot timed out").and_then(|inner| inner),
+            _ = reservation.cancelled.wait_for(|cancelled| *cancelled) => Err(anyhow::anyhow!("Headless runner is shutting down")),
+        };
+        let (base, objects) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                // Remove the temporary copy before reporting failure, off the executor threads.
+                let _ = tokio::task::spawn_blocking(move || drop(root)).await;
+                return Err(error);
+            }
+        };
 
         let approval = Approval {
             token: uuid::Uuid::new_v4().to_string(),

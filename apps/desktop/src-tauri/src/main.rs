@@ -507,11 +507,8 @@ async fn take_app_within(core: &Core, wait: Duration) -> anyhow::Result<Option<A
             }
             Err(shared) => app = shared,
         }
-        // Poll off the async executor; a handle settles when its blocking work returns.
-        let _ = tauri::async_runtime::spawn_blocking(|| {
-            std::thread::sleep(Duration::from_millis(10));
-        })
-        .await;
+        // Yield to the runtime between checks; a handle settles when its command returns.
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

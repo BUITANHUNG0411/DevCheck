@@ -696,6 +696,7 @@ dependencies = [
  "devdeck-terminal",
  "tauri",
  "tauri-build",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

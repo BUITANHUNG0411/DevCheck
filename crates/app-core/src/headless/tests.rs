@@ -226,6 +226,43 @@ subprocess.run([{marker:?}, '0.25'], executable='/usr/bin/sleep', check=True)
 }
 
 #[tokio::test]
+async fn shutdown_cancels_an_in_flight_prepare_and_removes_its_copy() {
+    let TestApp {
+        root: _root,
+        app,
+        project,
+        ..
+    } = test_app().await;
+    app.headless
+        .stall_prepare
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let prepare = app.prepare_headless_with(&project, AiProvider::Codex, fake("import sys".into()));
+    let shutdown = async {
+        sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        app.shutdown().await.ok();
+        started
+    };
+    let (result, started) = tokio::join!(prepare, shutdown);
+    let Err(error) = result else {
+        panic!("prepare must fail after shutdown");
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("shutting down"), "{message}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "prepare must be cancelled promptly, not wait for the stall"
+    );
+    let root = app.headless.last_prepare_root.lock().unwrap().clone();
+    assert!(root.is_some(), "prepare must have created its copy");
+    assert!(
+        !root.unwrap().exists(),
+        "shutdown must remove the temporary copy"
+    );
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn headless_cancellation_reaps_session_detached_descendants() {
     let TestApp {
         root: _root,

@@ -12,6 +12,7 @@ anyhow.workspace = true
 devdeck-core = { path = "../../../crates/app-core" }
 devdeck-terminal = { path = "../../../crates/terminal-engine" }
 tauri = "2"
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
