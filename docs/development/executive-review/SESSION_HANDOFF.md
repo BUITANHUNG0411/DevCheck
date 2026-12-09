@@ -12,13 +12,13 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 
 ## Update 2026-12-09 ~12:40 (supervises everything below) — loop resumed after decision A
 - TASK-014: **DONE by owner decision A** (`c93aaed`, backlog `1b4dfa8`; residual concurrent-config race BL-034 owned by the owner). Next: TASK-015, TASK-016, TASK-018, TASK-020 ...
-- Scratchpad helper scripts were lost on poweroff; recreated (`start-runner.sh`, `next-attempt.sh`, `wait-runner.sh`). After a reboot, recreate them from this pattern before resuming.
+- Scratchpad helper scripts were lost on the reboot; recreated (`start-runner.sh`, `next-attempt.sh`, `wait-runner.sh`). After a reboot, recreate them from this pattern before resuming.
 
-## Update 2026-12-09 ~02:40 (supervises everything below) — PAUSED, máy đã tắt
-- **Tóm tắt (VI):** Đêm nay đã hoàn thành TASK-010, TASK-012 và TASK-013 (cả ba DONE theo quyết định của owner, đã tích hợp và push). TASK-014 dừng ở PAUSE: gate PASS nhưng còn 1 finding SECURITY (946) cần owner chọn đánh đổi, xem `CURRENT_DECISION_REQUEST.md`. Runner đã dừng (stop marker), máy được tắt theo quy tắc ban đêm.
+## Update 2026-12-09 ~02:40 (supervises everything below) — PAUSED (đã giải quyết: quyết định A)
+- **Tóm tắt (VI):** Đêm nay đã hoàn thành TASK-010, TASK-012 và TASK-013 (cả ba DONE theo quyết định của owner, đã tích hợp và push). TASK-014 dừng ở PAUSE: gate PASS nhưng còn 1 finding SECURITY (946) cần owner chọn đánh đổi, xem `CURRENT_DECISION_REQUEST.md`. Runner đã dừng (stop marker).
 - TASK-014: BLOCKED 2/6. Candidate (chưa chấp nhận) ở `task-014/candidate-attempt-2.UNACCEPTED.patch`. Lượt 1 tự thêm `libc`/`linux-raw-sys` và sửa `Cargo.lock`; lượt 2 đã bỏ (không còn thay đổi dependency).
 - Thứ tự tiếp theo sau quyết định: TASK-014 (nếu A/B), rồi TASK-015, TASK-016, TASK-018, TASK-020 ... Acceptance đã đóng băng cho 010, 012–016, 018, 020–023; phải viết cho 024–029 trước lượt đầu của chúng.
-- **Quy tắc ban đêm của owner (2026-12-09):** không hỏi trực tiếp hay chờ owner trả lời; luôn giữ một lệnh chờ chạy nền; gặp PAUSE thì ghi CURRENT_DECISION_REQUEST, rồi chạy quy trình tắt máy (stop marker → chờ lượt đang chạy → `systemctl --user stop devdeck-development` → kiểm tra tiến trình → commit + quét secret + push hai nhánh → cập nhật handoff → `systemctl poweroff`). Không tắt máy khi đang chờ reset quota, khi còn lượt đang chạy, hoặc khi có lần push thất bại.
+- **Quy tắc vòng lặp của owner (2026-12-09; quy trình tắt máy đã bị thu hồi):** không bao giờ chạy lệnh tắt, khởi động lại hay cho máy ngủ; không hỏi trực tiếp hay chờ owner trả lời; luôn giữ một lệnh chờ chạy nền; gặp PAUSE thì ghi CURRENT_DECISION_REQUEST, dừng runner sạch (stop marker → chờ lượt đang chạy → `systemctl --user stop devdeck-development`), commit + quét secret + push hai nhánh, rồi chờ. PAUSE riêng một task (ví dụ TASK-015 vẫn chập chờn sau lượt 3) chỉ chặn task đó; vòng lặp tiếp tục với task sẵn sàng kế tiếp.
 - Để resume: tạo một Claude Code session mới từ file này. Xoá `<state>/stop` rồi chạy runner bằng lệnh `systemd-run` có trong tài liệu (`docs/development/autonomous-harness.md`), sau đó lặp lại mẫu next-attempt (chạy runner, đặt lại `stop` sau khi một lượt bắt đầu, chờ unit dừng).
 - Lỗi native trên host: dùng DOM click trong WebDriver (Xft.dpi 124 làm click theo toạ độ trúng nhầm). Cần DISPLAY=:0, tauri-driver và WebKitWebDriver.
 
