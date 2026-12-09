@@ -10,6 +10,10 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-09 ~12:40 (supervises everything below) — loop resumed after decision A
+- TASK-014: **DONE by owner decision A** (`c93aaed`, backlog `1b4dfa8`; residual concurrent-config race BL-034 owned by the owner). Next: TASK-015, TASK-016, TASK-018, TASK-020 ...
+- Scratchpad helper scripts were lost on poweroff; recreated (`start-runner.sh`, `next-attempt.sh`, `wait-runner.sh`). After a reboot, recreate them from this pattern before resuming.
+
 ## Update 2026-12-09 ~02:40 (supervises everything below) — PAUSED, máy đã tắt
 - **Tóm tắt (VI):** Đêm nay đã hoàn thành TASK-010, TASK-012 và TASK-013 (cả ba DONE theo quyết định của owner, đã tích hợp và push). TASK-014 dừng ở PAUSE: gate PASS nhưng còn 1 finding SECURITY (946) cần owner chọn đánh đổi, xem `CURRENT_DECISION_REQUEST.md`. Runner đã dừng (stop marker), máy được tắt theo quy tắc ban đêm.
 - TASK-014: BLOCKED 2/6. Candidate (chưa chấp nhận) ở `task-014/candidate-attempt-2.UNACCEPTED.patch`. Lượt 1 tự thêm `libc`/`linux-raw-sys` và sửa `Cargo.lock`; lượt 2 đã bỏ (không còn thay đổi dependency).
