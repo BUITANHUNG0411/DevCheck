@@ -10,6 +10,10 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-10 (supervises everything below) — TASK-024 accepted; TASK-025 next (Haiku)
+- TASK-024 **DONE** (`a0ad49e`, backlog `9112c41`): Haiku attempt 2 stopped at the 90-minute cap (owner); every native verifier now reuses one `devdeck-desktop` build via `DEVDECK_NATIVE_BUILD`. Opus review REPAIR (1 blocking) → one repair round → ACCEPT. Host `task-024-native.py all`: 66 PASS, 0 FAIL, 0 BLOCKED. A7: no product defects. Follow-ups BL-073..BL-076; BL-057 scheduled-worker variant → TASK-025.
+- Next: TASK-025 (stabilization; BACKLOG rows owned by TASK-025), then TASK-027, TASK-028, TASK-029 (blockers BL-069, BL-070).
+
 ## Update 2026-12-09 (supervises everything below) — TASK-023 accepted; TASK-024 in progress (Haiku)
 - TASK-023 **DONE** (`62bc0c3`, backlog `5d6fdac`): live smoke on the host — Codex UNVERIFIED (quota, confirmed), AGY UNVERIFIED (headless disabled by design). Release blockers BL-069 (rerun Codex smoke when credits return) and BL-070 (owner: does AGY ship in v1?).
 - TASK-024 (cross-layer verification, A1–A7): Haiku writes `tools/devdeck_verify/task-024-native.py` (journeys, load, shutdown, a11y, trust, recovery); the supervisor runs it on the host and hands release-blocking defects to TASK-025.
