@@ -522,3 +522,37 @@ fn scheduler_ipc_validates_local_task_graph_and_has_no_apply_command() {
     invoke(&main, "headless_task_cancel", &cancel).unwrap();
     block_on(finish_shutdown(&app.state::<Core>())).unwrap();
 }
+
+/// The commands registered in `with_commands`, read from the source so that a new command
+/// cannot be added without this test covering it.
+fn registered_commands() -> Vec<String> {
+    let source = include_str!("main.rs");
+    let start = source
+        .find("tauri::generate_handler![")
+        .expect("generate_handler! not found");
+    let body = &source[start + "tauri::generate_handler![".len()..];
+    let body = &body[..body.find(']').expect("unterminated generate_handler!")];
+    body.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn every_registered_command_is_denied_outside_the_main_window() {
+    // TASK-025 A4: capabilities are scoped to the main window for every command.
+    let commands = registered_commands();
+    assert!(
+        commands.len() >= 30,
+        "parsed too few commands: {commands:?}"
+    );
+    let database = Database::new();
+    let app = database.host();
+    let other = database.window(&app, "other");
+    for command in &commands {
+        let error = invoke(&other, command, "{}").unwrap_err();
+        assert!(error.contains("not allowed"), "{command}: {error}");
+    }
+    block_on(finish_shutdown(&app.state::<Core>())).unwrap();
+}
