@@ -67,6 +67,7 @@ fn fixture_repo(root: &Path, name: &str) -> std::path::PathBuf {
     // Populate a commit without using git commit or modifying the task checkout.
     let tree = Command::new("/usr/bin/git")
         .current_dir(&repo)
+        .env_clear()
         .args(["write-tree"])
         .output()
         .unwrap();
@@ -375,6 +376,27 @@ async fn headless_missing_runtime_containment_reports_unavailable_without_provid
         .outcome,
         Outcome::Unavailable
     );
+}
+
+/// An inherited GIT_INDEX_FILE must not change the fixture's write-tree.
+#[test]
+fn fixture_repo_ignores_inherited_git_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let empty_index = root.path().join("empty-index");
+    // SAFETY: this is the only test that changes the environment, and it restores it
+    // before returning. Other fixture git calls clear their environment.
+    unsafe { std::env::set_var("GIT_INDEX_FILE", &empty_index) };
+    let repo = fixture_repo(root.path(), "project");
+    unsafe { std::env::remove_var("GIT_INDEX_FILE") };
+    let listing = Command::new("/usr/bin/git")
+        .current_dir(&repo)
+        .env_clear()
+        .args(["ls-tree", "--name-only", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    let names = String::from_utf8(listing.stdout).unwrap();
+    assert!(names.lines().any(|name| name == "tracked"), "{names}");
 }
 
 #[test]
@@ -1135,3 +1157,6 @@ async fn headless_live_codex_smoke() {
 }
 
 mod patch_review;
+
+mod settlement;
+mod teardown;

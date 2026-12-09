@@ -1,6 +1,10 @@
 use super::{AiProvider, Outcome, stream};
 use anyhow::{Context, Result, ensure};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, Command},
@@ -16,6 +20,8 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 pub(super) const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard cap for the bootstrap's workspace export (1 MiB content plus JSON overhead).
 const EXPORT_LIMIT: usize = 2 * 1024 * 1024;
+const NAMESPACE_RETRY_ROUNDS: usize = 30;
+const NAMESPACE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) struct Provider {
     pub program: String,
@@ -74,6 +80,15 @@ fn command(executable: &str) -> Command {
     command
 }
 
+/// Waits for a natural exit without closing the bootstrap's control pipe.
+/// `Child::wait` drops stdin, and the bootstrap treats EOF there as cancellation.
+pub(super) async fn wait_natural_exit(child: &mut Child) -> std::io::Result<ExitStatus> {
+    let control = child.stdin.take();
+    let status = child.wait().await;
+    drop(control);
+    status
+}
+
 async fn stop(child: &mut Child, namespace: bool) -> Result<bool> {
     drop(child.stdin.take());
     let grace = if namespace {
@@ -108,6 +123,22 @@ async fn stop(child: &mut Child, namespace: bool) -> Result<bool> {
         child.kill().await?;
     }
     Ok(false)
+}
+
+/// Keeps an unconfirmed namespace under DevDeck ownership. Dropping the wrapper
+/// handle would only signal it and could leave its PID-namespace init running.
+/// Each retry reruns the force helper, which also resumes a wrapper that a
+/// helper killed at its deadline left stopped.
+fn retain_namespace(mut child: Child) {
+    tokio::spawn(async move {
+        for _ in 0..NAMESPACE_RETRY_ROUNDS {
+            tokio::time::sleep(NAMESPACE_RETRY_INTERVAL).await;
+            if stop(&mut child, true).await.is_ok() {
+                return;
+            }
+        }
+        tracing::error!("Headless namespace teardown remains unconfirmed");
+    });
 }
 
 fn proxy(root: &Path, provider: &Provider) -> Result<Option<Child>> {
@@ -260,19 +291,27 @@ pub(super) async fn run(
     };
     // Retain ownership through setup timeout/cancellation, stream EOF and
     // namespace shutdown. Inspect trusted policy marks only after both writers stop.
-    let exit = if let Some(child) = &mut namespace {
+    // Ownership of the namespace moves into this block. An unconfirmed teardown
+    // hands the handle to `retain_namespace` instead of dropping it.
+    let exit = if let Some(mut child) = namespace.take() {
         let natural_exit = if outcome == Outcome::Succeeded {
             tokio::select! {
                 biased;
                 _ = cancel.wait_for(|cancelled| *cancelled) => None,
-                exit = timeout(EXPORT_TIMEOUT, child.wait()) => exit.ok(),
+                exit = timeout(EXPORT_TIMEOUT, wait_natural_exit(&mut child)) => exit.ok(),
             }
         } else {
             None
         };
         match natural_exit {
             Some(result) => result.map(|status| status.success()).map_err(Into::into),
-            None => stop(child, true).await,
+            None => match stop(&mut child, true).await {
+                Ok(exit) => Ok(exit),
+                Err(error) => {
+                    retain_namespace(child);
+                    Err(error)
+                }
+            },
         }
     } else {
         Ok(false)

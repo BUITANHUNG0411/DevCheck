@@ -33,6 +33,8 @@ const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
 const MAX_PROMPT: usize = 65536;
 const WORKERS: usize = 2;
 const QUEUE_LIMIT: usize = 16;
+const SETTLE_ATTEMPTS: usize = 5;
+const SETTLE_RETRY_DELAY: Duration = Duration::from_millis(50);
 const CLAIM_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_millis(100),
     Duration::from_millis(200),
@@ -155,6 +157,9 @@ struct State {
     pending: Option<Prepared>,
     queued: VecDeque<QueueEntry>,
     running: HashMap<String, Running>,
+    /// Test-only: outcome writes to reject before the next one succeeds.
+    #[cfg(test)]
+    settle_faults: usize,
 }
 
 #[derive(Default)]
@@ -800,7 +805,7 @@ fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, st
                     (true, _, _) => Outcome::Cancelled.db(),
                     _ => outcome.db(),
                 };
-                let settled = store.finish_headless(id, outcome).await.map(|()| id);
+                let settled = settle(&store, &state, id, outcome).await.map(|()| id);
                 // The patch is recorded only after the attempt is durably succeeded.
                 if let Some(record) = record.filter(|_| outcome == Outcome::Succeeded.db())
                     && settled.is_ok()
@@ -819,8 +824,13 @@ fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, st
                 settled
             }
             Err(error) => {
-                // Without confirmed teardown, no replacement worker may start.
+                // Without confirmed teardown, no replacement worker may start. The
+                // attempt still gets a durable, restart-recoverable terminal state
+                // instead of remaining `running` with no supervisor.
                 close_queue(&mut state.lock().expect("Headless state lock"));
+                if let Err(settle_error) = settle(&store, &state, id, "interrupted").await {
+                    tracing::warn!(error = %settle_error, "Headless interruption could not be recorded");
+                }
                 Err(error)
             }
         };
@@ -833,6 +843,37 @@ fn dispatch(state: &Arc<Mutex<State>>, actions: &Arc<tokio::sync::Mutex<()>>, st
         locked.running.remove(&token);
         dispatch(&state, &actions, &store);
     });
+}
+
+/// Retries a transiently rejected outcome write before the worker releases its slot.
+async fn settle(store: &Store, state: &Mutex<State>, id: i64, outcome: &str) -> Result<()> {
+    let mut delay = SETTLE_RETRY_DELAY;
+    for attempt in 1..SETTLE_ATTEMPTS {
+        match settle_once(store, state, id, outcome).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, attempt, "Headless outcome write failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+    }
+    settle_once(store, state, id, outcome).await
+}
+
+async fn settle_once(store: &Store, state: &Mutex<State>, id: i64, outcome: &str) -> Result<()> {
+    #[cfg(test)]
+    {
+        let mut locked = state.lock().expect("Headless state lock");
+        if locked.settle_faults > 0 {
+            locked.settle_faults -= 1;
+            drop(locked);
+            anyhow::bail!("injected SQLite rejection");
+        }
+    }
+    #[cfg(not(test))]
+    let _ = state;
+    store.finish_headless(id, outcome).await
 }
 
 async fn execute(
