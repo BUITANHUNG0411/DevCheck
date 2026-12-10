@@ -26,7 +26,7 @@ let cpu_temp_c = components.iter().map(|c| c.temperature().unwrap_or(0.0)).fold(
 
 - No OS-specific names in types, field names, error strings or events (`cpu_temp_c`, not a vendor/driver name). Platform code goes behind a trait (`Sampler`, `BatteryReader`) with an "unknown" implementation as the fallback.
 - Never require root, `sudo`, setuid helpers or writing system files. Read-only access to user-readable sources only.
-- New crates: only `sysinfo` is approved. The battery crate is still pending (OPEN_QUESTIONS Q1). Any other new crate needs the owner.
+- New crates: only `sysinfo` and `starship-battery` are approved (ARCHITECTURE D16). Any other new crate needs the owner.
 
 ## Threads, locks, bounds
 

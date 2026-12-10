@@ -215,7 +215,7 @@ FE-25 (optional, owner go) ;  all → FE-26
 - **Steps:**
   1. Nav: Dashboard, Workspace, Terminal, Projects, Focus, Settings.
   2. The Dashboard page has a header, H1, verdict-headline placeholder, the range switch and empty grid slots.
-  3. The existing active-terminals / recent-projects / focus cards stay in a third row ("Activity"), because they are required by MASTER_PLAN R2. See OPEN_QUESTIONS Q2.
+  3. The existing active-terminals / recent-projects / focus cards stay in a third row ("Activity"), because MASTER_PLAN R2 requires them (D17).
 - **Acceptance:**
   - A1: Playwright: the nav shows the 6 names. Tab and Enter navigate, and focus moves to the H1 (existing behaviour preserved).
   - A2: Range switch: 3 buttons with `aria-pressed`. Arrow keys move between them, and the choice persists across a reload.
@@ -246,16 +246,16 @@ FE-25 (optional, owner go) ;  all → FE-26
 ## FE-16: Battery reader and panel
 
 - **Depends on:** FE-11, FE-15
-- **Files:** `crates/app-core/src/metrics/battery.rs` (new), `metrics/sampler.rs`, `src/features/dashboard/BatteryPanel.tsx`, `HealthCard.tsx`, tests
+- **Files:** `crates/app-core/Cargo.toml`, `Cargo.lock`, `crates/app-core/src/metrics/battery.rs` (new), `metrics/sampler.rs`, `src/features/dashboard/BatteryPanel.tsx`, `HealthCard.tsx`, tests
 - **Steps:**
   1. Define `trait BatteryReader { fn read(&mut self) -> (BatteryStatus, Option<BatteryInfo>); }`. The default is `UnknownBattery` (always `Unknown`).
-  2. **Only if OPEN_QUESTIONS Q1 is answered yes:** add the approved crate and a `CrateBatteryReader`. Otherwise ship `UnknownBattery` and say so in the report.
+  2. Add `starship-battery` (approved, D16) and a `CrateBatteryReader` that falls back to `UnknownBattery` on any error. Name the crate, its licence and any new transitive crates in the commit body.
   3. Write the UI per spec §4.2.
 - **Acceptance:**
   - A1: The UI shows a `Present` mock as `80%`, `plugged in`, `Charge limit 80% · health 91%`. When the limit and health are null they are omitted.
   - A2: `NoBattery` → `No battery` (muted, not an error). `Unknown` → `—` + `Battery unknown`.
   - A3: The bar tone changes at 20 % and 10 % (tested at 21/20/10/9).
-  - A4: Without the crate, the Rust tests prove the snapshot always has `batteryStatus: "unknown"`.
+  - A4: Rust tests with a failing fake reader prove the snapshot falls back to `batteryStatus: "unknown"` without panicking. A machine without a battery gives `noBattery`, checked by an `#[ignore]` test run manually and noted in the report.
 
 ## FE-17: Disk writes: migration, counter, command
 
@@ -367,7 +367,7 @@ FE-25 (optional, owner go) ;  all → FE-26
 - **Files:** any file touched in phase 2, `src/styles.css` (remove dead rules), `docs/frontend/*.md` (update facts), `docs/development/application-shell.md`
 - **Acceptance:**
   - A1: Playwright runs the Dashboard and Workspace in dark and light at 360, 800 and 1440 px: no horizontal scroll, no clipped text in the value elements.
-  - A2: An axe-style check (if `@axe-core/playwright` is approved; otherwise a manual checklist from `frontend-accessibility.md`) has no serious issues.
+  - A2: An axe-style check (`@axe-core/playwright`, approved in D18, plus the manual checklist from `frontend-accessibility.md`) has no serious issues.
   - A3: Reduced motion (`page.emulateMedia({reducedMotion:'reduce'})`): no running CSS animations (`document.getAnimations().length === 0`).
   - A4: `grep -rnE '#[0-9a-fA-F]{3,8}\b' src --include=*.tsx` is empty outside `styles/design-system`.
   - A5: The lint rules disabled in FE-01 are re-enabled or each has a written reason.

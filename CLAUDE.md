@@ -88,8 +88,8 @@ The Dashboard, then the Workspace, are built from FE-NN tasks outside the runner
 | --- | --- |
 | `docs/frontend/TASKS.md` | Before starting any FE task: scope, files, acceptance, gates. |
 | `docs/frontend/DASHBOARD_SPEC.md` | When building or testing a card: fields, units, states, copy, thresholds. |
-| `docs/frontend/ARCHITECTURE.md` | When adding a component, query, store, IPC command or Rust type; owner decisions D1–D15. |
-| `docs/frontend/OPEN_QUESTIONS.md` | Before using a crate or package not yet approved, or a task step marked "until then". |
+| `docs/frontend/ARCHITECTURE.md` | When adding a component, query, store, IPC command or Rust type; owner decisions D1–D19. |
+| `docs/frontend/OPEN_QUESTIONS.md` | Before using a crate or package not listed in ARCHITECTURE §1; add new questions there. |
 | `.claude/rules/frontend-design-system.md` | When styling: tokens, icons, mascots, theme. |
 | `.claude/rules/frontend-components.md` | When creating or splitting components. |
 | `.claude/rules/frontend-accessibility.md` | When changing any view or writing Playwright tests. |
@@ -100,10 +100,11 @@ The Dashboard, then the Workspace, are built from FE-NN tasks outside the runner
 ### Conflicts with older rules (owner decisions 2026-12-10, FE tasks only)
 
 1. **Stop after each task** vs "Do not stop at task boundaries" (Operating role). For FE tasks the supervisor stops after each task for the owner's check (D15). Runner tasks are unchanged.
-2. **New dependencies:** `sysinfo` (crate new to `Cargo.lock`) and the npm packages in ARCHITECTURE §1 were approved by the owner in the planning request. That overrides "ask through `CURRENT_DECISION_REQUEST.md`" for those packages only. The battery crate is still open (OPEN_QUESTIONS Q1).
+2. **New dependencies:** `sysinfo` (crate new to `Cargo.lock`) and the npm packages in ARCHITECTURE §1 were approved by the owner in the planning request. That overrides "ask through `CURRENT_DECISION_REQUEST.md`" for those packages only. `starship-battery` (D16) and `@axe-core/playwright` (D18) were approved on the same terms.
 3. **IPC wrapper:** `.claude/rules/frontend.md` said all Tauri calls go through `terminal-api.ts`. It now also allows `src/api/*` (D2), edited in the same commit as this section.
 4. **Lint gate:** before phase 2 there was no `lint` script. FE-01 adds ESLint (D1). Until FE-01 lands, "lint" for FE tasks means `tsc --noEmit`.
 5. **Branch name in a rule file:** `.claude/rules/workflow.md` "Context hygiene" says not to record branch names in rules. The owner asked for `feat/dashboard` (from `devdeck/runner`, D11) to be written in the phase 2 section; it is kept there on purpose.
 6. **Task lists:** the root `TASKS.md` is written by the runner. `docs/frontend/TASKS.md` is a separate, hand-run list, and the runner must not pick it up.
-7. **Dashboard content vs MASTER_PLAN R2:** the mockup drops the terminals, projects and focus cards that R2 requires. They are kept until the owner decides (OPEN_QUESTIONS Q2). The MASTER_PLAN is not edited.
-8. **Review:** the owner check after each FE task does not replace the independent review that `delegation-review.md` requires for IPC, persistence and untrusted input (OPEN_QUESTIONS Q4).
+7. **Dashboard content vs MASTER_PLAN R2:** the mockup drops the terminals, projects and focus cards that R2 requires. By owner decision D17 they stay as an "Activity" row at the bottom. The MASTER_PLAN is not edited.
+8. **Review scope:** `delegation-review.md` requires independent review before accepting every product task. For FE tasks the owner limited it to FE-11, FE-17 and FE-20 (and FE-25 if started); the other FE tasks rely on the gates plus the owner check (D19).
+9. **Reviewer model:** D19 names **Claude Sonnet** as the reviewer for those tasks. The AGENTS.md §13 allowlist (fail-closed) lists Codex as primary reviewer and a fresh Claude Opus as fallback, with Sonnet only as a fallback *coding* worker. AGENTS.md is not edited here: before FE-11 the owner should either amend §13 to allow a Sonnet review role for FE tasks, or accept that the review is run by Codex or a fresh Opus. Until then the conflict stays open.

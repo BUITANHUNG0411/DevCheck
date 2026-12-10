@@ -126,7 +126,7 @@ Notes:
 
 - Progress bar fill: `--status-done` above 20 %, `--status-waiting` from 10 to 20 %, `--status-failed` below 10 %, always alongside the number.
 - No battery present (desktop): the panel shows `No battery` in muted text. This is not an error.
-- Unknown: the source is not available (see OPEN_QUESTIONS Q1). Show `—` and `Battery unknown`.
+- Unknown: the battery reader failed or the system does not report a battery state. Show `—` and `Battery unknown`.
 - Refresh with each snapshot (2 s event).
 
 ### 4.3 Disk writes per day (inside the health card)

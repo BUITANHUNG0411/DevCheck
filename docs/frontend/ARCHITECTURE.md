@@ -11,7 +11,7 @@ Companion to [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md) (what each card shows) and [
 | D3 | Vitest for pure TS units. |
 | D4 | shadcn/ui transitive dependencies are accepted. |
 | D5 | Media transport controls are a separate optional task (FE-25) after review. Now playing stays read-only. Systems without the supported media interface show "Not available on this system", never an error. |
-| D6 | Battery: prefer a small cross-platform crate over platform-only sysfs code, pending the owner's final yes (OPEN_QUESTIONS Q1). Keep the "unknown" fallback. |
+| D6 | Battery: a small cross-platform crate rather than platform-only sysfs code (see D16). Keep the "unknown" fallback. |
 | D7 | Disk writes per day are stored in SQLite through a new migration. |
 | D8 | Metric history is memory only. |
 | D9 | The Git and Harness cards show the last selected project, defaulting to the first registered project. |
@@ -21,6 +21,10 @@ Companion to [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md) (what each card shows) and [
 | D13 | The model quota in the Harness card is mocked, and later comes from the harness only. |
 | D14 | Keep lucide-react for generic UI icons. |
 | D15 | Phase 2 stops after each task for the owner's check. |
+| D16 | Battery crate `starship-battery` approved: a normal dependency of `devdeck-core` only, behind the `BatteryReader` trait, with `UnknownBattery` as the fallback on error. The coder reports its licence and any transitive crates new to `Cargo.lock` in the FE-16 commit body; fields it cannot report are `null`. |
+| D17 | Keep the MASTER_PLAN R2 cards (active terminals, recent projects, focus state) as a compact "Activity" row at the bottom of the Dashboard, behaviour unchanged. `docs/MASTER_PLAN.md` is not edited. |
+| D18 | `@axe-core/playwright` is approved as a dev dependency only, used in the FE-26 accessibility spec. |
+| D19 | Independent read-only review is required for FE-11, FE-17 and FE-20 (and FE-25 if started), with **Claude Sonnet** as the reviewer by owner decision. The other FE tasks rely on the gates plus the owner check. See the CLAUDE.md conflict list: AGENTS.md §13 does not list Sonnet as a reviewer. |
 
 ## 1. Stack and approved additions
 
@@ -37,7 +41,8 @@ Companion to [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md) (what each card shows) and [
 | Browser tests | Playwright (existing) | existing |
 | Generic icons | lucide-react (existing) for UI chrome only (chevrons, close, retry). Domain icons come from `src/assets/icons/` | kept (D14) |
 | Metrics | Rust `sysinfo` crate in `devdeck-core` | approved |
-| Battery | small cross-platform crate (candidate `starship-battery`) | **open**: OPEN_QUESTIONS Q1. Until then the reader returns `None`, shown as `unknown`. |
+| Battery | `starship-battery` in `devdeck-core`, behind `BatteryReader` | approved (D16) |
+| Accessibility tests | `@axe-core/playwright` (dev only) | approved (D18) |
 
 Anything else needs the owner: write it into OPEN_QUESTIONS.md and do not install it.
 
