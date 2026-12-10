@@ -19,6 +19,8 @@ jobs:
           dnf -y install git /usr/bin/curl gcc gcc-c++ make file pkgconf-pkg-config
           gtk3-devel webkit2gtk4.1-devel libappindicator-gtk3-devel
           librsvg2-devel openssl-devel libxdo-devel
+          nss nspr atk at-spi2-atk cups-libs libdrm libxkbcommon mesa-libgbm alsa-lib
+          libXcomposite libXdamage libXext libXfixes libXrandr pango cairo
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -33,6 +35,9 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: apps/desktop
         run: npm ci
+      - name: Install the Playwright browser for the locked Playwright version
+        working-directory: apps/desktop
+        run: npx --no-install playwright install chromium
       - name: Build the frontend
         working-directory: apps/desktop
         run: npm run build
