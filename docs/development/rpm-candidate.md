@@ -29,4 +29,4 @@ or `release/bundle/rpm/` under `CARGO_TARGET_DIR` if set. Check the delivered
 pair from that directory with `sha256sum --check <filename>.rpm.sha256`.
 
 The RPM is licensed `MIT` (see `LICENSE`) and its URL is the public repository
-`https://github.com/BUITANHUNG0411/DevCheck` (owner decision, BL-061).
+`https://github.com/BUITANHUNG0411/DevDeck` (owner decision, BL-061).

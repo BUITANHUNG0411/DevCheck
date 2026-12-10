@@ -31,7 +31,7 @@ Each of these needs a process already running as the same user, unless stated ot
 
 ## Owner decisions (2026-12-10)
 
-- **BL-061 licence and homepage:** MIT licence (`LICENSE`); homepage is the public repository `https://github.com/BUITANHUNG0411/DevCheck`.
+- **BL-061 licence and homepage:** MIT licence (`LICENSE`); homepage is the public repository `https://github.com/BUITANHUNG0411/DevDeck`.
 - **BL-066 Git LFS:** not supported in v1; listed as a known limitation above.
 - **BL-069 Codex:** shipped marked UNVERIFIED; release gate G13 accepted as a known limitation.
 - **BL-070 AGY:** not in v1; not offered by discovery or the UI.

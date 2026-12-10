@@ -72,7 +72,7 @@ def verify_metadata(candidate):
     require(len(fields) == 7 and fields[0] in {"DevDeck", "devdeck", "dev-deck"},
             "A2 unexpected DevDeck RPM name")
     require(fields[1:] == ["0.1.0", "1.fc45", "Local-first developer command center for Fedora",
-                           "MIT", "https://github.com/BUITANHUNG0411/DevCheck", "x86_64"],
+                           "MIT", "https://github.com/BUITANHUNG0411/DevDeck", "x86_64"],
             "A2 unexpected RPM version, release, summary, licence, URL or architecture")
 
 

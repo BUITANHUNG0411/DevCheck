@@ -31,7 +31,7 @@
     "category": "Utility",
     "shortDescription": "Local-first developer command center for Fedora",
     "license": "MIT",
-    "homepage": "https://github.com/BUITANHUNG0411/DevCheck",
+    "homepage": "https://github.com/BUITANHUNG0411/DevDeck",
     "linux": {
       "rpm": {
         "release": "1.fc45",
