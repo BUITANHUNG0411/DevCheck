@@ -57,7 +57,9 @@ jobs:
         # read-only to force a write failure, which root bypasses. The ephemeral runner VM is
         # allowed unprivileged user namespaces for the headless sandbox.
         run: |
-          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$f" ]; then echo 0 > "$f"; fi
+          runuser -u nobody -- unshare --user --map-root-user true
           useradd --create-home ci
           chmod o+x "$HOME"
           chown -R ci: "$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup"
