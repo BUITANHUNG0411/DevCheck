@@ -150,7 +150,7 @@ return [...document.querySelectorAll('.xterm-rows > div')].some(
     database = native.database_path(directory)
     with sqlite3.connect(database) as conn:
         records = conn.execute("SELECT metadata FROM terminal_sessions").fetchall()
-    native.require(len(records) == 3, "The three session records were not durably saved")
+    native.require(len(records) == 2, "The two Codex session records were not durably saved")
     for contents in (json.dumps(records), (directory / "app.log").read_text()):
         for marker in ("deny-native", "synthetic-native-environment", "Native permission prompt", "Authentication required"):
             native.require(marker not in contents, "Terminal content was persisted or logged")

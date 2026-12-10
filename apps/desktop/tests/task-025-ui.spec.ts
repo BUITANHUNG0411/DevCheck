@@ -210,6 +210,16 @@ test('BL-025 a starting launch reply cannot regress a newer polled snapshot', as
   await expect(page.locator('.session-row').filter({ hasText: 'Shell' })).toContainText('running');
 });
 
+test('BL-097 keystrokes typed while a session is still starting reach the terminal', async ({ page }) => {
+  // The CLI can prompt before the list poll reports Running; its answer must not be dropped.
+  await installMock(page, { sessions: [session('alpha', 'Alpha', 'starting')], history: [] });
+  await openTerminal(page);
+  await page.getByRole('button', { name: /Alpha/ }).click();
+  await page.getByRole('textbox', { name: 'Terminal input' }).focus();
+  await page.keyboard.type('y');
+  await expect.poll(() => callCount(page, 'terminal_input')).toBe(1);
+});
+
 test('BL-081 a Projects launch reply cannot regress a newer polled snapshot', async ({ page }) => {
   await installMock(page, {
     sessions: [session('alpha', 'Alpha')], history: [],

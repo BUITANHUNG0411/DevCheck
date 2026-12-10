@@ -6,6 +6,8 @@ import { ClipboardPaste, Copy, Eraser, Search } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { errorMessage, finished, terminalApi, type Session } from './terminal-api';
 
+const acceptsInput = (state: Session['state']) => state === 'running' || state === 'starting';
+
 const INPUT_CHUNK_SIZE = 8192;
 const READ_RETRY_DELAY_MS = 1000;
 // Bounds the reads that search makes over the engine's retained output.
@@ -28,7 +30,9 @@ export function TerminalView({ session, onError, focusOtherPane }: {
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const search = useRef<SearchAddon | null>(null);
-  const live = useRef(session.state === 'running');
+  // The engine queues input from Starting on (its command channel exists before the process
+  // spawns), and the CLI may prompt before the next list poll reports Running (BL-097).
+  const live = useRef(acceptsInput(session.state));
   const sessionFinished = useRef(finished(session.state));
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
@@ -45,7 +49,7 @@ export function TerminalView({ session, onError, focusOtherPane }: {
   const findRequest = useRef(0);
 
   useEffect(() => {
-    live.current = session.state === 'running';
+    live.current = acceptsInput(session.state);
     sessionFinished.current = finished(session.state);
     if (terminal.current) terminal.current.options.disableStdin = !live.current;
     fitTerminal.current();
@@ -274,7 +278,7 @@ export function TerminalView({ session, onError, focusOtherPane }: {
           else void navigator.clipboard.writeText(selection).catch(error => onError(errorMessage(error)));
         }
       }}><Copy size={16} /></button>
-      <button className="icon-button" aria-label="Paste into terminal" disabled={session.state !== 'running'}
+      <button className="icon-button" aria-label="Paste into terminal" disabled={!acceptsInput(session.state)}
         onClick={() => pasteClipboard.current()}><ClipboardPaste size={16} /></button>
       <button className="icon-button" aria-label="Clear terminal display" onClick={() => terminal.current?.clear()}><Eraser size={16} /></button>
     </div>
