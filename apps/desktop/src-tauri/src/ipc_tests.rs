@@ -386,8 +386,9 @@ fn ai_cli_ipc_limits_launch_to_known_providers_and_the_main_window() {
         .unwrap()
         .deserialize::<Vec<std::collections::BTreeMap<String, String>>>()
         .unwrap();
-    assert_eq!(tools.len(), 2);
-    for (tool, provider) in tools.iter().zip(["codex", "antigravity"]) {
+    // Only Codex is discovered in v1; Antigravity is not in v1 (BL-070).
+    assert_eq!(tools.len(), 1);
+    for (tool, provider) in tools.iter().zip(["codex"]) {
         assert_eq!(tool["provider"], provider);
         assert!(matches!(
             tool["status"].as_str(),

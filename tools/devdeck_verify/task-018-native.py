@@ -60,11 +60,6 @@ def exercise(driver, directory, units, binary, display, title, *, deadline_case)
     project.mkdir()
     bin_dir = directory / "fixture bin"
     bin_dir.mkdir()
-    executable(bin_dir / "agy", """#!/bin/sh
-[ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] || exit 125
-printf 'Authentication required: sign in with Antigravity\n'
-exit 41
-""")
     executable(bin_dir / "native-prompt.py", PROMPT_FIXTURE)
     executable(bin_dir / "codex", """#!/bin/sh
 [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] || exit 125
@@ -116,11 +111,6 @@ form.requestSubmit();
 return [...document.querySelectorAll('.xterm-rows > div')].some(
     row => row.getClientRects().length && row.textContent.includes(arguments[0]));
 """, message), f"Terminal did not render {message!r}")
-
-    auth, _ = launch("Antigravity")
-    rendered("Authentication required: sign in with Antigravity")
-    native.until(lambda: any(s["id"] == auth["id"] and s["exitCode"] == 41 for s in driver.api("list")),
-                 "Missing auth-required CLI exit status")
 
     for close_app in (False, True):
         session, unit = launch("Codex")

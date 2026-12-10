@@ -133,12 +133,12 @@ Media controls and remote artwork are release exclusions.
 The **Agents** page is a placeholder and shows "Agent management is unavailable." Use **Projects** for the AI CLI features:
 
 - Open a registered, available project and choose **AI CLIs** (**Interactive AI CLIs**).
-- DevDeck looks for **Codex** and **Antigravity** on your `PATH` and in `~/.local/bin`, `~/bin`, `~/.npm-global/bin`, `/usr/local/bin` and `/usr/bin`. Relative and empty `PATH` entries are ignored.
+- DevDeck looks for **Codex** on your `PATH` and in `~/.local/bin`, `~/bin`, `~/.npm-global/bin`, `/usr/local/bin` and `/usr/bin`. Relative and empty `PATH` entries are ignored.
 - It reports each tool as missing, present, or present but not runnable.
-- **Launch Codex** or **Launch Antigravity** opens the tool in a terminal in the project directory. Sign in and answer the tool's permission prompts inside that terminal. DevDeck does not read authentication state and does not change the tool's approval policy.
+- **Launch Codex** opens the tool in a terminal in the project directory. Sign in and answer the tool's permission prompts inside that terminal. DevDeck does not read authentication state and does not change the tool's approval policy.
 - **Close terminal** stops the tool and its process scope.
 
-Whether the live Codex and Antigravity sessions work end to end is `UNVERIFIED`. The live Codex smoke ran on 2026-12-09 and ended in an `invalidStream` state. The cause (quota or authentication) could not be confirmed. Antigravity in v1 is an open owner decision (BL-069, BL-070). See [TASK-023 provider evidence](../development/provider-evidence/README.md).
+Whether the live Codex sessions work end to end is `UNVERIFIED` (owner decision BL-069: Codex ships unverified). The live Codex smoke ran on 2026-12-09 and ended in an `invalidStream` state. The cause (quota or authentication) could not be confirmed. Antigravity is not in v1 (owner decision BL-070). See [TASK-023 provider evidence](../development/provider-evidence/README.md).
 
 ## Headless runs (R8)
 
@@ -194,7 +194,7 @@ DevDeck does not remove anything from your projects, Git repositories or provide
 - Live PTY reattachment after a restart is excluded. Sessions show as lost.
 - Media controls, remote artwork, cloud sync, remote agent execution, automatic updates and publication are excluded.
 - The Agents page is a placeholder.
-- Codex and Antigravity live verification is `UNVERIFIED` (BL-069, BL-070).
+- Codex live verification is `UNVERIFIED` (BL-069). Antigravity is not in v1 (BL-070).
 - Focus daylight saving time statistics for dates outside SQLite's range (BL-044).
 - Quitting during a long command (for example, a headless snapshot being prepared) can exit before SQLite's final reconciliation and leave a temporary copy. The next start recovers open sessions (BL-090).
 - Git LFS paths and `.gitattributes` changes cannot be applied from a headless patch (BL-066, BL-077).
