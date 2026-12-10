@@ -10,6 +10,11 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-10 ~14:35 (supervises everything below) — CI disabled, session ended
+- Owner: CI fix attempts stopped; no more pushes to DevCheck this session. The GitHub Actions workflow **"Build and test" is DISABLED** (`gh workflow disable`, state `disabled_manually`) so it stops sending failure emails. No run was in progress.
+- **Re-enable it** (`gh workflow enable "Build and test" --repo BUITANHUNG0411/DevCheck`) only after the host-only test split: move tests that need a systemd user session / real PTY scope (e.g. `crates/app-core/tests/data_handling.rs:52`) out of the CI job, and track the CI-only flaky `headless_export_waits_for_a_slow_successful_exit_beyond_the_stop_timeout`. Both changes need owner approval (they change what CI checks).
+- This entry is committed locally on `devdeck/executive-review` and **not pushed** (owner: no pushes). Push it at the next session's first checkpoint.
+
 ## Update 2026-12-10 ~14:30 (supervises everything below) — session closed
 - Wrap-up: `~/.local/state/devdeck/claude-wp`, `host-gates`, `native-container`, `cargo-probe`, `t009-repro`, task caches in `~/.cache/devdeck-*` (kept `devdeck-npm` for offline `npm ci`) removed; ~98 GB freed. Evidence (logs, reviews, diffs, patches of uncommitted work clones, release RPM) archived in `~/.local/state/devdeck/archive-2026-12-10/` (29 MB). Journal and attempts in `~/.local/state/devdeck/development/` kept. Runner unit is transient and not loaded; stop marker kept.
 - CI still red on `devdeck/runner` after four workflow fixes (`f94b8c3`, `023a0ac`, `12e2d4b`, `e6d521c`): remaining failures are a CI-only flaky headless export test and `data_handling.rs:52` (terminal exits before input in the container; passes on the host). Stopped there; `main` not moved to the CI commits; release tag unchanged.
