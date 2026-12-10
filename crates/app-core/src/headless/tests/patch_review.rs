@@ -140,6 +140,45 @@ fn headless_patch_validation_rejects_path_escapes_and_git_metadata() {
     assert!(patch::check_patch("diff --git a/\u{e9}\u{e9}\u{e9}x b/x\n").is_err());
 }
 
+/// BL-077: old-style (non-git) sections cannot precede or follow a git section,
+/// and `---`/`+++` paths must name the section's own path.
+#[test]
+fn headless_patch_validation_refuses_mixed_formats_and_mismatched_header_paths() {
+    let valid = "diff --git a/ok b/ok\nindex 1111111..2222222 100644\n--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-a\n+b\n";
+    // Old-style section that would create .gitattributes, placed before a valid git section.
+    let old_style_first = format!(
+        "--- a/.gitattributes\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+tracked filter=evil\n{valid}"
+    );
+    let header_only_first = format!("index 1111111..2222222\n{valid}");
+    // Old-style section after a finished hunk of a git section.
+    let old_style_after_hunk = format!(
+        "{valid}--- a/.gitattributes\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+tracked filter=evil\n"
+    );
+    let mismatched_new = "diff --git a/ok b/ok\n--- a/ok\n+++ b/other\n@@ -1 +1 @@\n-a\n+b\n";
+    let mismatched_old = "diff --git a/ok b/ok\n--- a/other\n+++ b/ok\n@@ -1 +1 @@\n-a\n+b\n";
+    let dev_null_plus = "diff --git a/ok b/ok\n--- a/ok\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n";
+    for patch in [
+        old_style_first.as_str(),
+        header_only_first.as_str(),
+        old_style_after_hunk.as_str(),
+        mismatched_new,
+        mismatched_old,
+        dev_null_plus,
+    ] {
+        assert!(patch::check_patch(patch).is_err(), "{patch}");
+    }
+}
+
+#[test]
+fn headless_patch_validation_accepts_new_files_and_hunk_content_that_looks_like_headers() {
+    // New file: `--- /dev/null` is allowed, `+++` must name the section path.
+    let new_file = "diff --git a/new b/new\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+x\n";
+    patch::check_patch(new_file).unwrap();
+    // Multi-hunk modification whose removed lines start with "--" and "\ No newline" marker.
+    let multi_hunk = "diff --git a/ok b/ok\nindex 1111111..2222222 100644\n--- a/ok\n+++ b/ok\n@@ -1,2 +1,2 @@\n--- a/x\n+new\n context\n@@ -10 +10 @@\n---foo\n+bar\n\\ No newline at end of file\n";
+    patch::check_patch(multi_hunk).unwrap();
+}
+
 #[tokio::test]
 async fn headless_apply_rejects_paths_outside_the_project_root() {
     let TestApp {

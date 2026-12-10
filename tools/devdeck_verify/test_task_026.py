@@ -156,6 +156,39 @@ class RpmVerifierTests(unittest.TestCase):
                 verify_dependencies(candidate, Path("devdeck-desktop"))
         read.assert_called_once_with("rpm", "-qp", "--requires", candidate)
 
+    def dependency_reader(self, plugin_requires):
+        def read(*args):
+            if args[:2] == ("rpm", "-qp"):
+                return "\n".join(sorted(self.runtime)) + "\n"
+            if args[:2] == ("rpm", "-q"):
+                return "\n".join(self.library_provides) + "\n"
+            if args[:2] == ("rpm", "-qR"):
+                return ""
+            if args[0] == "/usr/lib/rpm/elfdeps" and str(args[2]) == "/binary":
+                return "libgtk-3.so.0()(64bit)\nlibwebkit2gtk-4.1.so.0()(64bit)\n"
+            if args[0] == "/usr/lib/rpm/elfdeps" and str(args[2]) == "/plugin":
+                return plugin_requires
+            self.fail(f"unexpected query: {args}")
+        return read
+
+    def check_plugin_dependencies(self, plugin_requires):
+        verify_dependencies = runpy.run_path(str(VERIFIER))["verify_dependencies"]
+        namespace = verify_dependencies.__globals__
+        self.runtime = namespace["RUNTIME_PACKAGES"]
+        self.library_provides = ["libgtk-3.so.0()(64bit)", "libwebkit2gtk-4.1.so.0()(64bit)"]
+        read = Mock(side_effect=self.dependency_reader(plugin_requires))
+        with patch.dict(namespace, read=read), patch("builtins.print"):
+            verify_dependencies(Path("candidate.rpm"), Path("/binary"), Path("/plugin"))
+
+    def test_plugin_dependency_outside_declared_packages_fails(self):
+        with self.assertRaisesRegex(
+            ValueError, r"A4 undeclared ELF dependencies of /usr/lib/DevDeck/gstreamer-1.0/"
+                        r"libgsttauriasset\.so: libfixture\.so\.1\(\)\(64bit\)$"):
+            self.check_plugin_dependencies("libfixture.so.1()(64bit)\n")
+
+    def test_plugin_dependency_covered_by_declared_packages_passes(self):
+        self.check_plugin_dependencies("libgtk-3.so.0()(64bit)\n")
+
     def run_entry_point(self, publish=None):
         """Run main() with the build and checks stubbed, keeping real publication."""
         namespace = runpy.run_path(str(VERIFIER))

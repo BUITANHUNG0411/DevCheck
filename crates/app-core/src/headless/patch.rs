@@ -473,7 +473,12 @@ pub(super) fn check_patch(patch: &str) -> Result<()> {
         patch.len() <= PATCH_LIMIT,
         "The patch exceeds the 1 MiB limit"
     );
-    let mut in_hunk = false;
+    // Path of the current `diff --git` section; `None` before the first header.
+    let mut section_path: Option<String> = None;
+    // Lines still expected in the current hunk, (old, new). Inside a hunk every line is
+    // content, so a removed line such as `--- a/x` is not mistaken for a header. The
+    // hunk ends when its counts are used up, so a following header is checked as a header.
+    let mut remaining: Option<(u64, u64)> = None;
     for line in patch.lines() {
         if let Some(rest) = line.strip_prefix("diff --git a/") {
             // The second header path repeats the first one: "X b/X".
@@ -486,21 +491,42 @@ pub(super) fn check_patch(patch: &str) -> Result<()> {
             let (path, tail) = rest.split_at(size);
             ensure!(tail == format!(" b/{path}"), "Unsupported patch header");
             validate_path(path)?;
-            in_hunk = false;
-        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            section_path = Some(path.to_owned());
+            remaining = None;
+            continue;
+        }
+        let Some(path) = section_path.as_deref() else {
+            anyhow::bail!(
+                "Patch content before the first diff --git header is not supported in v1"
+            );
+        };
+        if line.starts_with("Binary files ") || line == "GIT binary patch" {
             anyhow::bail!("Binary files are not supported in v1");
-        } else if line.starts_with("@@ ") {
-            in_hunk = true;
-        } else if in_hunk {
+        }
+        match remaining {
+            Some((old, new)) if (old, new) != (0, 0) => {
+                remaining = Some(hunk_line_counts(line, old, new)?);
+                continue;
+            }
+            // "\ No newline at end of file" may follow the last line of a finished hunk.
+            Some(_) if line.starts_with('\\') => continue,
+            _ => remaining = None,
+        }
+        if let Some(counts) = line.strip_prefix("@@ ") {
+            remaining = Some(parse_hunk_counts(counts)?);
+        } else if let Some(rest) = line.strip_prefix("--- ") {
             ensure!(
-                line.starts_with([' ', '+', '-', '\\']),
-                "Unsupported patch content"
+                rest == "/dev/null" || header_path_matches(rest, "a/", path),
+                "Patch header path does not match its diff --git section: {line:?}"
+            );
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            ensure!(
+                header_path_matches(rest, "b/", path),
+                "Patch header path does not match its diff --git section: {line:?}"
             );
         } else {
             ensure!(
                 line.starts_with("index ")
-                    || line.starts_with("--- ")
-                    || line.starts_with("+++ ")
                     || line == "new file mode 100644"
                     || line == "new file mode 100755",
                 "Unsupported patch header: symlink, mode, rename or deletion changes are not supported in v1"
@@ -508,6 +534,49 @@ pub(super) fn check_patch(patch: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Checks a `---`/`+++` path against a section path. Git appends a tab after
+/// names that contain spaces, so a trailing tab is ignored.
+fn header_path_matches(rest: &str, prefix: &str, path: &str) -> bool {
+    let rest = rest.strip_suffix('\t').unwrap_or(rest);
+    rest.strip_prefix(prefix) == Some(path)
+}
+
+/// Parses the `-start[,count] +start[,count] @@` part of a hunk header and returns the
+/// expected (old, new) line counts.
+fn parse_hunk_counts(spec: &str) -> Result<(u64, u64)> {
+    fn count(range: &str) -> Option<u64> {
+        match range.split_once(',') {
+            Some((start, count)) => start.parse::<u64>().ok().and(count.parse().ok()),
+            None => range.parse::<u64>().ok().map(|_| 1),
+        }
+    }
+    let mut parts = spec.split(' ');
+    let old = parts
+        .next()
+        .and_then(|part| part.strip_prefix('-'))
+        .and_then(count);
+    let new = parts
+        .next()
+        .and_then(|part| part.strip_prefix('+'))
+        .and_then(count);
+    match (old, new, parts.next()) {
+        (Some(old), Some(new), Some("@@")) => Ok((old, new)),
+        _ => anyhow::bail!("Unsupported hunk header"),
+    }
+}
+
+/// Consumes one hunk line from the expected (old, new) counts and returns the counts left.
+fn hunk_line_counts(line: &str, old: u64, new: u64) -> Result<(u64, u64)> {
+    let counts = match line.as_bytes().first() {
+        Some(b' ') => old.checked_sub(1).zip(new.checked_sub(1)),
+        Some(b'-') => old.checked_sub(1).map(|old| (old, new)),
+        Some(b'+') => new.checked_sub(1).map(|new| (old, new)),
+        Some(b'\\') => Some((old, new)),
+        _ => anyhow::bail!("Unsupported patch content"),
+    };
+    counts.ok_or_else(|| anyhow::anyhow!("Unsupported patch content: hunk line count mismatch"))
 }
 
 fn validate_path(path: &str) -> Result<()> {

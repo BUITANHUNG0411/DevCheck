@@ -132,7 +132,7 @@ def verify_payload(candidate, payload):
     require(os.access(payload / BINARY.lstrip("/"), os.X_OK), "A3 packaged binary is not executable")
 
 
-def verify_dependencies(candidate, binary):
+def verify_dependencies(candidate, binary, plugin=None):
     requirements = read("rpm", "-qp", "--requires", candidate)
     print(requirements, end="")
     declared = {line.split()[0] for line in requirements.splitlines() if line.strip()}
@@ -149,6 +149,11 @@ def verify_dependencies(candidate, binary):
     transitive = read("rpm", "-qR", *LIBRARY_PACKAGES)
     covered = declared | {line.split()[0] for line in (provides + transitive).splitlines() if line.strip()}
     require(linked <= covered, f"A4 undeclared ELF dependencies: {', '.join(sorted(linked - covered))}")
+    if plugin is not None:
+        plugin_linked = set(read(ELFDEPS, "--requires", plugin).splitlines())
+        require(plugin_linked <= covered,
+                f"A4 undeclared ELF dependencies of {PLUGIN}: "
+                f"{', '.join(sorted(plugin_linked - covered))}")
 
 
 def publish(candidate, output):
@@ -195,7 +200,10 @@ def main():
         candidate = build_candidate(scratch)
         verify_metadata(candidate)
         verify_payload(candidate, scratch / "payload")
-        verify_dependencies(candidate, scratch / "payload" / BINARY.lstrip("/"))
+        payload = scratch / "payload"
+        plugin = payload / PLUGIN.lstrip("/")
+        verify_dependencies(candidate, payload / BINARY.lstrip("/"),
+                            plugin if plugin.is_file() else None)
         publish(candidate, output)
         verify_published(candidate, output)
     print("TASK-026 PASS")
