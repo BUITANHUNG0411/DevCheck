@@ -12,7 +12,7 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 
 ## Update 2026-12-10 ~14:35 (supervises everything below) — CI disabled, session ended
 - Owner: CI fix attempts stopped; no more pushes to DevCheck this session. The GitHub Actions workflow **"Build and test" is DISABLED** (`gh workflow disable`, state `disabled_manually`) so it stops sending failure emails. No run was in progress.
-- **Re-enable it** (`gh workflow enable "Build and test" --repo BUITANHUNG0411/DevCheck`) only after the host-only test split: move tests that need a systemd user session / real PTY scope (e.g. `crates/app-core/tests/data_handling.rs:52`) out of the CI job, and track the CI-only flaky `headless_export_waits_for_a_slow_successful_exit_beyond_the_stop_timeout`. Both changes need owner approval (they change what CI checks).
+- **Re-enable it** (`gh workflow enable "Build and test" --repo BUITANHUNG0411/DevDeck`) only after the host-only test split: move tests that need a systemd user session / real PTY scope (e.g. `crates/app-core/tests/data_handling.rs:52`) out of the CI job, and track the CI-only flaky `headless_export_waits_for_a_slow_successful_exit_beyond_the_stop_timeout`. Both changes need owner approval (they change what CI checks).
 - This entry is committed locally on `devdeck/executive-review` and **not pushed** (owner: no pushes). Push it at the next session's first checkpoint.
 
 ## Update 2026-12-10 ~14:30 (supervises everything below) — session closed
@@ -22,7 +22,7 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 
 ## Update 2026-12-10 ~13:40 (supervises everything below) — v0.1.0 RELEASED; all tasks DONE
 - BL-097 was a product bug, not a timing flake: `TerminalView` dropped keystrokes while a session showed `starting` (until the 700 ms poll). Deterministic after `c576340` removed the AGY launch. Owner's fcitx5 input-method hypothesis tested and ruled out (3/3 FAIL with IM off). Fix `2e6f118` + Playwright regression test (mutation-checked); Opus review ACCEPT; follow-up BL-100 (Low).
-- Gates G1-G12 PASS in one run at `2e6f118` (native 69/69). Tag `v0.1.0` -> `a309233` (docs-only over `2e6f118`); `main` fast-forwarded to `a309233`; GitHub release https://github.com/BUITANHUNG0411/DevCheck/releases/tag/v0.1.0 with RPM sha256 `474cb798409181345bdf8dfaf959548137573fc9b62a4c803e4e8db45d59f185` (download re-verified). Journal TASK-029 DONE.
+- Gates G1-G12 PASS in one run at `2e6f118` (native 69/69). Tag `v0.1.0` -> `a309233` (docs-only over `2e6f118`); `main` fast-forwarded to `a309233`; GitHub release https://github.com/BUITANHUNG0411/DevDeck/releases/tag/v0.1.0 with RPM sha256 `474cb798409181345bdf8dfaf959548137573fc9b62a4c803e4e8db45d59f185` (download re-verified). Journal TASK-029 DONE.
 - Next: open BACKLOG items only (none release-blocking). Codex live smoke (BL-069) when credits return.
 
 ## Update 2026-12-10 05:50 (supervises everything below) — backlog run in progress

@@ -1,6 +1,6 @@
 # Release result — 2026-12-10 (supersedes the morning summary below)
 
-**DevDeck v0.1.0 is released.** https://github.com/BUITANHUNG0411/DevCheck/releases/tag/v0.1.0
+**DevDeck v0.1.0 is released.** https://github.com/BUITANHUNG0411/DevDeck/releases/tag/v0.1.0
 
 - Code `2e6f118`; tag `v0.1.0` → `a309233` (docs-only over `2e6f118`); `main` fast-forwarded. RPM SHA-256 `474cb798409181345bdf8dfaf959548137573fc9b62a4c803e4e8db45d59f185`, re-verified after download.
 - Gates G1–G12 PASS in one run at `2e6f118` (native 69/69, Playwright 56, workspace 298, desktop 18). G13 accepted limitation: Codex UNVERIFIED, AGY not in v1.
