@@ -22,7 +22,7 @@ Accept only when: acceptance criteria are each mapped to evidence; relevant chec
 
 ## Frontend phase 2 (owner decisions 2026-12-10)
 
-Applies to the tasks in `docs/frontend/TASKS.md` (FE-NN). These tasks run outside the autonomous runner. Where this section conflicts with the general loop rules in `CLAUDE.md`, this section wins for FE tasks only (see the conflict list in `CLAUDE.md`).
+Applies to the tasks in `docs/frontend/TASKS.md` (FE-NN). Frontend phase 2 is independent of any harness or runner: the runner, AGENTS.md §13 roles and the supervisor standing rules in `CLAUDE.md` do not apply to FE tasks. Where this section conflicts with other rules, this section wins for FE tasks only (see the conflict list in `CLAUDE.md`).
 
 - **Branch:** work on `feat/dashboard`, created once from `devdeck/runner` (`main` only holds releases). Never commit FE work to `devdeck/runner` or `main` directly.
 - **One task per commit:** the message starts with `FE-NN: `. Stage only the files listed for that task (`git add <path>…`, never `git add -A` or `.`). Name any approved new dependency in the commit body.
@@ -34,3 +34,5 @@ Applies to the tasks in `docs/frontend/TASKS.md` (FE-NN). These tasks run outsid
 - **Deleting files:** only with absolute paths, named one by one (`rm /home/…/apps/desktop/src/lib/smoke.test.ts`). Never `cd dir && rm *`, never `rm -rf` with a wildcard or a variable that could be empty.
 - **Never without the owner:** `git push`, merge, rebase onto another branch, tags, releases, CI workflow edits or triggering CI.
 - **Scope:** touch only the files listed in the task. If more are needed, stop and report.
+- **Review:** FE-11, FE-17 and FE-20 (and FE-23 if started) get a read-only review of the diff by a fresh Claude session before the owner's check. No other review process applies.
+- **Deferred tasks:** FE-D1…FE-D3 (Harness card, Workspace) are not started until devdeck-harness exists.

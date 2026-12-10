@@ -10,7 +10,7 @@ Companion to [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md) (what each card shows) and [
 | D2 | IPC may live in `src/api/*` modules as well as `terminal-api.ts`. The `.claude/rules/frontend.md` rule is updated to match. |
 | D3 | Vitest for pure TS units. |
 | D4 | shadcn/ui transitive dependencies are accepted. |
-| D5 | Media transport controls are a separate optional task (FE-25) after review. Now playing stays read-only. Systems without the supported media interface show "Not available on this system", never an error. |
+| D5 | Media transport controls are a separate optional task (FE-23) after review. Now playing stays read-only. Systems without the supported media interface show "Not available on this system", never an error. |
 | D6 | Battery: a small cross-platform crate rather than platform-only sysfs code (see D16). Keep the "unknown" fallback. |
 | D7 | Disk writes per day are stored in SQLite through a new migration. |
 | D8 | Metric history is memory only. |
@@ -18,13 +18,14 @@ Companion to [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md) (what each card shows) and [
 | D10 | Rename the nav: Overview → Dashboard, Agents → Workspace. Keep the other views. |
 | D11 | `feat/dashboard` branches from `devdeck/runner`. `main` only holds releases. |
 | D12 | Health thresholds are code constants, not settings. |
-| D13 | The model quota in the Harness card is mocked, and later comes from the harness only. |
+| D13 | The model quota in the Harness card comes from the harness only (deferred, D20). |
 | D14 | Keep lucide-react for generic UI icons. |
 | D15 | Phase 2 stops after each task for the owner's check. |
 | D16 | Battery crate `starship-battery` approved: a normal dependency of `devdeck-core` only, behind the `BatteryReader` trait, with `UnknownBattery` as the fallback on error. The coder reports its licence and any transitive crates new to `Cargo.lock` in the FE-16 commit body; fields it cannot report are `null`. |
 | D17 | Keep the MASTER_PLAN R2 cards (active terminals, recent projects, focus state) as a compact "Activity" row at the bottom of the Dashboard, behaviour unchanged. `docs/MASTER_PLAN.md` is not edited. |
-| D18 | `@axe-core/playwright` is approved as a dev dependency only, used in the FE-26 accessibility spec. |
-| D19 | Independent read-only review is required for FE-11, FE-17 and FE-20 (and FE-25 if started), with **Claude Sonnet** as the reviewer by owner decision. The other FE tasks rely on the gates plus the owner check. See the CLAUDE.md conflict list: AGENTS.md §13 does not list Sonnet as a reviewer. |
+| D18 | `@axe-core/playwright` is approved as a dev dependency only, used in the FE-24 accessibility spec. |
+| D19 | FE-11, FE-17 and FE-20 (and FE-23 if started) get one extra check: a review of the diff by a fresh Claude session, read-only. No runner review rules apply. |
+| D20 | Frontend phase 2 is independent of any harness or runner. AGENTS.md §13 and the CLAUDE.md supervisor standing rules do not apply to FE tasks. The Harness card and the Workspace (FE-D1…FE-D3) are deferred until devdeck-harness exists. |
 
 ## 1. Stack and approved additions
 
@@ -267,7 +268,9 @@ pub struct History {
 - Gaps (sleep/suspend): if the wall clock jumped more than 3 × step, insert one `None` point so the sparkline breaks instead of drawing a false line.
 - CPU temperature: choose a `sysinfo` component whose label matches a CPU-package pattern (case-insensitive list in one constant). If none matches → `None`. **Never** fall back to "max of all sensors".
 
-## 7. Mock harness interface (`src/api/harness.ts`)
+## 7. Harness interface (`src/api/harness.ts`), deferred (D20)
+
+Not built in phase 2. This section is the planned contract for FE-D1…FE-D3.
 
 The harness is the source of truth. DevDeck displays its state and sends the owner's decisions back. Until `devdeck-harness` exposes an API, the app uses a typed mock behind one interface.
 

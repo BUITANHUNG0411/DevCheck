@@ -143,7 +143,9 @@ Notes:
 - Unknown (counters not readable): `—` and `Disk writes unknown`.
 - Refresh: `machine_disk_writes` every 60 s.
 
-## 5. Harness summary card (mock until devdeck-harness is ready)
+## 5. Harness summary card (deferred until devdeck-harness exists, D20)
+
+Not built in phase 2 (see TASKS.md "Deferred"). Until then the card is absent, and the header harness pill and the status-bar task item are hidden.
 
 **Purpose:** progress of the autonomous harness at a glance. DevDeck displays only. All data comes from the `HarnessSource` interface (ARCHITECTURE §6). Phase 2 uses `mockHarness`.
 
@@ -204,7 +206,7 @@ Interactions: a project switcher (the same Zustand value as Workspace) when more
 | `state` | `'playing' \| 'paused' \| 'stopped'` | as above, shown as text + `music-play/pause` icon |
 
 - Layout: a 112 px tile with the `music-note` icon (never album art, no network), then title (one line, ellipsis), `artist · player`, and the state word.
-- Album, position, length and transport controls are **not in phase 2** (owner decision: optional task FE-25 after review).
+- Album, position, length and transport controls are **not in phase 2** (owner decision: optional task FE-23 after review).
 - **Unavailable:** the backend returns `unavailable`. This happens on systems without the supported media interface, in the browser preview, or when the session bus is unreadable. Text: `Not available on this system`, muted, **not** an error style.
 - **Empty:** `ready` with `track: null` → `Nothing playing`.
 - **Error:** the command threw → `Could not read the music player` (failed label) and keep polling.

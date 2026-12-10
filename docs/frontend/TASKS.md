@@ -1,6 +1,6 @@
 # Frontend phase 2: task list
 
-Status: approved plan, 2026-12-10. This file is **not** the runner's root `TASKS.md`. These tasks run outside the autonomous runner, supervised by the owner, one at a time. Read first: [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md), [ARCHITECTURE.md](ARCHITECTURE.md), and the `.claude/rules/frontend-*.md`, `backend-metrics.md` and `workflow.md` rules.
+Status: approved plan, 2026-12-10. This file is **not** the runner's root `TASKS.md`. These tasks are independent of any harness or runner (owner decision D20). The runner rules (AGENTS.md §13 roles, the supervisor standing rules, attempt budgets, Codex dispatch) do **not** apply. Tasks are run by a Claude session, one at a time, and checked by the owner. Read first: [DASHBOARD_SPEC.md](DASHBOARD_SPEC.md), [ARCHITECTURE.md](ARCHITECTURE.md), and the `.claude/rules/frontend-*.md`, `backend-metrics.md` and `workflow.md` rules.
 
 ## How to run a task
 
@@ -8,7 +8,8 @@ Status: approved plan, 2026-12-10. This file is **not** the runner's root `TASKS
 2. Read only the files listed under **Files** plus the referenced spec sections. If you need to touch a file outside the list, stop and report.
 3. Time cap: 45 min. When it is reached, stop, commit nothing, and report what is done and what is left.
 4. Run the gates below. All must PASS. Then **stop and wait for the owner's check** before the next task.
-5. If a test fails twice the same way, check the test (wrong selector, timing, fixture) before changing product code. Never weaken an assertion to make it pass.
+5. Review: FE-11, FE-17 and FE-20 (and FE-23 if started) also get a review by a **fresh Claude session** that reads only the diff, the task section and the spec, read-only, and reports findings. That is all; no other review process applies (D19).
+6. If a test fails twice the same way, check the test (wrong selector, timing, fixture) before changing product code. Never weaken an assertion to make it pass.
 
 ### Gates (every task, from the repo root unless noted)
 
@@ -35,8 +36,9 @@ FE-09 → FE-10 → FE-11 → FE-12            (Rust track, can start after FE-0
 FE-04 + FE-12 → FE-13 → FE-14 → FE-15
 FE-11 → FE-16 ;  FE-11 → FE-17 → FE-18
 FE-13 → FE-19 ;  FE-20 → FE-21 (needs FE-13)
-FE-13 + FE-06 → FE-22 → FE-23 → FE-24
-FE-25 (optional, owner go) ;  all → FE-26
+FE-21 + FE-15 → FE-22
+FE-23 (optional, owner go) ;  FE-01…FE-22 → FE-24 (polish, last)
+Deferred (not scheduled): FE-D1 → FE-D2 → FE-D3, after devdeck-harness exists
 ```
 
 ---
@@ -51,7 +53,7 @@ FE-25 (optional, owner go) ;  all → FE-26
   3. ESLint: the recommended + typescript-eslint recommended + react-hooks rules. Ignore `dist`, `src-tauri` and `src/styles/design-system/*.html`.
   4. Vitest includes only `src/**/*.test.ts` and must not pick up the Playwright specs.
 - **Acceptance:**
-  - A1: `npm run lint` exits 0 on the current tree. Fix real lint errors in existing files only if the fix is trivial; otherwise disable that rule with a TODO comment that names FE-26.
+  - A1: `npm run lint` exits 0 on the current tree. Fix real lint errors in existing files only if the fix is trivial; otherwise disable that rule with a TODO comment that names FE-24.
   - A2: `npm run test:unit` runs 1 test, which passes.
   - A3: `npm run build` and `npm test` give the same results as before the change.
   - A4: no Playwright spec is executed by Vitest, and no Vitest file is executed by Playwright.
@@ -216,6 +218,7 @@ FE-25 (optional, owner go) ;  all → FE-26
   1. Nav: Dashboard, Workspace, Terminal, Projects, Focus, Settings.
   2. The Dashboard page has a header, H1, verdict-headline placeholder, the range switch and empty grid slots.
   3. The existing active-terminals / recent-projects / focus cards stay in a third row ("Activity"), because MASTER_PLAN R2 requires them (D17).
+  4. The Workspace view shows only the unavailable state `Agent workspace is not connected yet.` with no badge (the Workspace itself is deferred, D20).
 - **Acceptance:**
   - A1: Playwright: the nav shows the 6 names. Tab and Enter navigate, and focus moves to the H1 (existing behaviour preserved).
   - A2: Range switch: 3 buttons with `aria-pressed`. Arrow keys move between them, and the choice persists across a reload.
@@ -313,42 +316,17 @@ FE-25 (optional, owner go) ;  all → FE-26
   - A4: Polling stops when the Dashboard is not the active page (check that the mocked IPC call count does not increase for 15 s on another page).
   - A5: `See diffs` is disabled with the tooltip `Coming later`.
 
-## FE-22: Harness mock, Harness card, status bar
+## FE-22: Status bar (machine and Git items)
 
-- **Depends on:** FE-13, FE-06, FE-05
-- **Files:** `src/api/harness.ts`, `src/mocks/harness.fixtures.ts`, `src/mocks/harness.mock.ts`, `src/mocks/harness.mock.test.ts`, `src/queries/harness.ts`, `src/features/dashboard/HarnessCard.tsx`, `src/features/dashboard/StatusBar.tsx`, `src/app/App.tsx`
+- **Depends on:** FE-21, FE-15
+- **Files:** `src/features/dashboard/StatusBar.tsx` (new), `src/app/App.tsx`, `tests/dashboard.spec.ts`
+- **Steps:** Implement spec §8 without the harness item (that item is added by the deferred task FE-D1).
 - **Acceptance:**
-  - A1: Vitest: `mockHarness.sendDecision` removes the decision, adds one `HandledItem` with `by: 'you'`, and does not mutate the fixture module (a deep copy is used).
-  - A2: The card shows `26/30 tasks done`, `87%`, the tiles `1 Needs you`, `5 Handled by harness` and `4/5 Agents working`, 5 mascots with alt text, and the quota bars, where `null` shows `?`.
-  - A3: The `Sample data — harness not connected` marker is visible on the card and in the status bar (`sample ·`) while `kind === 'mock'`.
-  - A4: The Workspace nav badge shows `1` with `aria-label="1 decision waits for you"`, and it is hidden at 0.
-  - A5: No `fetch`, `XMLHttpRequest` or `WebSocket` in `src/` (grep).
+  - A1: With mocked data the bar shows `⎇ devdeck/runner ↑3`, `machine: Safe for multi-day runs` and `updated HH:MM`.
+  - A2: With no project selected the Git item is hidden. With unknown health it shows `machine: Not enough data yet`.
+  - A3: The bar has `role="status"` and `aria-live="off"`, and it wraps at 360 px without horizontal scroll.
 
-## FE-23: Workspace: layout, project switcher, agent list, Needs you
-
-- **Depends on:** FE-22
-- **Files:** `src/features/workspace/{WorkspacePage,AgentList,AgentRow}.tsx`, `src/app/nav.ts`, `tests/workspace.spec.ts` (new)
-- **Steps:**
-  1. Two panes like the mockup. Left: Needs you (count + items), a `Handled by harness` row with its count, and the agent list (mascot 32 px, name, status badge, activity line).
-  2. Right: the detail pane placeholder.
-  3. The header has the project switcher, a harness state pill and a `Pause` button (disabled, tooltip `Coming with the live harness`).
-- **Acceptance:**
-  - A1: The list is navigable with Up/Down. Enter selects, and the detail pane updates.
-  - A2: The status shows as a word badge plus the mascot state. A Coder `waiting` uses `coder-waiting`.
-  - A3: Below 800 px the panes stack, and Back returns from detail to list (a button, focus restored).
-  - A4: With 0 decisions, Needs you shows `Nothing needs you` (empty state).
-
-## FE-24: Workspace: decision pane and Handled log
-
-- **Depends on:** FE-23
-- **Files:** `src/features/workspace/{DecisionPane,HandledLog}.tsx`, `src/queries/harness.ts`, `tests/workspace.spec.ts`
-- **Acceptance:**
-  - A1: The decision view shows the category badge, task id, `raised by … N min ago`, the title (H2), the context, the "why asked" line, and the option buttons with the recommended option first and the primary style. The line below reads `The first option is what Lead recommends.`
-  - A2: Clicking an option calls `sendDecision(id, optionId)` once. The buttons disable while it is pending. On success the item moves to the Handled log and focus moves to the next item or the empty state.
-  - A3: On failure (mock forced to reject) a `role="alert"` message appears, the buttons are re-enabled, and nothing moves.
-  - A4: The Handled log lists items newest first, with time, task id, summary and `by`.
-
-## FE-25 (optional, needs the owner's go after FE-24 review): Media transport controls
+## FE-23 (optional, needs the owner's go after FE-22 review): Media transport controls
 
 - **Depends on:** FE-19
 - **Scope if approved:**
@@ -361,14 +339,59 @@ FE-25 (optional, owner go) ;  all → FE-26
   - A3: Unavailable systems show no buttons.
 - Not started without an explicit owner "go".
 
-## FE-26: Polish
+## FE-24: Polish
 
-- **Depends on:** all required tasks
+- **Depends on:** FE-01 … FE-22 (not the deferred tasks)
 - **Files:** any file touched in phase 2, `src/styles.css` (remove dead rules), `docs/frontend/*.md` (update facts), `docs/development/application-shell.md`
 - **Acceptance:**
-  - A1: Playwright runs the Dashboard and Workspace in dark and light at 360, 800 and 1440 px: no horizontal scroll, no clipped text in the value elements.
+  - A1: Playwright runs the Dashboard in dark and light at 360, 800 and 1440 px: no horizontal scroll, no clipped text in the value elements.
   - A2: An axe-style check (`@axe-core/playwright`, approved in D18, plus the manual checklist from `frontend-accessibility.md`) has no serious issues.
   - A3: Reduced motion (`page.emulateMedia({reducedMotion:'reduce'})`): no running CSS animations (`document.getAnimations().length === 0`).
   - A4: `grep -rnE '#[0-9a-fA-F]{3,8}\b' src --include=*.tsx` is empty outside `styles/design-system`.
   - A5: The lint rules disabled in FE-01 are re-enabled or each has a written reason.
   - A6: A desktop build smoke test on the dev machine shows real values for CPU and memory. The result is recorded in the report.
+
+---
+
+# Deferred until devdeck-harness exists
+
+Owner decision 2026-12-10 (D20). Frontend phase 2 is independent of any harness or runner. The tasks below need data from `devdeck-harness`, so they are **not started** until that project exposes an API. When they start, they should use the live source behind `HarnessSource` (ARCHITECTURE §7), and the typed mock only for tests and the browser preview. Their IDs are `FE-D1…FE-D3`, so the main sequence keeps no gaps. Until then:
+
+- the Dashboard has no Harness card (the Machine health card sits alone in its row, full width up to its grid track);
+- the verdict headline omits the decisions part (spec §1, count treated as 0);
+- the nav item **Workspace** opens a plain unavailable view: `Agent workspace is not connected yet.`, with no badge.
+
+## FE-D1: Harness source, Harness card, status-bar harness item, Workspace badge
+
+- **Depends on:** devdeck-harness exposing an API; FE-22
+- **Files:** `src/api/harness.ts`, `src/mocks/harness.fixtures.ts`, `src/mocks/harness.mock.ts`, `src/mocks/harness.mock.test.ts`, `src/queries/harness.ts`, `src/features/dashboard/HarnessCard.tsx`, `src/features/dashboard/StatusBar.tsx`, `src/features/dashboard/DashboardPage.tsx`, `src/app/nav.ts`
+- **Acceptance:**
+  - A1: Vitest: `mockHarness.sendDecision` removes the decision, adds one `HandledItem` with `by: 'you'`, and does not mutate the fixture module (a deep copy is used).
+  - A2: The card shows `26/30 tasks done`, `87%`, the tiles `1 Needs you`, `5 Handled by harness` and `4/5 Agents working`, 5 mascots with alt text, and the quota bars, where `null` shows `?`.
+  - A3: The `Sample data — harness not connected` marker is visible on the card and in the status bar (`sample ·`) while `kind === 'mock'`.
+  - A4: The Workspace nav badge shows `1` with `aria-label="1 decision waits for you"`, and it is hidden at 0.
+  - A5: No `fetch`, `XMLHttpRequest` or `WebSocket` in `src/` (grep).
+
+## FE-D2: Workspace: layout, project switcher, agent list, Needs you
+
+- **Depends on:** FE-D1
+- **Files:** `src/features/workspace/{WorkspacePage,AgentList,AgentRow}.tsx`, `src/app/nav.ts`, `tests/workspace.spec.ts` (new)
+- **Steps:**
+  1. Two panes like the mockup. Left: Needs you (count + items), a `Handled by harness` row with its count, and the agent list (mascot 32 px, name, status badge, activity line).
+  2. Right: the detail pane placeholder.
+  3. The header has the project switcher, a harness state pill and a `Pause` button (disabled, tooltip `Coming with the live harness`).
+- **Acceptance:**
+  - A1: The list is navigable with Up/Down. Enter selects, and the detail pane updates.
+  - A2: The status shows as a word badge plus the mascot state. A Coder `waiting` uses `coder-waiting`.
+  - A3: Below 800 px the panes stack, and Back returns from detail to list (a button, focus restored).
+  - A4: With 0 decisions, Needs you shows `Nothing needs you` (empty state).
+
+## FE-D3: Workspace: decision pane and Handled log
+
+- **Depends on:** FE-D2
+- **Files:** `src/features/workspace/{DecisionPane,HandledLog}.tsx`, `src/queries/harness.ts`, `tests/workspace.spec.ts`
+- **Acceptance:**
+  - A1: The decision view shows the category badge, task id, `raised by … N min ago`, the title (H2), the context, the "why asked" line, and the option buttons with the recommended option first and the primary style. The line below reads `The first option is what Lead recommends.`
+  - A2: Clicking an option calls `sendDecision(id, optionId)` once. The buttons disable while it is pending. On success the item moves to the Handled log and focus moves to the next item or the empty state.
+  - A3: On failure (mock forced to reject) a `role="alert"` message appears, the buttons are re-enabled, and nothing moves.
+  - A4: The Handled log lists items newest first, with time, task id, summary and `by`.
