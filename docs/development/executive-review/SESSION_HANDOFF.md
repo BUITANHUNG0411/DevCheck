@@ -10,6 +10,11 @@ Point-in-time note (2026-12-08 ~19:40 local, UTC+7); verify with `status`, `git 
 - The runner applies the newest applicable `task-XXX-*/change.patch` to a new attempt; supervisor patches go in `task-XXX-supervisor-<ts>/`.
 - Budget grant procedure: back up the journal (`journal-before-budget-grant-*.db`), set `attempts` 6 → 4 plus an event row in one transaction, `requeue`, restart the service.
 
+## Update 2026-12-10 ~14:30 (supervises everything below) — session closed
+- Wrap-up: `~/.local/state/devdeck/claude-wp`, `host-gates`, `native-container`, `cargo-probe`, `t009-repro`, task caches in `~/.cache/devdeck-*` (kept `devdeck-npm` for offline `npm ci`) removed; ~98 GB freed. Evidence (logs, reviews, diffs, patches of uncommitted work clones, release RPM) archived in `~/.local/state/devdeck/archive-2026-12-10/` (29 MB). Journal and attempts in `~/.local/state/devdeck/development/` kept. Runner unit is transient and not loaded; stop marker kept.
+- CI still red on `devdeck/runner` after four workflow fixes (`f94b8c3`, `023a0ac`, `12e2d4b`, `e6d521c`): remaining failures are a CI-only flaky headless export test and `data_handling.rs:52` (terminal exits before input in the container; passes on the host). Stopped there; `main` not moved to the CI commits; release tag unchanged.
+- Next session: build the harness in a new repository from `docs/development/HARNESS_EXTRACTION_NOTES.md` (only when the owner says so). DevCheck stays the product.
+
 ## Update 2026-12-10 ~13:40 (supervises everything below) — v0.1.0 RELEASED; all tasks DONE
 - BL-097 was a product bug, not a timing flake: `TerminalView` dropped keystrokes while a session showed `starting` (until the 700 ms poll). Deterministic after `c576340` removed the AGY launch. Owner's fcitx5 input-method hypothesis tested and ruled out (3/3 FAIL with IM off). Fix `2e6f118` + Playwright regression test (mutation-checked); Opus review ACCEPT; follow-up BL-100 (Low).
 - Gates G1-G12 PASS in one run at `2e6f118` (native 69/69). Tag `v0.1.0` -> `a309233` (docs-only over `2e6f118`); `main` fast-forwarded to `a309233`; GitHub release https://github.com/BUITANHUNG0411/DevCheck/releases/tag/v0.1.0 with RPM sha256 `474cb798409181345bdf8dfaf959548137573fc9b62a4c803e4e8db45d59f185` (download re-verified). Journal TASK-029 DONE.

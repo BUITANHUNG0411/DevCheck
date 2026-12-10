@@ -1,3 +1,16 @@
+# Release result — 2026-12-10 (supersedes the morning summary below)
+
+**DevDeck v0.1.0 is released.** https://github.com/BUITANHUNG0411/DevCheck/releases/tag/v0.1.0
+
+- Code `2e6f118`; tag `v0.1.0` → `a309233` (docs-only over `2e6f118`); `main` fast-forwarded. RPM SHA-256 `474cb798409181345bdf8dfaf959548137573fc9b62a4c803e4e8db45d59f185`, re-verified after download.
+- Gates G1–G12 PASS in one run at `2e6f118` (native 69/69, Playwright 56, workspace 298, desktop 18). G13 accepted limitation: Codex UNVERIFIED, AGY not in v1.
+- BL-097 was a product bug (keystrokes dropped while a session showed `starting`), not a flake and not the fcitx5 input method. Fixed with a regression test; Opus review ACCEPT.
+- After release, CI failed because of the CI environment (no Playwright browser, no namespaces, tests running as root). Workflow fixes on `devdeck/runner` (`f94b8c3`, `023a0ac`, `12e2d4b`, `e6d521c`): Playwright, fmt, clippy and the app-core lib tests now pass in CI. Still red: `headless_export_waits_for_a_slow_successful_exit_beyond_the_stop_timeout` failed once and passed on rerun (flaky in CI only), and `data_handling.rs` `sqlite_holds_no_terminal_output_input_or_environment_values` fails in CI with 'Terminal exited before processing the command' (passes on the host; probably no systemd user session in the container, not proven). `main` and the release tag are unchanged.
+- Open: BL-069 (live Codex smoke when credits return), BL-100 (Low, lock section in `lib.rs:924-928`), R0/R1 UNVERIFIED, deferred BACKLOG items.
+- Owner decision: the harness will be rebuilt in a new separate repository; input is `docs/development/HARNESS_EXTRACTION_NOTES.md` on this branch.
+
+---
+
 # Morning summary — 2026-12-10
 
 Code revision: `d9e1b40` on `devdeck/runner`. Release report: `6a049b3` (docs only, same branch).
