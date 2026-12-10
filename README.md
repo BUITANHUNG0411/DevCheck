@@ -46,4 +46,4 @@ These are the commands from `.github/workflows/ci.yml`.
 
 ## License
 
-The repository has no distribution licence yet. The local RPM uses the placeholder `LicenseRef-All-Rights-Reserved`. The owner has not decided the licence (BL-061).
+This project is licensed under the MIT License; see [LICENSE](LICENSE). The RPM uses the same licence (`MIT`).

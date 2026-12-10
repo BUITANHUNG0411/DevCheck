@@ -30,8 +30,8 @@
     "icon": ["icons/icon.png"],
     "category": "Utility",
     "shortDescription": "Local-first developer command center for Fedora",
-    "license": "LicenseRef-All-Rights-Reserved",
-    "homepage": "file:///usr/share/doc/devdeck/about.txt",
+    "license": "MIT",
+    "homepage": "https://github.com/BUITANHUNG0411/DevCheck",
     "linux": {
       "rpm": {
         "release": "1.fc45",

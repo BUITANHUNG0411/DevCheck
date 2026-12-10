@@ -4,14 +4,13 @@ Status: draft prepared in TASK-025 (acceptance A2). TASK-028 completes the user 
 
 ## Known limitations
 
-- **Codex headless runs are UNVERIFIED against the live service.** The live smoke (TASK-023) could not complete because the Codex workspace had no credits. Rerun `python3 -I tools/devdeck_verify/task-023-live.py` when credits return (BL-069).
-- **AGY is UNVERIFIED.** Headless AGY is disabled by design, and the interactive PTY launch smoke is not automated. Whether AGY ships in v1 is an owner decision (BL-070).
+- **Codex is shipped UNVERIFIED against the live service (owner decision BL-069, 2026-12-10).** The live smoke (TASK-023) could not complete because the Codex workspace had no credits. Codex headless runs and interactive sessions are not verified live; rerun `python3 -I tools/devdeck_verify/task-023-live.py` when credits return.
+- **Antigravity (AGY) is not in v1 (owner decision BL-070).** Discovery and the UI offer only Codex. The AGY code paths remain but are not offered.
 - **Focus statistics and daylight saving time.** Statistics use SQLite `localtime`, which applies the wrong DST rules for years outside SQLite's supported range (for example New York in 2040). Deferred after v1 (BL-044).
-- **Git LFS paths cannot be applied from a headless patch.** Any `filter` attribute on a patched path is refused (BL-066), and patches that touch `.gitattributes` are refused.
+- **No Git LFS in v1 (owner decision BL-066).** Git LFS-tracked paths cannot be applied from a headless patch: any `filter` attribute on a patched path is refused, and patches that touch `.gitattributes` are refused.
 - **Dropped log lines.** When stderr stalls, DevDeck drops log lines instead of blocking, and reports how many were dropped once output resumes (BL-006, BL-082).
 - **Quitting during a long command.** If a command such as preparing a headless snapshot is still running 5 s after quit, DevDeck exits without its final SQLite reconciliation and may leave a temporary snapshot copy; the next start recovers open sessions (BL-090).
 - **Deferred fixes.** BL-035, BL-041 (983/993 checks), BL-049 (verifier part), BL-058 (1112, 1120, status codes), BL-071 (stored provider reason) and BL-075 (rest) were deferred in TASK-025 with written reasons in `docs/development/BACKLOG.md`.
-- **Placeholder package metadata.** The RPM licence and homepage are placeholders until the owner decides them (BL-061).
 
 ## Owner-accepted risks
 
@@ -30,10 +29,13 @@ Each of these needs a process already running as the same user, unless stated ot
 | BL-083 | The headless namespace-retention retry (teardown unconfirmed) has no regression test yet. |
 | BL-086 | The MPRIS reader's size limits apply after zbus has decoded a reply, so a misbehaving session-bus player can make DevDeck decode a large reply (bounded by a 2 s timeout and 8 concurrent reads). |
 
-## Before release (owner)
+## Owner decisions (2026-12-10)
 
-- BL-042 process-lifecycle hardening (owned cgroup handle for terminals, agents and run profiles) is marked required before release.
-- BL-061 licence and homepage, BL-066 LFS support, BL-069 Codex live smoke, BL-070 AGY in v1.
+- **BL-061 licence and homepage:** MIT licence (`LICENSE`); homepage is the public repository `https://github.com/BUITANHUNG0411/DevCheck`.
+- **BL-066 Git LFS:** not supported in v1; listed as a known limitation above.
+- **BL-069 Codex:** shipped marked UNVERIFIED; release gate G13 accepted as a known limitation.
+- **BL-070 AGY:** not in v1; not offered by discovery or the UI.
+- **BL-042** (owned cgroup handles for terminal, agent and run-profile scopes) is closed and included in this release.
 
 ## Open BACKLOG items not listed above
 

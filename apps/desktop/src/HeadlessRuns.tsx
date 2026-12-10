@@ -40,7 +40,8 @@ const taskStatus: Record<HeadlessTask['state'], string> = {
 };
 
 export function HeadlessRuns({ project }: { project: Project }) {
-  const [provider, setProvider] = useState<AiProvider>('codex');
+  // Codex is the only provider in v1; Antigravity is not in v1 (BL-070).
+  const provider: AiProvider = 'codex';
   const heldToken = useRef<string | null>(null);
   const [approval, setApproval] = useState<HeadlessApproval | null>(null);
   function hold(next: HeadlessApproval | null) {
@@ -230,11 +231,6 @@ export function HeadlessRuns({ project }: { project: Project }) {
           onClick={() => void discard(approval)}>Discard snapshot</button>
       </div>
     </form> : <div className="project-actions">
-      <label>Provider <select value={provider} disabled={busy || approving}
-        onChange={event => setProvider(event.target.value === 'antigravity' ? 'antigravity' : 'codex')}>
-        <option value="codex">Codex</option>
-        <option value="antigravity">Antigravity</option>
-      </select></label>
       <button type="button" disabled={busy || approving}
         onClick={() => void prepare(null)}>
         Prepare tracked snapshot

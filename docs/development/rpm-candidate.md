@@ -28,6 +28,5 @@ On success the RPM and its `.rpm.sha256` are in `target/release/bundle/rpm/`
 or `release/bundle/rpm/` under `CARGO_TARGET_DIR` if set. Check the delivered
 pair from that directory with `sha256sum --check <filename>.rpm.sha256`.
 
-This local candidate uses `LicenseRef-All-Rights-Reserved` and an installed
-product information page for the RPM URL. The repository currently has no
-distribution licence or published project homepage.
+The RPM is licensed `MIT` (see `LICENSE`) and its URL is the public repository
+`https://github.com/BUITANHUNG0411/DevCheck` (owner decision, BL-061).

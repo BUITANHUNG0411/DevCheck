@@ -559,3 +559,10 @@ assert Path("descendant-ready").exists()
     assert!(cleaned, "the descendant survived shutdown");
     assert!(!pending);
 }
+
+#[test]
+fn ai_cli_discovery_offers_only_codex_in_v1() {
+    // Antigravity is not in v1 (BL-070). Its search and launch code remains, but
+    // discovery and the UI must not offer it.
+    assert!(matches!(super::DISCOVERED_PROVIDERS, [AiProvider::Codex]));
+}

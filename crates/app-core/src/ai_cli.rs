@@ -104,11 +104,15 @@ impl SearchPath {
     }
 }
 
+/// Providers offered for discovery in v1. Antigravity (AGY) is not in v1 (BL-070):
+/// it is not offered, though its existing search and launch code is kept.
+pub(crate) const DISCOVERED_PROVIDERS: [AiProvider; 1] = [AiProvider::Codex];
+
 impl App {
     pub async fn discover_ai_clis(&self) -> Result<Vec<AiCli>> {
         tokio::task::spawn_blocking(|| {
             let search = SearchPath::from_environment();
-            [AiProvider::Codex, AiProvider::Antigravity]
+            DISCOVERED_PROVIDERS
                 .into_iter()
                 .map(|provider| AiCli {
                     provider,
